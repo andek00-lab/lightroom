@@ -1,0 +1,324 @@
+export type LeftModuleId = 'import' | 'create-ai' | 'templates' | 'background' | 'text' | 'elements' | 'settings' | 'presets';
+export type RightTabId = 'develop' | 'retouch' | 'layers';
+export type BlendMode = 'source-over' | 'multiply' | 'screen' | 'overlay' | 'soft-light';
+
+export interface ToneCurvePoint {
+  x: number; // 0..1
+  y: number; // 0..1
+}
+
+export interface HslChannel {
+  hue: number;        // -100..100
+  saturation: number; // -100..100
+  luminance: number;  // -100..100
+}
+
+export interface LightroomSettings {
+  // White Balance
+  temperature: number; // -100..100
+  tint: number;        // -100..100
+  // Tone
+  exposure: number;    // -3..3
+  contrast: number;    // -100..100
+  highlights: number;  // -100..100
+  shadows: number;     // -100..100
+  whites: number;      // -100..100
+  blacks: number;      // -100..100
+  // Presence
+  texture: number;     // -100..100
+  clarity: number;     // -100..100
+  dehaze: number;      // -100..100
+  vibrance: number;    // -100..100
+  saturation: number;  // -100..100
+  // Kolorystyka / Czarno-białe
+  desaturation: number;   // 0..100
+  blackAndWhite: boolean; // filtr czarno-biały
+  // Tone Curve (RGB + individual channels)
+  curveRgb: ToneCurvePoint[];
+  curveR: ToneCurvePoint[];
+  curveG: ToneCurvePoint[];
+  curveB: ToneCurvePoint[];
+  // HSL Color Mixer
+  hsl: {
+    red: HslChannel;
+    orange: HslChannel;
+    yellow: HslChannel;
+    green: HslChannel;
+    blue: HslChannel;
+    purple: HslChannel;
+  };
+  // Detail & Effects
+  sharpening: number;  // 0..100
+  noiseReduction: number; // 0..100
+  vignette: number;    // -100..100
+  grain: number;       // 0..100
+}
+
+export interface FaceLandmarks {
+  detected: boolean;
+  faceCenterX: number;
+  faceCenterY: number;
+  faceRadiusX: number;
+  faceRadiusY: number;
+  leftEyeX: number;
+  leftEyeY: number;
+  rightEyeX: number;
+  rightEyeY: number;
+  eyeRadius: number;
+  noseX: number;
+  noseY: number;
+  mouthX: number;
+  mouthY: number;
+  mouthWidth: number;
+  mouthHeight: number;
+  chinY: number;
+}
+
+export interface FaceRetouchSettings {
+  enabled: boolean;
+  // CapCut Skin
+  smooth: number;        // 0..100 Wygładzanie skóry
+  brighten: number;      // 0..100 Rozjaśnienie skóry
+  evenTone: number;      // 0..100 Wyrównanie kolorytu
+  darkCircles: number;   // 0..100 Redukcja cieni pod oczami
+  matte: number;         // 0..100 Matowienie strefy T
+  blemish: number;       // 0..100 Redukcja zaczerwienień / niedoskonałości
+  // CapCut Reshape
+  slimFace: number;      // 0..100 Wyszczuplanie twarzy
+  vLine: number;         // 0..100 Wyszczuplanie podbródka V-Line
+  eyeEnlarge: number;    // 0..100 Powiększanie oczu
+  noseSlim: number;      // 0..100 Wyszczuplanie nosa
+  lipPlump: number;      // 0..100 Pełniejsze usta
+  // Eyes & Smile
+  eyeBrighten: number;   // 0..100 Rozjaśnienie i ostrość oczu
+  teethWhiten: number;   // 0..100 Wybielanie zębów
+  // CapCut Makeup
+  lipstick: number;      // 0..100 Pomadka
+  lipstickColor: string;
+  blush: number;         // 0..100 Róż na policzkach
+  blushColor: string;
+  contour: number;       // 0..100 Konturowanie
+  brows: number;         // 0..100 Podkreślenie brwi
+}
+
+export interface CustomGradient {
+  id: string;
+  name: string;
+  type: 'linear' | 'radial';
+  angle: number;
+  stops: [string, string] | [string, string, string];
+}
+
+export interface BackgroundSettings {
+  mode: 'photo' | 'solid' | 'gradient' | 'image' | 'transparent';
+  visible?: boolean;
+  solidColor: string;
+  gradientType: 'linear' | 'radial';
+  gradientAngle: number;
+  gradientStops: string[]; // 2 or 3 hex colors
+  imageSrc?: string;
+  imageName?: string;
+  subjectOutlineWidth: number; // 0..24
+  subjectOutlineColor: string;
+  subjectShadowBlur: number;   // 0..60
+  subjectShadowOpacity: number; // 0..100
+  subjectShadowOffsetY: number; // -30..40
+  maskFeather: number;         // 0..10
+  maskContrast: number;        // -50..50
+}
+
+export interface CanvasTemplate {
+  id: string;
+  name: string;
+  category: 'social' | 'ads' | 'original';
+  ratioLabel: string;
+  width: number;
+  height: number;
+  description: string;
+  safeZone?: 'reels' | 'fb-ads' | 'youtube';
+}
+
+export interface BaseLayer {
+  id: string;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+  opacity: number; // 0..100
+  blendMode: BlendMode;
+  x: number;      // center X in canvas px
+  y: number;      // center Y in canvas px
+  width: number;  // px
+  height: number; // px
+  rotation: number; // degrees
+}
+
+export interface PhotoLayer extends BaseLayer {
+  type: 'photo';
+  role: 'main' | 'subject-cutout' | 'extracted-bg' | 'extracted-object' | 'overlay';
+  imageSrc: string;
+  cutoutSrc?: string; // if background was removed on main layer
+  useCutout?: boolean;
+  maskSrc?: string;      // PNG alpha mask data URL (opaque = visible, transparent = hidden)
+  maskEnabled?: boolean; // toggle mask visibility without deleting it
+  applyDevelop?: boolean;
+  applyRetouch?: boolean;
+  cropBox?: { x: number; y: number; w: number; h: number }; // normalized source crop
+}
+
+export interface MaskBrushSettings {
+  active: boolean;
+  layerId: string | null;
+  mode: 'hide' | 'reveal';
+  size: number;
+  hardness: number;
+  opacity: number;
+  showOverlay: boolean;
+}
+
+export interface TextLayer extends BaseLayer {
+  type: 'text';
+  text: string;
+  fontFamily: string;
+  fontSize: number;
+  fontWeight: number;
+  italic: boolean;
+  underline: boolean;
+  uppercase: boolean;
+  align: 'left' | 'center' | 'right';
+  letterSpacing: number;
+  lineHeight: number;
+  color: string;
+  useGradient: boolean;
+  gradientFrom: string;
+  gradientTo: string;
+  strokeWidth: number;
+  strokeColor: string;
+  shadowBlur: number;
+  shadowColor: string;
+  shadowOffsetX: number;
+  shadowOffsetY: number;
+  bgEnabled: boolean;
+  bgColor: string;
+  bgPaddingX: number;
+  bgPaddingY: number;
+  bgRadius: number;
+}
+
+export type ElementShapeKind =
+  | 'rect'
+  | 'rounded-rect'
+  | 'polygon'
+  | 'circle'
+  | 'ellipse'
+  | 'triangle'
+  | 'star'
+  | 'hexagon'
+  | 'pill'
+  | 'line'
+  | 'frame-corner'
+  | 'arrow-right'
+  | 'arrow-thick'
+  | 'arrow-curved'
+  | 'arrow-double'
+  | 'arrow-handdrawn'
+  | 'arrow-pointer'
+  | 'bubble-speech'
+  | 'bubble-rounded'
+  | 'bubble-thought'
+  | 'bubble-shout'
+  | 'bubble-chat'
+  | 'badge-starburst'
+  | 'ribbon-banner'
+  | 'tag-price'
+  | 'brush-underline'
+  | 'rating-stars'
+  | 'cta-button'
+  | 'check-badge'
+  | 'rec-frame';
+
+export interface ElementLayer extends BaseLayer {
+  type: 'element';
+  shape: ElementShapeKind;
+  fill: string;
+  stroke: string;
+  strokeWidth: number;
+  cornerRadius: number;
+  polygonSides?: number;
+  starPoints?: number;
+  starInnerRatio?: number;
+  flipX: boolean;
+  flipY: boolean;
+  shadowBlur: number;
+  shadowColor: string;
+  labelText?: string;
+  labelColor?: string;
+  labelFontSize?: number;
+}
+
+export type EditorLayer = PhotoLayer | TextLayer | ElementLayer;
+
+export interface TextTemplate {
+  id: string;
+  name: string;
+  isCustom?: boolean;
+  previewText: string;
+  style: Omit<TextLayer, 'id' | 'name' | 'type' | 'visible' | 'locked' | 'opacity' | 'blendMode' | 'x' | 'y' | 'width' | 'height' | 'rotation'>;
+}
+
+export interface SamplePhoto {
+  id: string;
+  name: string;
+  src: string;
+  category: string;
+  cameraMeta: string;
+  defaultFaceLandmarks?: FaceLandmarks;
+}
+
+export interface HistogramData {
+  r: number[];
+  g: number[];
+  b: number[];
+  luma: number[];
+}
+
+export interface BeforeAfterState {
+  enabled: boolean;
+  mode: 'split' | 'side-by-side';
+  position: number; // 0..100
+}
+
+export interface EditorSnapshot {
+  templateId: string;
+  canvasWidth: number;
+  canvasHeight: number;
+  lightroom: LightroomSettings;
+  retouch: FaceRetouchSettings;
+  background: BackgroundSettings;
+  layers: EditorLayer[];
+}
+
+export interface RecentProject {
+  id: string;
+  name: string;
+  updatedAt: number;
+  thumbnail: string;
+  photoId: string;
+  photoName: string;
+  photoSrc: string;
+  cameraMeta: string;
+  templateId: string;
+  templateRatioLabel: string;
+  canvasWidth: number;
+  canvasHeight: number;
+  lightroom: LightroomSettings;
+  retouch: FaceRetouchSettings;
+  landmarks: FaceLandmarks;
+  background: BackgroundSettings;
+  layers: EditorLayer[];
+}
+
+export interface EditorPreferences {
+  autoSaveRecent: boolean;
+  snapToCenter: boolean;
+  defaultExportFormat: 'png' | 'jpeg';
+}

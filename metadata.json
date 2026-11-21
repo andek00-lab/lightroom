@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "Lumina Studio Pro",
+  "description": "Zaawansowany edytor zdjęć na Windows inspirowany Adobe Lightroom z retuszem twarzy CapCut, szablonami Social Media, biblioteką Canva, warstwami oraz precyzyjnym usuwaniem tła.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
