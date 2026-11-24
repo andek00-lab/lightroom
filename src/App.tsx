@@ -4,6 +4,7 @@ import {
   BeforeAfterState,
   CanvasTemplate,
   CustomGradient,
+  DenoiseMode,
   EditorLayer,
   EditorPreferences,
   EditorSnapshot,
@@ -18,6 +19,7 @@ import {
   RecentProject,
   RightTabId,
   SamplePhoto,
+  StudioLight,
   TextLayer,
   TextTemplate,
   ToneCurvePoint,
@@ -26,11 +28,14 @@ import {
   BUILTIN_TEXT_TEMPLATES,
   CANVAS_TEMPLATES,
   CanvaElementCatalogItem,
+  createDefaultStudioLight,
   DEFAULT_BACKGROUND,
   DEFAULT_FACE_LANDMARKS,
   DEFAULT_LIGHTROOM,
   DEFAULT_RETOUCH,
   SAMPLE_PHOTOS,
+  STUDIO_LIGHT_PRESETS,
+  StudioLightPreset,
 } from './data/presets';
 import {
   buildProcessedPhotoCanvas,
@@ -39,12 +44,12 @@ import {
 import { computeHistogram } from './engine/imageProcessing';
 import { createInitialMaskDataUrl, invertMaskDataUrl } from './engine/layerMask';
 import {
+  applyStudioRelightToCanvas,
+  hasCanvasAlphaTransparency,
+} from './engine/studioRelight';
+import {
   BgRemovalProgress,
-  getCutoutTightBounds,
-  imageToDataUrl,
-  inpaintCleanBackground,
   loadImageElement,
-  removeBackgroundPrecise,
 } from './engine/backgroundRemoval';
 import {
   createCanvasThumbnail,
@@ -59,6 +64,16 @@ import { RightInspector } from './components/RightInspector';
 import { Filmstrip } from './components/Filmstrip';
 import { ExportModal } from './components/ExportModal';
 import { GrabCutModal } from './components/GrabCutModal';
+import { YuNetCropModal } from './components/YuNetCropModal';
+import { BiRefNetCompareModal } from './components/BiRefNetCompareModal';
+import { detectFacesYuNet, YUNET_CROP_ASPECTS } from './engine/yunetFaceDetection';
+import {
+  DenoiseProgress,
+  computeAndCacheDenoise,
+  getCachedDenoise,
+  releaseAiDenoiseWorker,
+  releaseAllDenoiseCache,
+} from './engine/denoiseEngine';
 
 import { CharacterReferenceImage } from './components/CreateAiPanel';
 
@@ -108,6 +123,16 @@ export default function App() {
   const [isBusy, setIsBusy] = useState(false);
   const [busyProgress, setBusyProgress] = useState<BgRemovalProgress | null>(null);
 
+  // Non-destructive Denoise state (Standard OpenCV + AI NAFNet)
+  const [denoiseProcessing, setDenoiseProcessing] = useState(false);
+  const [denoiseProgress, setDenoiseProgress] = useState<DenoiseProgress | null>(null);
+  const [denoiseError, setDenoiseError] = useState<string | null>(null);
+  const [denoiseCacheTick, setDenoiseCacheTick] = useState(0);
+  const denoiseAbortRef = useRef<AbortController | null>(null);
+  const denoiseDebounceRef = useRef<number | null>(null);
+  const [requestedZoom, setRequestedZoom] = useState<{ mode: 'fit' | number; tick: number } | null>(null);
+  const [currentZoomMode, setCurrentZoomMode] = useState<'fit' | number>('fit');
+
   // Photos Library (Import module) & Recent Projects (Ostatnie bottom bar)
   const [photos, setPhotos] = useState<SamplePhoto[]>(SAMPLE_PHOTOS);
   const [activePhotoId, setActivePhotoId] = useState<string>(SAMPLE_PHOTOS[0].id);
@@ -134,6 +159,9 @@ export default function App() {
   }));
   const [layers, setLayers] = useState<EditorLayer[]>([]);
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
+  const [selectedLightId, setSelectedLightId] = useState<string | null>(null);
+  const [isDraggingRelight, setIsDraggingRelight] = useState(false);
+  const basePhotoCacheRef = useRef<Map<string, { sig: string; canvas: HTMLCanvasElement }>>(new Map());
   const [maskBrush, setMaskBrush] = useState<MaskBrushSettings>({
     active: false,
     layerId: null,
@@ -190,6 +218,11 @@ export default function App() {
   const copiedLayerRef = useRef<EditorLayer | null>(null);
   const [hasCopiedLayer, setHasCopiedLayer] = useState(false);
   const [grabCutOpen, setGrabCutOpen] = useState(false);
+  const [isBiRefNetModalOpen, setIsBiRefNetModalOpen] = useState(false);
+  const [yuNetModal, setYuNetModal] = useState<{ open: boolean; mode: 'detect' | 'crop' }>({
+    open: false,
+    mode: 'detect',
+  });
 
   // Loaded HTMLImageElement cache (src -> HTMLImageElement)
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
@@ -275,6 +308,10 @@ export default function App() {
     return () => {
       active = false;
       if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
+      if (denoiseDebounceRef.current) window.clearTimeout(denoiseDebounceRef.current);
+      denoiseAbortRef.current?.abort();
+      releaseAiDenoiseWorker();
+      releaseAllDenoiseCache();
     };
   }, []);
 
@@ -374,6 +411,10 @@ export default function App() {
     setRetouch(s.retouch);
     setBackground(s.background);
     setLayers(s.layers);
+    const snapLights = s.lightroom.studioLights ?? [];
+    setSelectedLightId((prev) =>
+      prev && snapLights.some((l) => l.id === prev) ? prev : snapLights[0]?.id ?? null
+    );
   }, []);
 
   const handleUndo = useCallback(() => {
@@ -427,6 +468,7 @@ export default function App() {
         const freshRt: FaceRetouchSettings = { ...DEFAULT_RETOUCH };
         const freshBg: BackgroundSettings = { ...DEFAULT_BACKGROUND };
 
+        basePhotoCacheRef.current.clear();
         setActiveTemplateId('original');
         setCanvasWidth(cw);
         setCanvasHeight(ch);
@@ -435,6 +477,8 @@ export default function App() {
         setBackground(freshBg);
         setLayers([mainLayer]);
         setSelectedLayerId(mainLayer.id);
+        setSelectedLightId(null);
+        setIsDraggingRelight(false);
         setMaskBrush((prev) => ({ ...prev, active: false, layerId: null }));
         setBeforeAfter({ enabled: false, mode: 'split', position: 50 });
 
@@ -488,30 +532,99 @@ export default function App() {
     }
   }, [layers, background.mode, background.imageSrc, ensureImageLoaded]);
 
-  // Real-time processed photo canvas map (applies Lightroom + CapCut Face Retouch)
+  const lrBaseSig = useMemo(() => {
+    const { studioLights: _sl, ...rest } = lightroom;
+    return JSON.stringify(rest);
+  }, [lightroom]);
+
+  // Real-time processed photo canvas map (caches base Denoise+Retouch+Lightroom, applies Studio Relight live)
   const processedPhotoMap = useMemo(() => {
     const map = new Map<string, HTMLCanvasElement>();
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const _v = imageCacheVersion;
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const _dt = denoiseCacheTick;
+    const activeDenoiseMode = lightroom.denoiseMode ?? 'standard';
+    const activeDenoiseAmt = lightroom.denoiseAmount ?? 0;
+    const lights = lightroom.studioLights ?? [];
+    const relightMaxDim = isDraggingRelight ? 560 : 1080;
+
     for (const layer of layers) {
       if (layer.type !== 'photo') continue;
       const src = layer.useCutout && layer.cutoutSrc ? layer.cutoutSrc : layer.imageSrc;
       const img = imageCacheRef.current.get(src);
       if (!img) continue;
-      const processed = buildProcessedPhotoCanvas(
-        img,
-        lightroom,
-        retouch,
-        landmarks,
-        Boolean(layer.applyDevelop),
-        Boolean(layer.applyRetouch),
-        1080,
+      const denoisedSource =
+        layer.applyDevelop && activeDenoiseAmt > 0
+          ? getCachedDenoise(src, activeDenoiseMode)?.canvas ?? null
+          : null;
+
+      const sig = [
+        src,
+        layer.applyDevelop ? '1' : '0',
+        layer.applyRetouch ? '1' : '0',
         layer.cropBox
-      );
-      map.set(layer.id, processed);
+          ? `${layer.cropBox.x},${layer.cropBox.y},${layer.cropBox.w},${layer.cropBox.h}`
+          : '',
+        layer.applyDevelop ? lrBaseSig : '',
+        layer.applyRetouch ? JSON.stringify(retouch) : '',
+        layer.applyRetouch ? JSON.stringify(landmarks) : '',
+        denoisedSource ? `dn:${activeDenoiseMode}:${denoiseCacheTick}` : '',
+        `${img.naturalWidth}x${img.naturalHeight}`,
+      ].join('|');
+
+      let baseCanvas: HTMLCanvasElement;
+      const cached = basePhotoCacheRef.current.get(layer.id);
+      if (cached && cached.sig === sig) {
+        baseCanvas = cached.canvas;
+      } else {
+        baseCanvas = buildProcessedPhotoCanvas(
+          img,
+          lightroom,
+          retouch,
+          landmarks,
+          Boolean(layer.applyDevelop),
+          Boolean(layer.applyRetouch),
+          1080,
+          layer.cropBox,
+          denoisedSource
+        );
+        basePhotoCacheRef.current.set(layer.id, { sig, canvas: baseCanvas });
+      }
+
+      if (layer.applyDevelop && lights.length > 0) {
+        const maskSource =
+          layer.maskSrc && layer.maskEnabled !== false
+            ? imageCacheRef.current.get(layer.maskSrc) ?? null
+            : null;
+        const hasMask = Boolean(
+          maskSource ||
+            (layer.useCutout && layer.cutoutSrc) ||
+            hasCanvasAlphaTransparency(baseCanvas)
+        );
+        map.set(
+          layer.id,
+          applyStudioRelightToCanvas(baseCanvas, lights, {
+            maskSource,
+            hasSubjectMask: hasMask,
+            maxWorkingDim: relightMaxDim,
+          })
+        );
+      } else {
+        map.set(layer.id, baseCanvas);
+      }
     }
     return map;
-  }, [layers, lightroom, retouch, landmarks, imageCacheVersion]);
+  }, [
+    layers,
+    lightroom,
+    lrBaseSig,
+    retouch,
+    landmarks,
+    imageCacheVersion,
+    denoiseCacheTick,
+    isDraggingRelight,
+  ]);
 
   // Decoded alpha mask images per PhotoLayer
   const photoMaskMap = useMemo(() => {
@@ -672,6 +785,7 @@ export default function App() {
           return [restoredPhoto, ...prev];
         });
 
+        basePhotoCacheRef.current.clear();
         setOriginalImageEl(origImg);
         setActivePhotoId(project.photoId);
         setActiveProjectId(project.id);
@@ -679,6 +793,8 @@ export default function App() {
         setCanvasWidth(project.canvasWidth);
         setCanvasHeight(project.canvasHeight);
         setLightroom(JSON.parse(JSON.stringify(project.lightroom)));
+        setSelectedLightId(project.lightroom.studioLights?.[0]?.id ?? null);
+        setIsDraggingRelight(false);
         setRetouch({ ...project.retouch });
         setLandmarks({ ...project.landmarks });
         setBackground(JSON.parse(JSON.stringify(project.background)));
@@ -1075,66 +1191,21 @@ export default function App() {
     [handleSelectTemplate, showToast]
   );
 
-  // CRITICAL FEATURE 1: USUŃ TŁO (High-Precision Background Removal leaving only the subject)
-  const handleRemoveBackground = useCallback(async () => {
-    const mainPhoto = layers.find(
-      (l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')
-    );
-    if (!mainPhoto) {
-      showToast('Brak aktywnego zdjęcia do usunięcia tła.', 'error');
-      return;
-    }
-
-    setIsBusy(true);
-    setBusyProgress({ stage: 'Uruchamianie precyzyjnej segmentacji AI...', percent: 10 });
-    try {
-      const { cutoutDataUrl, engine } = await removeBackgroundPrecise(
-        mainPhoto.imageSrc,
-        (p) => setBusyProgress(p)
-      );
-      await ensureImageLoaded(cutoutDataUrl);
-
-      setLayers((prev) =>
-        prev.map((l) =>
-          l.id === mainPhoto.id
-            ? {
-                ...(l as PhotoLayer),
-                cutoutSrc: cutoutDataUrl,
-                useCutout: true,
-                name: `${l.name.replace(/ \(Bez tła\)$/, '')} (Bez tła)`,
-              }
-            : l
-        )
-      );
-
-      // Automatically reveal studio gradient or checkerboard so the clean cutout is immediately visible!
-      setBackground((prev) =>
-        prev.mode === 'photo' ? { ...prev, mode: 'gradient' } : prev
-      );
-      setLeftModule('background');
-      setTimeout(() => commitHistory(), 40);
-      showToast(
-        engine === 'neural-isnet'
-          ? 'Tło zostało precyzyjnie usunięte (sieć neuronowa ISNet). Możesz teraz ustawić własny kolor lub gradient tła.'
-          : 'Tło zostało usunięte (Gemini AI + matowanie krawędzi).'
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Błąd podczas usuwania tła.';
-      showToast(msg, 'error');
-    } finally {
-      setIsBusy(false);
-      setBusyProgress(null);
-    }
-  }, [layers, ensureImageLoaded, commitHistory, showToast]);
-
   const handleRestoreOriginalBackground = useCallback(() => {
     setLayers((prev) =>
       prev.map((l) =>
-        l.type === 'photo' && l.useCutout
-          ? { ...l, useCutout: false, name: l.name.replace(/ \(Bez tła\)$/, '') }
+        l.type === 'photo' && (l.useCutout || l.maskSrc)
+          ? {
+              ...l,
+              useCutout: false,
+              maskEnabled: false,
+              maskSrc: undefined,
+              name: l.name.replace(/ \(Bez tła\)$/, ''),
+            }
           : l
       )
     );
+    setMaskBrush((prev) => ({ ...prev, active: false }));
     setBackground((prev) => ({ ...prev, mode: 'photo' }));
     setTimeout(() => commitHistory(), 30);
     showToast('Przywrócono oryginalne tło zdjęcia.');
@@ -1160,6 +1231,63 @@ export default function App() {
     setGrabCutOpen(true);
   }, [selectedLayerId, layers, showToast]);
 
+  const handleOpenBiRefNetModal = useCallback(() => {
+    const target =
+      (selectedLayerId
+        ? layers.find((l): l is PhotoLayer => l.id === selectedLayerId && l.type === 'photo')
+        : undefined) ??
+      layers.find(
+        (l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')
+      ) ??
+      layers.find((l): l is PhotoLayer => l.type === 'photo');
+
+    if (!target) {
+      showToast('Brak aktywnej warstwy zdjęcia do usunięcia tła.', 'error');
+      return;
+    }
+    setBgEyedropperActive(false);
+    setMaskBrush((prev) => ({ ...prev, active: false }));
+    setSelectedLayerId(target.id);
+    setIsBiRefNetModalOpen(true);
+  }, [selectedLayerId, layers, showToast]);
+
+  const handleAcceptBiRefNetMask = useCallback(
+    async (layerId: string, maskDataUrl: string, openCanvasBrush = false) => {
+      await ensureImageLoaded(maskDataUrl).catch(() => {});
+      setBgEyedropperActive(false);
+      setLayers((prev) =>
+        prev.map((l) =>
+          l.id === layerId && l.type === 'photo'
+            ? { ...l, maskSrc: maskDataUrl, maskEnabled: true, useCutout: false }
+            : l
+        )
+      );
+      setSelectedLayerId(layerId);
+      setBackground((prev) =>
+        prev.mode === 'photo' ? { ...prev, mode: 'transparent' } : prev
+      );
+      setIsBiRefNetModalOpen(false);
+      if (openCanvasBrush) {
+        setMaskBrush((prev) => ({
+          ...prev,
+          active: true,
+          layerId,
+        }));
+        setRightTab('layers');
+      } else {
+        setMaskBrush((prev) => ({ ...prev, active: false }));
+        setLeftModule('background');
+      }
+      setTimeout(() => commitHistory(), 40);
+      showToast(
+        openCanvasBrush
+          ? 'Zastosowano maskę BiRefNet Lite. Użyj pędzla „Dopracuj maskę” na płótnie.'
+          : 'Zastosowano niedestrukcyjną maskę BiRefNet Lite. Oryginalne zdjęcie zostało zachowane.'
+      );
+    },
+    [ensureImageLoaded, commitHistory, showToast]
+  );
+
   const handleApplyGrabCutMask = useCallback(
     async (layerId: string, maskDataUrl: string) => {
       await ensureImageLoaded(maskDataUrl).catch(() => {});
@@ -1183,244 +1311,234 @@ export default function App() {
     [ensureImageLoaded, commitHistory, showToast]
   );
 
-  // CRITICAL FEATURE 2: CANVA-STYLE "WYODRĘBNIJ WARSTWY" (Magic Grab: Clean Background + Movable Subject + Detected Text!)
-  const handleExtractLayers = useCallback(async () => {
-    const mainPhoto = layers.find(
-      (l): l is PhotoLayer => l.type === 'photo' && l.role === 'main'
-    );
-    if (!mainPhoto) {
-      showToast('Warstwy zostały już wyodrębnione ze zdjęcia.', 'info');
-      setRightTab('layers');
+  const handleOpenYuNetModal = useCallback(
+    (mode: 'detect' | 'crop') => {
+      const target =
+        (selectedLayerId
+          ? layers.find((l): l is PhotoLayer => l.id === selectedLayerId && l.type === 'photo')
+          : undefined) ??
+        layers.find(
+          (l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')
+        ) ??
+        layers.find((l): l is PhotoLayer => l.type === 'photo');
+
+      if (!target) {
+        showToast('Brak aktywnej warstwy zdjęcia do wykrywania twarzy.', 'error');
+        return;
+      }
+      setBgEyedropperActive(false);
+      setMaskBrush((prev) => ({ ...prev, active: false }));
+      setSelectedLayerId(target.id);
+      setYuNetModal({ open: true, mode });
+    },
+    [selectedLayerId, layers, showToast]
+  );
+
+  const handleApplyYuNetCrop = useCallback(
+    async (
+      layerId: string,
+      cropBox: { x: number; y: number; w: number; h: number } | undefined,
+      aspect: (typeof YUNET_CROP_ASPECTS)[number] | null
+    ) => {
+      const target = layers.find((l): l is PhotoLayer => l.id === layerId && l.type === 'photo');
+      if (!target) return;
+
+      try {
+        const img = await ensureImageLoaded(target.imageSrc);
+        if (!cropBox) {
+          // Restore full uncropped original non-destructively
+          const scale = Math.min(1, 1200 / Math.max(img.naturalWidth, img.naturalHeight));
+          const cw = Math.round(img.naturalWidth * scale);
+          const ch = Math.round(img.naturalHeight * scale);
+          if (target.role === 'main') {
+            setActiveTemplateId('original');
+            setCanvasWidth(cw);
+            setCanvasHeight(ch);
+          }
+          setLayers((prev) =>
+            prev.map((l) =>
+              l.id === layerId && l.type === 'photo'
+                ? {
+                    ...l,
+                    cropBox: undefined,
+                    x: target.role === 'main' ? cw / 2 : l.x,
+                    y: target.role === 'main' ? ch / 2 : l.y,
+                    width: target.role === 'main' ? cw : l.width,
+                    height: target.role === 'main' ? ch : Math.round((l.width * img.naturalHeight) / Math.max(1, img.naturalWidth)),
+                  }
+                : l
+            )
+          );
+          setYuNetModal((prev) => ({ ...prev, open: false }));
+          setTimeout(() => commitHistory(), 40);
+          showToast('Usunięto kadrowanie — przywrócono pełne oryginalne zdjęcie.');
+          return;
+        }
+
+        const cropPixW = Math.max(1, cropBox.w * img.naturalWidth);
+        const cropPixH = Math.max(1, cropBox.h * img.naturalHeight);
+
+        let nextCanvasW = canvasWidth;
+        let nextCanvasH = canvasHeight;
+        let nextTemplateId = activeTemplateId;
+
+        if (aspect) {
+          nextCanvasW = aspect.width;
+          nextCanvasH = aspect.height;
+          nextTemplateId = aspect.templateId;
+        } else {
+          const sc = Math.min(1, 1200 / Math.max(cropPixW, cropPixH));
+          nextCanvasW = Math.max(120, Math.round(cropPixW * sc));
+          nextCanvasH = Math.max(120, Math.round(cropPixH * sc));
+          nextTemplateId = 'original';
+        }
+
+        if (target.role === 'main' || target.role === 'extracted-bg') {
+          setActiveTemplateId(nextTemplateId);
+          setCanvasWidth(nextCanvasW);
+          setCanvasHeight(nextCanvasH);
+        }
+
+        setLayers((prev) =>
+          prev.map((l) => {
+            if (l.id !== layerId || l.type !== 'photo') return l;
+            if (l.role === 'main' || l.role === 'extracted-bg') {
+              return {
+                ...l,
+                cropBox,
+                x: nextCanvasW / 2,
+                y: nextCanvasH / 2,
+                width: nextCanvasW,
+                height: nextCanvasH,
+                rotation: 0,
+              };
+            }
+            const layerAspect = cropPixH / Math.max(1, cropPixW);
+            return {
+              ...l,
+              cropBox,
+              height: Math.max(40, Math.round(l.width * layerAspect)),
+            };
+          })
+        );
+
+        setYuNetModal((prev) => ({ ...prev, open: false }));
+        setTimeout(() => commitHistory(), 40);
+        showToast(
+          aspect
+            ? `Zastosowano niedestrukcyjne kadrowanie do twarzy (${aspect.label}). Oryginał zachowany.`
+            : 'Zastosowano niedestrukcyjne kadrowanie. Oryginał zachowany.'
+        );
+      } catch {
+        showToast('Nie udało się zastosować kadrowania.', 'error');
+      }
+    },
+    [layers, ensureImageLoaded, canvasWidth, canvasHeight, activeTemplateId, commitHistory, showToast]
+  );
+
+  // Local ONNX Face Landmark Detection (YuNet) for Twarz i cera
+  const handleDetectFaceLocal = useCallback(async () => {
+    const targetPhoto =
+      (selectedLayerId
+        ? layers.find((l): l is PhotoLayer => l.id === selectedLayerId && l.type === 'photo')
+        : undefined) ??
+      layers.find(
+        (l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')
+      ) ??
+      layers.find((l): l is PhotoLayer => l.type === 'photo');
+
+    if (!targetPhoto) {
+      showToast('Brak warstwy zdjęcia do analizy twarzy.', 'error');
       return;
     }
 
     setIsBusy(true);
-    setBusyProgress({ stage: 'Wycinanie postaci ze zdjęcia...', percent: 15 });
+    setBusyProgress({ stage: 'Wykrywanie twarzy lokalnie (YuNet ONNX)...', percent: 45 });
     try {
-      // 1) Extract high-precision subject cutout (reuse if already removed)
-      let cutoutUrl = mainPhoto.cutoutSrc;
-      if (!cutoutUrl) {
-        const res = await removeBackgroundPrecise(mainPhoto.imageSrc, (p) =>
-          setBusyProgress({ stage: p.stage, percent: Math.round(p.percent * 0.55) })
+      const res = await detectFacesYuNet(targetPhoto.imageSrc, { scoreThreshold: 0.35 });
+      if (res.faces.length === 0) {
+        setLandmarks((prev) => ({ ...prev, detected: false }));
+        showToast(
+          'Nie wykryto wyraźnej twarzy (YuNet ONNX). Użyj siatki ręcznej lub narzędzia „Kadruj do twarzy”.',
+          'info'
         );
-        cutoutUrl = res.cutoutDataUrl;
+        return;
       }
 
-      // 2) Reconstruct clean background behind subject (Canva Magic Grab inpainting!)
-      setBusyProgress({ stage: 'Rekonstrukcja czystego tła (Inpainting)...', percent: 65 });
-      const cleanBgUrl = await inpaintCleanBackground(mainPhoto.imageSrc, cutoutUrl);
+      const face = res.faces[0];
+      const nb = face.normBox;
+      const lm = face.landmarks;
+      const leftEye = lm.rightEye.nx <= lm.leftEye.nx ? lm.rightEye : lm.leftEye;
+      const rightEye = lm.rightEye.nx <= lm.leftEye.nx ? lm.leftEye : lm.rightEye;
+      const leftMouth = lm.rightMouth.nx <= lm.leftMouth.nx ? lm.rightMouth : lm.leftMouth;
+      const rightMouth = lm.rightMouth.nx <= lm.leftMouth.nx ? lm.leftMouth : lm.rightMouth;
 
-      // 3) Tight-crop subject cutout so transform handles hug the person closely!
-      setBusyProgress({ stage: 'Dopasowywanie uchwytów transformacji postaci...', percent: 78 });
-      const tight = await getCutoutTightBounds(cutoutUrl);
-      await Promise.all([ensureImageLoaded(cleanBgUrl), ensureImageLoaded(tight.croppedDataUrl)]);
+      const faceCenterX = Math.max(0.05, Math.min(0.95, nb.x + nb.width / 2));
+      const faceCenterY = Math.max(0.05, Math.min(0.95, nb.y + nb.height * 0.48));
+      const faceRadiusX = Math.max(0.04, nb.width * 0.52);
+      const faceRadiusY = Math.max(0.05, nb.height * 0.54);
+      const eyeDist = Math.hypot(rightEye.nx - leftEye.nx, rightEye.ny - leftEye.ny);
+      const eyeRadius = Math.max(0.015, Math.min(0.14, eyeDist * 0.24 || faceRadiusX * 0.23));
+      const mouthX = (leftMouth.nx + rightMouth.nx) / 2;
+      const mouthY = (leftMouth.ny + rightMouth.ny) / 2;
+      const mouthWidth = Math.max(0.04, Math.abs(rightMouth.nx - leftMouth.nx) * 1.15);
+      const mouthHeight = Math.max(0.02, faceRadiusY * 0.24);
+      const chinY = Math.min(0.98, nb.y + nb.height * 0.98);
 
-      // 4) Ask Gemini 4 Hydrogen for semantic Polish label & any text embedded in the photo
-      setBusyProgress({ stage: 'Analiza obiektów i napisów (Gemini AI)...', percent: 88 });
-      let subjectLabel = 'Postać (wyodrębniona)';
-      let detectedTexts: Array<{
-        text: string;
-        x: number;
-        y: number;
-        w: number;
-        h: number;
-        color: string;
-        bold: boolean;
-      }> = [];
-
-      try {
-        const compressed = await imageToDataUrl(mainPhoto.imageSrc, 900, 'image/jpeg', 0.85);
-        const resp = await fetch('/api/ai/extract-layers', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ imageDataUrl: compressed }),
-        });
-        if (resp.ok) {
-          const data = await resp.json();
-          if (data.subjectLabel) subjectLabel = `${data.subjectLabel} (warstwa)`;
-          if (Array.isArray(data.detectedTexts)) detectedTexts = data.detectedTexts;
-        }
-      } catch {
-        // Semantic labeling is optional enhancement; core layer separation always succeeds!
-      }
-
-      // Build separated editable layers
-      const bgLayer: PhotoLayer = {
-        ...mainPhoto,
-        id: makeId('bg'),
-        name: 'Tło (zrekonstruowane)',
-        role: 'extracted-bg',
-        imageSrc: cleanBgUrl,
-        cutoutSrc: undefined,
-        useCutout: false,
-        applyDevelop: true,
-        applyRetouch: false,
-      };
-
-      const photoLeft = mainPhoto.x - mainPhoto.width / 2;
-      const photoTop = mainPhoto.y - mainPhoto.height / 2;
-
-      const subjectLayer: PhotoLayer = {
-        id: makeId('subj'),
-        name: subjectLabel,
-        type: 'photo',
-        role: 'subject-cutout',
-        imageSrc: tight.croppedDataUrl,
-        cutoutSrc: tight.croppedDataUrl,
-        useCutout: true,
-        visible: true,
-        locked: false,
-        opacity: 100,
-        blendMode: 'source-over',
-        x: photoLeft + (tight.x + tight.w / 2) * mainPhoto.width,
-        y: photoTop + (tight.y + tight.h / 2) * mainPhoto.height,
-        width: tight.w * mainPhoto.width,
-        height: tight.h * mainPhoto.height,
-        rotation: mainPhoto.rotation,
-        applyDevelop: true,
-        applyRetouch: true,
-      };
-
-      const extractedTextLayers: TextLayer[] = detectedTexts.slice(0, 3).map((dt, i) => ({
-        id: makeId(`etxt${i}`),
-        name: `Tekst: ${dt.text.slice(0, 18)}`,
-        type: 'text',
-        visible: true,
-        locked: false,
-        opacity: 100,
-        blendMode: 'source-over',
-        x: photoLeft + (dt.x + dt.w / 2) * mainPhoto.width,
-        y: photoTop + (dt.y + dt.h / 2) * mainPhoto.height,
-        width: Math.max(140, dt.w * mainPhoto.width),
-        height: Math.max(48, dt.h * mainPhoto.height),
-        rotation: 0,
-        text: dt.text,
-        fontFamily: 'Plus Jakarta Sans',
-        fontSize: Math.max(22, Math.round(dt.h * mainPhoto.height * 0.72)),
-        fontWeight: dt.bold ? 800 : 600,
-        italic: false,
-        underline: false,
-        uppercase: false,
-        align: 'center',
-        letterSpacing: 0,
-        lineHeight: 1.15,
-        color: dt.color && dt.color.startsWith('#') ? dt.color : '#FFFFFF',
-        useGradient: false,
-        gradientFrom: '#FFFFFF',
-        gradientTo: '#E4E4E7',
-        strokeWidth: 0,
-        strokeColor: '#000000',
-        shadowBlur: 10,
-        shadowColor: 'rgba(0,0,0,0.65)',
-        shadowOffsetX: 0,
-        shadowOffsetY: 3,
-        bgEnabled: false,
-        bgColor: '#000000',
-        bgPaddingX: 12,
-        bgPaddingY: 6,
-        bgRadius: 6,
-      }));
-
-      setLayers((prev) => {
-        const rest = prev.filter((l) => l.id !== mainPhoto.id);
-        return [bgLayer, subjectLayer, ...extractedTextLayers, ...rest];
+      setLandmarks({
+        detected: true,
+        faceCenterX,
+        faceCenterY,
+        faceRadiusX,
+        faceRadiusY,
+        leftEyeX: leftEye.nx,
+        leftEyeY: leftEye.ny,
+        rightEyeX: rightEye.nx,
+        rightEyeY: rightEye.ny,
+        eyeRadius,
+        noseX: lm.noseTip.nx,
+        noseY: lm.noseTip.ny,
+        mouthX,
+        mouthY,
+        mouthWidth,
+        mouthHeight,
+        chinY,
       });
-      setSelectedLayerId(subjectLayer.id);
-      setRightTab('layers');
-      setTimeout(() => commitHistory(), 50);
+      setShowFaceGuides(true);
+      setTimeout(() => setShowFaceGuides(false), 2600);
       showToast(
-        `Wyodrębniono ${2 + extractedTextLayers.length} edytowalne warstwy! Możesz teraz przesuwać i skalować postać niezależnie od tła.`
+        `Wykryto twarz lokalnie (YuNet ONNX, ${Math.round(res.inferenceMs)} ms). Suwaki retuszu działają precyzyjnie na skórze, oczach i ustach.`
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Nie udało się wyodrębnić warstw.';
-      showToast(msg, 'error');
+      showToast(err instanceof Error ? err.message : 'Błąd lokalnej detekcji twarzy YuNet.', 'error');
     } finally {
       setIsBusy(false);
       setBusyProgress(null);
     }
-  }, [layers, ensureImageLoaded, commitHistory, showToast]);
+  }, [layers, selectedLayerId, showToast]);
 
-  // AI Face Landmark Detection for CapCut Retouch
-  const handleDetectFaceAI = useCallback(async () => {
-    const targetPhoto = layers.find(
-      (l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')
-    );
-    if (!targetPhoto) return;
-
-    setIsBusy(true);
-    setBusyProgress({ stage: 'Wykrywanie punktów twarzy i skóry (AI)...', percent: 55 });
-    try {
-      const dataUrl = await imageToDataUrl(targetPhoto.imageSrc, 900, 'image/jpeg', 0.85);
-      const resp = await fetch('/api/ai/detect-face', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageDataUrl: dataUrl }),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        throw new Error(err.error || 'Błąd detekcji twarzy AI.');
-      }
-      const detected = (await resp.json()) as FaceLandmarks;
-      setLandmarks(detected);
-      if (detected.detected) {
-        setShowFaceGuides(true);
-        showToast('Wykryto twarz! Suwaki retuszu działają teraz precyzyjnie na skórze, oczach i ustach.');
-        setTimeout(() => setShowFaceGuides(false), 2600);
-      } else {
-        showToast('Nie znaleziono wyraźnej twarzy na tym zdjęciu.', 'info');
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Błąd detekcji twarzy.', 'error');
-    } finally {
-      setIsBusy(false);
-      setBusyProgress(null);
-    }
-  }, [layers, showToast]);
-
-  // AI Auto Lightroom Tone Grade
-  const handleAutoGradeAI = useCallback(async () => {
-    const targetPhoto = layers.find((l): l is PhotoLayer => l.type === 'photo');
-    if (!targetPhoto) return;
-
-    setIsBusy(true);
-    setBusyProgress({ stage: 'Analiza ekspozycji i kolorów (Lightroom AI)...', percent: 55 });
-    try {
-      const dataUrl = await imageToDataUrl(targetPhoto.imageSrc, 800, 'image/jpeg', 0.82);
-      const resp = await fetch('/api/ai/auto-grade', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageDataUrl: dataUrl }),
-      });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        throw new Error(err.error || 'Błąd Auto Tonacji AI.');
-      }
-      const rec = await resp.json();
-      setLightroom((prev) => ({
-        ...prev,
-        temperature: Math.round(rec.temperature ?? 0),
-        tint: Math.round(rec.tint ?? 0),
-        exposure: Number((rec.exposure ?? 0).toFixed(2)),
-        contrast: Math.round(rec.contrast ?? 0),
-        highlights: Math.round(rec.highlights ?? 0),
-        shadows: Math.round(rec.shadows ?? 0),
-        whites: Math.round(rec.whites ?? 0),
-        blacks: Math.round(rec.blacks ?? 0),
-        clarity: Math.round(rec.clarity ?? 0),
-        dehaze: Math.round(rec.dehaze ?? 0),
-        vibrance: Math.round(rec.vibrance ?? 0),
-        saturation: Math.round(rec.saturation ?? 0),
-      }));
+  const handleSelectLeftModule = useCallback((m: LeftModuleId) => {
+    setLeftModule(m);
+    if (m === 'presets') {
       setRightTab('develop');
-      setTimeout(() => commitHistory(), 40);
-      showToast(rec.summary || 'Zastosowano Auto Tonację AI.');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Błąd Auto Tonacji.', 'error');
-    } finally {
-      setIsBusy(false);
-      setBusyProgress(null);
     }
-  }, [layers, commitHistory, showToast]);
+  }, []);
+
+  const handleApplyLightroomPreset = useCallback(
+    (vals: Partial<LightroomSettings>) => {
+      const base: LightroomSettings = JSON.parse(JSON.stringify(DEFAULT_LIGHTROOM));
+      setLightroom((prev) => ({
+        ...base,
+        denoiseMode: prev.denoiseMode,
+        denoiseAmount: prev.denoiseAmount,
+        studioLights: prev.studioLights ?? [],
+        ...vals,
+        hsl: vals.hsl ? { ...base.hsl, ...vals.hsl } : base.hsl,
+      }));
+      setTimeout(() => commitHistory(), 20);
+    },
+    [commitHistory]
+  );
 
   // Add Text Layer
   const handleAddText = useCallback(
@@ -1797,7 +1915,7 @@ export default function App() {
     }
   }, []);
 
-  // Full-resolution PNG / JPG Export
+  // Full-resolution PNG / JPG Export (uses identical Denoise + Retouch + Lightroom pipeline at target export scale)
   const handleExport = useCallback(
     (format: 'png' | 'jpeg', quality: number, scale: number, fileName: string) => {
       const outW = Math.round(canvasWidth * scale);
@@ -1808,6 +1926,47 @@ export default function App() {
       const ctx = exportCanvas.getContext('2d')!;
       ctx.save();
       ctx.scale(scale, scale);
+
+      const activeDenoiseMode = lightroom.denoiseMode ?? 'standard';
+      const activeDenoiseAmt = lightroom.denoiseAmount ?? 0;
+      const exportPhotoMap = new Map<string, HTMLCanvasElement>();
+      const exportWorkingMax = Math.max(1080, Math.round(Math.max(outW, outH)));
+
+      for (const layer of layers) {
+        if (layer.type !== 'photo') continue;
+        const src = layer.useCutout && layer.cutoutSrc ? layer.cutoutSrc : layer.imageSrc;
+        const img = imageCacheRef.current.get(src);
+        if (!img) continue;
+        const denoisedSource =
+          layer.applyDevelop && activeDenoiseAmt > 0
+            ? getCachedDenoise(src, activeDenoiseMode)?.canvas ?? null
+            : null;
+        let processed = buildProcessedPhotoCanvas(
+          img,
+          lightroom,
+          retouch,
+          landmarks,
+          Boolean(layer.applyDevelop),
+          Boolean(layer.applyRetouch),
+          exportWorkingMax,
+          layer.cropBox,
+          denoisedSource
+        );
+        if (layer.applyDevelop && (lightroom.studioLights?.length ?? 0) > 0) {
+          const maskSource = photoMaskMap.get(layer.id) ?? null;
+          const hasMask = Boolean(
+            maskSource ||
+              (layer.useCutout && layer.cutoutSrc) ||
+              hasCanvasAlphaTransparency(processed)
+          );
+          processed = applyStudioRelightToCanvas(processed, lightroom.studioLights, {
+            maskSource,
+            hasSubjectMask: hasMask,
+            maxWorkingDim: exportWorkingMax,
+          });
+        }
+        exportPhotoMap.set(layer.id, processed);
+      }
 
       // Render into temporary full canvas then scale cleanly
       const tempCanvas = document.createElement('canvas');
@@ -1825,7 +1984,7 @@ export default function App() {
             : background,
         bgImageEl,
         layers,
-        processedPhotoMap,
+        processedPhotoMap: exportPhotoMap,
         photoMaskMap,
         forExport: true,
       });
@@ -1841,7 +2000,18 @@ export default function App() {
       persistCurrentProjectRef.current(true);
       showToast(`Zapisano eksport: ${fileName}.${format === 'jpeg' ? 'jpg' : 'png'} (${outW}×${outH} px)`);
     },
-    [canvasWidth, canvasHeight, background, bgImageEl, layers, processedPhotoMap, photoMaskMap, showToast]
+    [
+      canvasWidth,
+      canvasHeight,
+      background,
+      bgImageEl,
+      layers,
+      lightroom,
+      retouch,
+      landmarks,
+      photoMaskMap,
+      showToast,
+    ]
   );
 
   // Throttled live histogram update when canvas renders + keep ref for project thumbnails
@@ -1865,14 +2035,235 @@ export default function App() {
     ) ??
     layers.find((l): l is PhotoLayer => l.type === 'photo') ??
     null;
-  const hasCutout = layers.some((l) => l.type === 'photo' && l.useCutout);
+  const hasCutout = layers.some((l) => l.type === 'photo' && (l.useCutout || Boolean(l.maskSrc)));
+  const hasSubjectMask = useMemo(() => {
+    if (!grabCutTargetLayer) return false;
+    if (grabCutTargetLayer.maskSrc && grabCutTargetLayer.maskEnabled !== false) return true;
+    if (grabCutTargetLayer.useCutout && grabCutTargetLayer.cutoutSrc) return true;
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const _v = imageCacheVersion;
+    const img = imageCacheRef.current.get(grabCutTargetLayer.imageSrc);
+    return hasCanvasAlphaTransparency(img);
+  }, [grabCutTargetLayer, imageCacheVersion]);
+
+  const denoiseTargetSrc = grabCutTargetLayer
+    ? grabCutTargetLayer.useCutout && grabCutTargetLayer.cutoutSrc
+      ? grabCutTargetLayer.cutoutSrc
+      : grabCutTargetLayer.imageSrc
+    : null;
+  const denoiseSourceImageEl = denoiseTargetSrc
+    ? imageCacheRef.current.get(denoiseTargetSrc) ?? originalImageEl
+    : originalImageEl;
+  const denoiseMode = lightroom.denoiseMode ?? 'standard';
+  const denoiseAmount = lightroom.denoiseAmount ?? 0;
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const _denoiseTickRead = denoiseCacheTick;
+  const denoiseCachedResult = denoiseTargetSrc
+    ? getCachedDenoise(denoiseTargetSrc, denoiseMode)
+    : null;
+
+  const handleRunDenoise = useCallback(
+    async (modeOverride?: DenoiseMode, commitAfter = false) => {
+      if (!denoiseTargetSrc) {
+        showToast('Wybierz warstwę ze zdjęciem, aby zastosować odszumianie.', 'error');
+        return;
+      }
+      const modeToRun = modeOverride ?? denoiseMode;
+      denoiseAbortRef.current?.abort();
+      const controller = new AbortController();
+      denoiseAbortRef.current = controller;
+
+      setDenoiseError(null);
+      setDenoiseProcessing(true);
+      setDenoiseProgress({
+        stage: modeToRun === 'ai' ? 'Przygotowanie modelu NAFNet AI...' : 'Uruchamianie OpenCV...',
+        percent: 5,
+      });
+
+      try {
+        const res = await computeAndCacheDenoise(
+          denoiseTargetSrc,
+          modeToRun,
+          (p) => setDenoiseProgress(p),
+          controller.signal
+        );
+        if (controller.signal.aborted) return;
+        setDenoiseCacheTick((t) => t + 1);
+        if (commitAfter) {
+          setTimeout(() => commitHistory(), 20);
+        }
+        showToast(`Odszumianie gotowe: ${res.engineLabel} (${res.elapsedMs} ms)`);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Błąd podczas odszumiania obrazu.';
+        setDenoiseError(msg);
+        showToast(msg, 'error');
+      } finally {
+        if (denoiseAbortRef.current === controller) {
+          denoiseAbortRef.current = null;
+          setDenoiseProcessing(false);
+          setDenoiseProgress(null);
+        }
+      }
+    },
+    [denoiseTargetSrc, denoiseMode, commitHistory, showToast]
+  );
+
+  // Hydrate cached denoise automatically when opening a saved project or Undo/Redo with denoiseAmount > 0
+  const autoHydrateKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!denoiseTargetSrc || denoiseAmount <= 0 || denoiseProcessing) return;
+    if (getCachedDenoise(denoiseTargetSrc, denoiseMode)) return;
+    const key = `${denoiseMode}::${denoiseTargetSrc}`;
+    if (autoHydrateKeyRef.current === key) return;
+    autoHydrateKeyRef.current = key;
+    const timer = window.setTimeout(() => {
+      handleRunDenoise(denoiseMode, false);
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [denoiseTargetSrc, denoiseMode, denoiseAmount, denoiseProcessing, handleRunDenoise]);
+
+  const handleCancelDenoise = useCallback(() => {
+    if (denoiseDebounceRef.current) {
+      window.clearTimeout(denoiseDebounceRef.current);
+      denoiseDebounceRef.current = null;
+    }
+    denoiseAbortRef.current?.abort();
+    denoiseAbortRef.current = null;
+    setDenoiseProcessing(false);
+    setDenoiseProgress(null);
+    showToast('Anulowano przetwarzanie odszumiania.');
+  }, [showToast]);
+
+  const handleChangeDenoiseMode = useCallback(
+    (nextMode: DenoiseMode) => {
+      setDenoiseError(null);
+      denoiseAbortRef.current?.abort();
+      setLightroom((prev) => ({ ...prev, denoiseMode: nextMode }));
+      if (denoiseTargetSrc && (lightroom.denoiseAmount ?? 0) > 0) {
+        if (!getCachedDenoise(denoiseTargetSrc, nextMode)) {
+          autoHydrateKeyRef.current = `${nextMode}::${denoiseTargetSrc}`;
+          setTimeout(() => handleRunDenoise(nextMode, true), 30);
+        } else {
+          setDenoiseCacheTick((t) => t + 1);
+          setTimeout(() => commitHistory(), 20);
+        }
+      }
+    },
+    [denoiseTargetSrc, lightroom.denoiseAmount, handleRunDenoise, commitHistory]
+  );
+
+  const handleChangeDenoiseAmount = useCallback(
+    (amt: number) => {
+      setLightroom((prev) => ({ ...prev, denoiseAmount: amt }));
+      if (amt > 0 && denoiseTargetSrc && !getCachedDenoise(denoiseTargetSrc, denoiseMode)) {
+        if (denoiseDebounceRef.current) window.clearTimeout(denoiseDebounceRef.current);
+        denoiseDebounceRef.current = window.setTimeout(() => {
+          autoHydrateKeyRef.current = `${denoiseMode}::${denoiseTargetSrc}`;
+          handleRunDenoise(denoiseMode, false);
+        }, denoiseMode === 'standard' ? 240 : 420);
+      }
+    },
+    [denoiseTargetSrc, denoiseMode, handleRunDenoise]
+  );
+
+  const handleApplyDenoise = useCallback(() => {
+    if ((lightroom.denoiseAmount ?? 0) === 0) {
+      setLightroom((prev) => ({ ...prev, denoiseAmount: 65 }));
+    }
+    if (denoiseTargetSrc && getCachedDenoise(denoiseTargetSrc, denoiseMode)) {
+      setDenoiseCacheTick((t) => t + 1);
+      setTimeout(() => commitHistory(), 20);
+      showToast('Zastosowano odszumianie.');
+      return;
+    }
+    autoHydrateKeyRef.current = denoiseTargetSrc ? `${denoiseMode}::${denoiseTargetSrc}` : null;
+    handleRunDenoise(denoiseMode, true);
+  }, [lightroom.denoiseAmount, denoiseTargetSrc, denoiseMode, commitHistory, handleRunDenoise, showToast]);
+
+  const handleResetDenoise = useCallback(() => {
+    if (denoiseDebounceRef.current) {
+      window.clearTimeout(denoiseDebounceRef.current);
+      denoiseDebounceRef.current = null;
+    }
+    denoiseAbortRef.current?.abort();
+    setDenoiseError(null);
+    setLightroom((prev) => ({ ...prev, denoiseAmount: 0 }));
+    setTimeout(() => commitHistory(), 20);
+    showToast('Zresetowano ustawienia odszumiania (0%).');
+  }, [commitHistory, showToast]);
+
+  // Studio Lighting (Relight) Handlers — max 3 lights, non-destructive
+  const handleAddStudioLight = useCallback(() => {
+    const current = lightroom.studioLights ?? [];
+    if (current.length >= 3) {
+      showToast('Możesz dodać maksymalnie 3 źródła światła na jedno zdjęcie.', 'info');
+      return;
+    }
+    const created = createDefaultStudioLight(current.length, 'spot', landmarks);
+    setLightroom((prev) => ({
+      ...prev,
+      studioLights: [...(prev.studioLights ?? []), created],
+    }));
+    setSelectedLightId(created.id);
+    setTimeout(() => commitHistory(), 20);
+  }, [lightroom.studioLights, landmarks, commitHistory, showToast]);
+
+  const handleUpdateStudioLight = useCallback((id: string, patch: Partial<StudioLight>) => {
+    setLightroom((prev) => ({
+      ...prev,
+      studioLights: (prev.studioLights ?? []).map((l) =>
+        l.id === id ? { ...l, ...patch } : l
+      ),
+    }));
+  }, []);
+
+  const handleDeleteStudioLight = useCallback(
+    (id: string) => {
+      const remaining = (lightroom.studioLights ?? []).filter((l) => l.id !== id);
+      setLightroom((prev) => ({
+        ...prev,
+        studioLights: (prev.studioLights ?? []).filter((l) => l.id !== id),
+      }));
+      setSelectedLightId((prev) => (prev === id ? remaining[0]?.id ?? null : prev));
+      setTimeout(() => commitHistory(), 20);
+    },
+    [lightroom.studioLights, commitHistory]
+  );
+
+  const handleApplyStudioLightPreset = useCallback(
+    (presetId: StudioLightPreset['id']) => {
+      const preset = STUDIO_LIGHT_PRESETS.find((p) => p.id === presetId);
+      if (!preset) return;
+      const built = preset.buildLights(landmarks).slice(0, 3);
+      setLightroom((prev) => ({
+        ...prev,
+        studioLights: built,
+      }));
+      setSelectedLightId(built[0]?.id ?? null);
+      setTimeout(() => commitHistory(), 20);
+      if (preset.requiresMask && !hasSubjectMask) {
+        showToast(
+          'Brak maski postaci — użyj „Usuń tło” lub „GrabCut” albo wczytaj PNG z przezroczystością, aby zobaczyć światło konturowe.',
+          'info'
+        );
+      } else {
+        showToast(`Zastosowano oświetlenie: ${preset.name}.`);
+      }
+    },
+    [landmarks, hasSubjectMask, commitHistory, showToast]
+  );
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#121214] text-[#ECECEF] overflow-hidden">
       {/* Top Studio Header (Strict 3-zone contract) */}
       <TopBar
         activeModule={leftModule}
-        onSelectModule={setLeftModule}
+        isFaceInspectorActive={rightTab === 'retouch'}
+        onSelectModule={handleSelectLeftModule}
+        onOpenFaceInspector={() => setRightTab('retouch')}
         onOpenExport={() => setExportOpen(true)}
       />
 
@@ -1904,16 +2295,7 @@ export default function App() {
           onSelectTemplate={handleSelectTemplate}
           onToggleSafeZones={() => setShowSafeZones((s) => !s)}
           onApplyQuickLayout={handleApplyQuickLayout}
-          onApplyLightroomPreset={(vals) => {
-            const base: LightroomSettings = JSON.parse(JSON.stringify(DEFAULT_LIGHTROOM));
-            setLightroom({
-              ...base,
-              ...vals,
-              hsl: vals.hsl ? { ...base.hsl, ...vals.hsl } : base.hsl,
-            });
-            setTimeout(() => commitHistory(), 20);
-          }}
-          onAutoGradeAI={handleAutoGradeAI}
+          onApplyLightroomPreset={handleApplyLightroomPreset}
           onUpdateBackground={(patch) => setBackground((prev) => ({ ...prev, ...patch }))}
           onDeleteBackgroundLayer={handleDeleteBackgroundLayer}
           onToggleBgEyedropper={() => {
@@ -1948,10 +2330,9 @@ export default function App() {
           onDeleteCustomGradient={(id) =>
             setCustomGradients((prev) => prev.filter((g) => g.id !== id))
           }
-          onRemoveBackground={handleRemoveBackground}
           onOpenGrabCutModal={handleOpenGrabCutModal}
+          onOpenBiRefNetModal={handleOpenBiRefNetModal}
           onRestoreOriginalBackground={handleRestoreOriginalBackground}
-          onExtractLayers={handleExtractLayers}
           onAddText={handleAddText}
           onSaveCustomTextTemplate={(name, layer) => {
             const {
@@ -2034,7 +2415,6 @@ export default function App() {
           onReplaceLayerWithAi={handleReplaceLayerWithAi}
           onSetAiBackgroundImage={handleSetAiBackgroundImage}
           onOpenAiAsNewProject={handleOpenAiAsNewProject}
-          onSwitchModule={setLeftModule}
           onShowToast={showToast}
         />
 
@@ -2072,8 +2452,7 @@ export default function App() {
           onCommitHistory={commitHistory}
           onUndo={handleUndo}
           onRedo={handleRedo}
-          onRemoveBackground={handleRemoveBackground}
-          onExtractLayers={handleExtractLayers}
+          onOpenBiRefNetModal={handleOpenBiRefNetModal}
           onUpdateBeforeAfter={(patch) => setBeforeAfter((prev) => ({ ...prev, ...patch }))}
           onRenderedCanvas={handleRenderedCanvas}
           onDropImageFile={handleUploadPhoto}
@@ -2090,6 +2469,13 @@ export default function App() {
           onUpdateMaskBrush={(patch) => setMaskBrush((prev) => ({ ...prev, ...patch }))}
           onStartMaskEdit={handleStartMaskEdit}
           onInvertMask={handleInvertLayerMask}
+          requestedZoom={requestedZoom}
+          onZoomModeChange={setCurrentZoomMode}
+          studioLights={lightroom.studioLights ?? []}
+          selectedLightId={selectedLightId}
+          onSelectLight={setSelectedLightId}
+          onUpdateLight={handleUpdateStudioLight}
+          onLightDragStateChange={setIsDraggingRelight}
         />
 
         {/* Right Lightroom / CapCut Face Retouch / Layers Inspector */}
@@ -2132,16 +2518,18 @@ export default function App() {
           }
           onResetLightroom={() => {
             setLightroom(JSON.parse(JSON.stringify(DEFAULT_LIGHTROOM)));
+            setSelectedLightId(null);
             setTimeout(() => commitHistory(), 20);
           }}
-          onAutoGradeAI={handleAutoGradeAI}
+          onApplyLightroomPreset={handleApplyLightroomPreset}
           onUpdateRetouch={(patch) => setRetouch((prev) => ({ ...prev, ...patch }))}
           onResetRetouch={() => {
             setRetouch({ ...DEFAULT_RETOUCH });
             setTimeout(() => commitHistory(), 20);
           }}
-          onDetectFaceAI={handleDetectFaceAI}
+          onDetectFaceLocal={handleDetectFaceLocal}
           onToggleFaceGuides={() => setShowFaceGuides((g) => !g)}
+          onOpenYuNetModal={handleOpenYuNetModal}
           onSelectLayer={(id) => {
             setSelectedLayerId(id);
             const target = layers.find((l) => l.id === id);
@@ -2153,8 +2541,8 @@ export default function App() {
           onReorderLayer={handleReorderLayer}
           onDuplicateLayer={handleDuplicateLayer}
           onDeleteLayer={handleDeleteLayer}
-          onRemoveBackground={handleRemoveBackground}
-          onExtractLayers={handleExtractLayers}
+          onOpenBiRefNetModal={handleOpenBiRefNetModal}
+          onOpenGrabCutModal={handleOpenGrabCutModal}
           onCenterSelectedLayer={() => {
             if (!selectedLayerId) return;
             handleUpdateLayer(selectedLayerId, { x: canvasWidth / 2, y: canvasHeight / 2 });
@@ -2166,6 +2554,34 @@ export default function App() {
           onResetMask={handleResetLayerMask}
           onRemoveMask={handleRemoveLayerMask}
           onCommitHistory={commitHistory}
+          denoiseProcessing={denoiseProcessing}
+          denoiseProgress={denoiseProgress}
+          denoiseError={denoiseError}
+          denoiseCachedResult={denoiseCachedResult}
+          denoiseSourceImageEl={denoiseSourceImageEl}
+          beforeAfterEnabled={beforeAfter.enabled}
+          isZoom100={currentZoomMode === 1}
+          onChangeDenoiseMode={handleChangeDenoiseMode}
+          onChangeDenoiseAmount={handleChangeDenoiseAmount}
+          onApplyDenoise={handleApplyDenoise}
+          onResetDenoise={handleResetDenoise}
+          onCancelDenoise={handleCancelDenoise}
+          onToggleBeforeAfter={() =>
+            setBeforeAfter((prev) => ({ ...prev, enabled: !prev.enabled, mode: 'split' }))
+          }
+          onToggleZoom100={() =>
+            setRequestedZoom({
+              mode: currentZoomMode === 1 ? 'fit' : 1,
+              tick: Date.now(),
+            })
+          }
+          selectedLightId={selectedLightId}
+          hasSubjectMask={hasSubjectMask}
+          onSelectLight={setSelectedLightId}
+          onAddLight={handleAddStudioLight}
+          onUpdateLight={handleUpdateStudioLight}
+          onDeleteLight={handleDeleteStudioLight}
+          onApplyLightPreset={handleApplyStudioLightPreset}
         />
       </div>
 
@@ -2195,6 +2611,23 @@ export default function App() {
         targetLayer={grabCutTargetLayer}
         onClose={() => setGrabCutOpen(false)}
         onApplyMask={handleApplyGrabCutMask}
+      />
+
+      {/* Local Non-AI OpenCV YuNet ONNX Face Detection & Smart Crop Modal */}
+      <YuNetCropModal
+        isOpen={yuNetModal.open}
+        initialMode={yuNetModal.mode}
+        targetLayer={grabCutTargetLayer}
+        onClose={() => setYuNetModal((prev) => ({ ...prev, open: false }))}
+        onApplyCrop={handleApplyYuNetCrop}
+      />
+
+      {/* BiRefNet Lite Local ONNX Background Removal & Quality Comparison Modal */}
+      <BiRefNetCompareModal
+        isOpen={isBiRefNetModalOpen}
+        targetLayer={grabCutTargetLayer}
+        onClose={() => setIsBiRefNetModalOpen(false)}
+        onAcceptMask={handleAcceptBiRefNetMask}
       />
 
       {/* Subtle Studio Notification Toast */}

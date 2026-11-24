@@ -10,6 +10,7 @@ import {
 } from '../types/editor';
 import { getCanvasFontFamily } from '../data/presets';
 import { applyCapCutFaceRetouch, applyLightroomDevelop } from './imageProcessing';
+import { blendDenoisedImageData } from './denoiseEngine';
 
 function drawRoundedRectPath(
   ctx: CanvasRenderingContext2D,
@@ -655,7 +656,7 @@ export function drawTextLayer(ctx: CanvasRenderingContext2D, layer: TextLayer) {
   ctx.restore();
 }
 
-// Process a photo image with Lightroom + CapCut Retouch + Optional Subject Mask Refinement
+// Process a photo image with Denoise + CapCut Retouch + Lightroom Develop
 export function buildProcessedPhotoCanvas(
   img: HTMLImageElement,
   lr: LightroomSettings,
@@ -664,7 +665,8 @@ export function buildProcessedPhotoCanvas(
   applyDevelop: boolean,
   applyRetouch: boolean,
   maxWorkingDim = 1200,
-  cropBox?: { x: number; y: number; w: number; h: number }
+  cropBox?: { x: number; y: number; w: number; h: number },
+  denoisedSourceCanvas?: HTMLCanvasElement | null
 ): HTMLCanvasElement {
   const sx = cropBox ? Math.round(cropBox.x * img.naturalWidth) : 0;
   const sy = cropBox ? Math.round(cropBox.y * img.naturalHeight) : 0;
@@ -681,8 +683,14 @@ export function buildProcessedPhotoCanvas(
   const ctx = c.getContext('2d', { willReadFrequently: true })!;
   ctx.drawImage(img, sx, sy, sw, sh, 0, 0, w, h);
 
-  if (applyRetouch || applyDevelop) {
+  const denoiseAmount = lr.denoiseAmount ?? 0;
+  const needsDenoiseBlend = Boolean(applyDevelop && denoiseAmount > 0 && denoisedSourceCanvas);
+
+  if (needsDenoiseBlend || applyRetouch || applyDevelop) {
     let imgData = ctx.getImageData(0, 0, w, h);
+    if (needsDenoiseBlend && denoisedSourceCanvas) {
+      blendDenoisedImageData(imgData, denoisedSourceCanvas, denoiseAmount, cropBox);
+    }
     if (applyRetouch) {
       imgData = applyCapCutFaceRetouch(imgData, retouch, landmarks);
     }

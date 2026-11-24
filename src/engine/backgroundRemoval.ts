@@ -50,134 +50,38 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 export async function removeBackgroundPrecise(
   imageSrc: string,
   onProgress?: (p: BgRemovalProgress) => void
-): Promise<{ cutoutDataUrl: string; engine: 'neural-isnet' | 'gemini-contour-matting' }> {
-  onProgress?.({ stage: 'Ładowanie sieci neuronowej segmentacji...', percent: 12 });
+): Promise<{ cutoutDataUrl: string; engine: 'neural-isnet' }> {
+  onProgress?.({ stage: 'Ładowanie lokalnej sieci neuronowej segmentacji...', percent: 12 });
 
-  try {
-    const img = await loadImageElement(imageSrc);
-    const canvas = document.createElement('canvas');
-    // Cap processing size at 1400px for crisp quality & rapid turnaround
-    const scale = Math.min(1, 1400 / Math.max(img.naturalWidth, img.naturalHeight));
-    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-    const ctx = canvas.getContext('2d')!;
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const img = await loadImageElement(imageSrc);
+  const canvas = document.createElement('canvas');
+  const scale = Math.min(1, 1400 / Math.max(img.naturalWidth, img.naturalHeight));
+  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+  const ctx = canvas.getContext('2d')!;
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-    const inputBlob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Blob conversion failed'))), 'image/png');
-    });
+  const inputBlob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Blob conversion failed'))), 'image/png');
+  });
 
-    const resultBlob = await removeBackground(inputBlob, {
-      model: 'isnet_fp16',
-      output: { format: 'image/png', quality: 1 },
-      progress: (key: string, current: number, total: number) => {
-        const ratio = total > 0 ? current / total : 0;
-        const pct = Math.min(96, Math.max(15, Math.round(15 + ratio * 80)));
-        const stageLabel = key.includes('fetch')
-          ? 'Pobieranie wag modelu AI (jednorazowo)...'
-          : 'Precyzyjne wycinanie postaci i włosów...';
-        onProgress?.({ stage: stageLabel, percent: pct });
-      },
-    });
+  const resultBlob = await removeBackground(inputBlob, {
+    model: 'isnet_fp16',
+    output: { format: 'image/png', quality: 1 },
+    progress: (key: string, current: number, total: number) => {
+      const ratio = total > 0 ? current / total : 0;
+      const pct = Math.min(96, Math.max(15, Math.round(15 + ratio * 80)));
+      const stageLabel = key.includes('fetch')
+        ? 'Pobieranie wag modelu lokalnego...'
+        : 'Segmentacja porównawcza ISNet...';
+      onProgress?.({ stage: stageLabel, percent: pct });
+    },
+  });
 
-    onProgress?.({ stage: 'Finalizacja przezroczystości PNG...', percent: 98 });
-    const cutoutDataUrl = await blobToDataUrl(resultBlob);
-    onProgress?.({ stage: 'Gotowe', percent: 100 });
-    return { cutoutDataUrl, engine: 'neural-isnet' };
-  } catch (neuralErr) {
-    console.warn('[removeBackgroundPrecise] Primary neural engine unavailable, switching to Gemini contour + alpha matting:', neuralErr);
-    onProgress?.({ stage: 'Analiza konturu postaci przez Gemini AI...', percent: 45 });
-
-    const dataUrl = await imageToDataUrl(imageSrc, 1024, 'image/jpeg', 0.88);
-    const resp = await fetch('/api/ai/segment-contour', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ imageDataUrl: dataUrl }),
-    });
-    if (!resp.ok) {
-      const errData = await resp.json().catch(() => ({}));
-      throw new Error(errData.error || 'Nie udało się usunąć tła.');
-    }
-    const { polygon } = (await resp.json()) as { polygon: Array<{ x: number; y: number }> };
-    if (!polygon || polygon.length < 3) {
-      throw new Error('Model AI nie rozpoznał wyraźnej postaci na zdjęciu.');
-    }
-
-    onProgress?.({ stage: 'Wygładzanie krawędzi i matowanie alfa...', percent: 80 });
-    const img = await loadImageElement(imageSrc);
-    const w = img.naturalWidth;
-    const h = img.naturalHeight;
-
-    // Draw smooth feathered polygon mask
-    const maskCanvas = document.createElement('canvas');
-    maskCanvas.width = w;
-    maskCanvas.height = h;
-    const mctx = maskCanvas.getContext('2d')!;
-    mctx.fillStyle = '#000000';
-    mctx.fillRect(0, 0, w, h);
-    mctx.save();
-    mctx.filter = `blur(${Math.max(2, Math.round(Math.min(w, h) * 0.004))}px)`;
-    mctx.beginPath();
-    polygon.forEach((pt, idx) => {
-      const px = pt.x * w;
-      const py = pt.y * h;
-      if (idx === 0) mctx.moveTo(px, py);
-      else mctx.lineTo(px, py);
-    });
-    mctx.closePath();
-    mctx.fillStyle = '#FFFFFF';
-    mctx.fill();
-    mctx.restore();
-
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = w;
-    outCanvas.height = h;
-    const octx = outCanvas.getContext('2d')!;
-    octx.drawImage(img, 0, 0, w, h);
-    const imgData = octx.getImageData(0, 0, w, h);
-    const maskData = mctx.getImageData(0, 0, w, h).data;
-
-    // Sample border background color to refine outer halo pixels
-    let bgR = 0;
-    let bgG = 0;
-    let bgB = 0;
-    let bgCount = 0;
-    for (let i = 0; i < imgData.data.length; i += 16) {
-      if (maskData[i] < 10) {
-        bgR += imgData.data[i];
-        bgG += imgData.data[i + 1];
-        bgB += imgData.data[i + 2];
-        bgCount++;
-      }
-    }
-    if (bgCount > 0) {
-      bgR /= bgCount;
-      bgG /= bgCount;
-      bgB /= bgCount;
-    }
-
-    for (let i = 0; i < imgData.data.length; i += 4) {
-      let a = maskData[i];
-      // Refine semi-transparent edge band using color distance from average background
-      if (a > 10 && a < 245 && bgCount > 0) {
-        const dr = imgData.data[i] - bgR;
-        const dg = imgData.data[i + 1] - bgG;
-        const db = imgData.data[i + 2] - bgB;
-        const dist = Math.sqrt(dr * dr + dg * dg + db * db);
-        if (dist < 42) {
-          a = Math.round(a * (dist / 42));
-        }
-      }
-      imgData.data[i + 3] = a;
-    }
-    octx.putImageData(imgData, 0, 0);
-
-    onProgress?.({ stage: 'Gotowe', percent: 100 });
-    return {
-      cutoutDataUrl: outCanvas.toDataURL('image/png'),
-      engine: 'gemini-contour-matting',
-    };
-  }
+  onProgress?.({ stage: 'Finalizacja przezroczystości PNG...', percent: 98 });
+  const cutoutDataUrl = await blobToDataUrl(resultBlob);
+  onProgress?.({ stage: 'Gotowe', percent: 100 });
+  return { cutoutDataUrl, engine: 'neural-isnet' };
 }
 
 /**

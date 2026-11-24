@@ -1,20 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Columns2,
+  Compass,
   Contrast,
   Copy,
   Crop,
   Eraser,
   Eye,
-  Layers,
   Loader2,
   Maximize2,
   Paintbrush,
   Pipette,
   Redo2,
   RotateCw,
+  Sparkles,
   SplitSquareHorizontal,
   SquareDashedBottom,
+  Sun,
   Trash2,
   Undo2,
   X,
@@ -29,6 +31,7 @@ import {
   FaceLandmarks,
   MaskBrushSettings,
   PhotoLayer,
+  StudioLight,
   TextLayer,
 } from '../types/editor';
 import { CANVAS_TEMPLATES } from '../data/presets';
@@ -64,8 +67,7 @@ interface InteractiveCanvasProps {
   onCommitHistory: () => void;
   onUndo: () => void;
   onRedo: () => void;
-  onRemoveBackground: () => void;
-  onExtractLayers: () => void;
+  onOpenBiRefNetModal: () => void;
   onUpdateBeforeAfter: (patch: Partial<BeforeAfterState>) => void;
   onRenderedCanvas: (canvas: HTMLCanvasElement) => void;
   onDropImageFile: (file: File) => void;
@@ -77,6 +79,13 @@ interface InteractiveCanvasProps {
   onUpdateMaskBrush: (patch: Partial<MaskBrushSettings>) => void;
   onStartMaskEdit: (layerId: string, fillVisible?: boolean) => void;
   onInvertMask: (layerId: string) => void;
+  requestedZoom?: { mode: 'fit' | number; tick: number } | null;
+  onZoomModeChange?: (mode: 'fit' | number) => void;
+  studioLights?: StudioLight[];
+  selectedLightId?: string | null;
+  onSelectLight?: (id: string | null) => void;
+  onUpdateLight?: (id: string, patch: Partial<StudioLight>) => void;
+  onLightDragStateChange?: (dragging: boolean) => void;
 }
 
 type HandleType = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'rotate';
@@ -109,8 +118,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
   onCommitHistory,
   onUndo,
   onRedo,
-  onRemoveBackground,
-  onExtractLayers,
+  onOpenBiRefNetModal,
   onUpdateBeforeAfter,
   onRenderedCanvas,
   onDropImageFile,
@@ -122,6 +130,13 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
   onUpdateMaskBrush,
   onStartMaskEdit,
   onInvertMask,
+  requestedZoom,
+  onZoomModeChange,
+  studioLights = [],
+  selectedLightId = null,
+  onSelectLight,
+  onUpdateLight,
+  onLightDragStateChange,
 }) => {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const afterCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -156,6 +171,18 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
     b: number;
   } | null>(null);
   const zoomHudTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    onZoomModeChange?.(zoomMode);
+  }, [zoomMode, onZoomModeChange]);
+
+  useEffect(() => {
+    if (!requestedZoom) return;
+    setZoomMode(requestedZoom.mode);
+    setZoomHudVisible(true);
+    if (zoomHudTimerRef.current) window.clearTimeout(zoomHudTimerRef.current);
+    zoomHudTimerRef.current = window.setTimeout(() => setZoomHudVisible(false), 1200);
+  }, [requestedZoom]);
 
   // Measure viewport container
   useEffect(() => {
@@ -424,8 +451,9 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
 
   // Drag / Move / Transform state
   const dragStateRef = useRef<{
-    kind: 'move' | 'handle' | 'face';
+    kind: 'move' | 'handle' | 'face' | 'light-pos' | 'light-angle';
     layerId?: string;
+    lightId?: string;
     handle?: HandleType;
     startClientX: number;
     startClientY: number;
@@ -688,6 +716,42 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
       return;
     }
 
+    if (ds.kind === 'light-pos' && ds.lightId) {
+      const targetPhoto =
+        layers.find(
+          (l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')
+        ) ?? layers.find((l): l is PhotoLayer => l.type === 'photo');
+      if (!targetPhoto) return;
+      const pt = clientToCanvas(e.clientX, e.clientY);
+      const norm = canvasPointToLayerNorm(targetPhoto, pt.x, pt.y);
+      const u = Math.max(0.02, Math.min(0.98, norm.u));
+      const v = Math.max(0.02, Math.min(0.98, norm.v));
+      onUpdateLight?.(ds.lightId, {
+        x: Number(u.toFixed(4)),
+        y: Number(v.toFixed(4)),
+      });
+      return;
+    }
+
+    if (ds.kind === 'light-angle' && ds.lightId) {
+      const targetPhoto =
+        layers.find(
+          (l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')
+        ) ?? layers.find((l): l is PhotoLayer => l.type === 'photo');
+      const light = studioLights.find((l) => l.id === ds.lightId);
+      if (!targetPhoto || !light) return;
+      const pt = clientToCanvas(e.clientX, e.clientY);
+      const norm = canvasPointToLayerNorm(targetPhoto, pt.x, pt.y);
+      const dxPx = (norm.u - light.x) * targetPhoto.width;
+      const dyPx = (norm.v - light.y) * targetPhoto.height;
+      if (Math.hypot(dxPx, dyPx) > 4) {
+        const rawDeg = Math.round((Math.atan2(dyPx, dxPx) * 180) / Math.PI);
+        const angle = ((rawDeg % 360) + 360) % 360;
+        onUpdateLight?.(ds.lightId, { angle });
+      }
+      return;
+    }
+
     if (!ds.layerId) return;
 
     if (ds.kind === 'move') {
@@ -797,9 +861,13 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
       setIsRotatingLayer(false);
     }
     if (dragStateRef.current) {
+      const finishedKind = dragStateRef.current.kind;
       dragStateRef.current = null;
       setSnapGuideX(false);
       setSnapGuideY(false);
+      if (finishedKind === 'light-pos' || finishedKind === 'light-angle') {
+        onLightDragStateChange?.(false);
+      }
       onCommitHistory();
     }
   };
@@ -814,6 +882,8 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
   const mainPhotoForGuides = layers.find(
     (l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')
   );
+  const targetPhotoForLights =
+    mainPhotoForGuides ?? layers.find((l): l is PhotoLayer => l.type === 'photo') ?? null;
 
   const showSplitOverlay = beforeAfter.enabled && beforeAfter.mode === 'split';
   const showSideBySide = beforeAfter.enabled && beforeAfter.mode === 'side-by-side';
@@ -869,26 +939,17 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
 
       {/* Studio Workspace Action Toolbar */}
       <div className="h-11 bg-[#16161A] border-b border-[#26262C] px-3.5 flex items-center justify-between gap-3 shrink-0 overflow-x-auto">
-        {/* Left: Core AI Action Buttons + Undo/Redo */}
+        {/* Left: Local BiRefNet Background Removal + Smart Crop + Mask */}
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             disabled={isBusy}
-            onClick={onRemoveBackground}
+            onClick={onOpenBiRefNetModal}
+            title="Usuń tło lokalnym modelem BiRefNet Lite (włosy, krawędzie, maska)"
             className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-[12px] font-semibold text-white transition-colors whitespace-nowrap cursor-pointer"
           >
             <Eraser className="w-3.5 h-3.5" />
             Usuń tło
-          </button>
-
-          <button
-            type="button"
-            disabled={isBusy}
-            onClick={onExtractLayers}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#22222A] hover:bg-[#2C2C36] border border-[#32323E] disabled:opacity-50 text-[12px] font-medium text-[#ECECEF] transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <Layers className="w-3.5 h-3.5 text-[#60A5FA]" />
-            Wyodrębnij warstwy
           </button>
 
           <button
@@ -1097,6 +1158,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
             onPointerDown={handleStagePointerDown}
             onPointerMove={handleStagePointerMove}
             onPointerUp={handleStagePointerUp}
+            onPointerCancel={handleStagePointerUp}
             onPointerLeave={() => {
               if (eyedropperActive) setHoverSample(null);
               if (maskBrush.active) setBrushCursor(null);
@@ -1258,6 +1320,151 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
                   }}
                   className="absolute -translate-x-1/2 -translate-y-1/2 w-5 h-2 rounded-full border border-[#F472B6]"
                 />
+              </div>
+            )}
+
+            {/* Virtual Studio Lighting (Relight) On-Canvas Interactive Handles (Never Exported) */}
+            {!isHoldingOriginal &&
+              !showSplitOverlay &&
+              !maskBrush.active &&
+              !eyedropperActive &&
+              targetPhotoForLights &&
+              studioLights.length > 0 && (
+              <div
+                className="absolute pointer-events-none z-[25] overflow-visible"
+                style={{
+                  left: targetPhotoForLights.x * scale,
+                  top: targetPhotoForLights.y * scale,
+                  width: targetPhotoForLights.width * scale,
+                  height: targetPhotoForLights.height * scale,
+                  transform: `translate(-50%, -50%) rotate(${targetPhotoForLights.rotation}deg)`,
+                }}
+              >
+                {studioLights.map((light, idx) => {
+                  const activeSelId = selectedLightId ?? studioLights[0]?.id ?? null;
+                  const isSel = light.id === activeSelId;
+                  const leftPct = `${light.x * 100}%`;
+                  const topPct = `${light.y * 100}%`;
+                  const sizeNorm = Math.max(0, Math.min(1, light.size / 100));
+                  const maxPhotoDisp =
+                    Math.max(targetPhotoForLights.width, targetPhotoForLights.height) * scale;
+                  const spotDiameter = Math.round((0.14 + sizeNorm * 0.72) * maxPhotoDisp * 1.4);
+                  const accentColor = light.useCustomColor
+                    ? light.color
+                    : light.type === 'directional'
+                    ? '#38BDF8'
+                    : light.type === 'rim'
+                    ? '#A78BFA'
+                    : '#FBBF24';
+
+                  return (
+                    <React.Fragment key={light.id}>
+                      {/* Spot area boundary circle */}
+                      {isSel && light.enabled && light.type === 'spot' && (
+                        <div
+                          style={{
+                            left: leftPct,
+                            top: topPct,
+                            width: spotDiameter,
+                            height: spotDiameter,
+                            borderColor: accentColor,
+                          }}
+                          className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-dashed opacity-55 pointer-events-none"
+                        />
+                      )}
+
+                      {/* Directional angle arrow + draggable tip */}
+                      {isSel && light.type === 'directional' && (
+                        <div
+                          style={{
+                            left: leftPct,
+                            top: topPct,
+                            width: 78,
+                            transform: `translateY(-50%) rotate(${light.angle}deg)`,
+                            transformOrigin: '0 50%',
+                          }}
+                          className="absolute h-6 flex items-center pointer-events-none"
+                        >
+                          <div
+                            style={{ backgroundColor: accentColor }}
+                            className="w-full h-[2px] opacity-85 shadow-[0_0_6px_rgba(0,0,0,0.85)]"
+                          />
+                          <div
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              stageRef.current?.setPointerCapture(e.pointerId);
+                              onSelectLight?.(light.id);
+                              onLightDragStateChange?.(true);
+                              dragStateRef.current = {
+                                kind: 'light-angle',
+                                lightId: light.id,
+                                startClientX: e.clientX,
+                                startClientY: e.clientY,
+                                origX: light.x,
+                                origY: light.y,
+                                origW: 0,
+                                origH: 0,
+                                origRot: light.angle,
+                              };
+                            }}
+                            style={{ borderColor: accentColor }}
+                            title={`Obróć kierunek światła (${light.angle}°)`}
+                            className="w-4 h-4 -ml-2 rounded-full bg-[#14141A] border-2 shadow-lg pointer-events-auto cursor-crosshair shrink-0 flex items-center justify-center hover:scale-125 transition-transform"
+                          >
+                            <span
+                              style={{ backgroundColor: accentColor }}
+                              className="w-1.5 h-1.5 rounded-full"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Main draggable light source bulb node */}
+                      <button
+                        type="button"
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          stageRef.current?.setPointerCapture(e.pointerId);
+                          onSelectLight?.(light.id);
+                          onLightDragStateChange?.(true);
+                          dragStateRef.current = {
+                            kind: 'light-pos',
+                            lightId: light.id,
+                            startClientX: e.clientX,
+                            startClientY: e.clientY,
+                            origX: light.x,
+                            origY: light.y,
+                            origW: 0,
+                            origH: 0,
+                            origRot: light.angle,
+                          };
+                        }}
+                        style={{
+                          left: leftPct,
+                          top: topPct,
+                          borderColor: isSel ? accentColor : 'rgba(255,255,255,0.45)',
+                        }}
+                        title={`Źródło światła ${idx + 1} (${light.intensity}%) — przeciągnij, aby przesunąć`}
+                        className={`absolute -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full border-2 flex items-center justify-center shadow-[0_2px_10px_rgba(0,0,0,0.85)] pointer-events-auto cursor-grab active:cursor-grabbing transition-transform ${
+                          isSel ? 'bg-[#181820] scale-110' : 'bg-[#141418]/85 hover:scale-105'
+                        } ${!light.enabled ? 'opacity-45' : ''}`}
+                      >
+                        {light.type === 'spot' && (
+                          <Sun className="w-3.5 h-3.5" style={{ color: accentColor }} />
+                        )}
+                        {light.type === 'directional' && (
+                          <Compass className="w-3.5 h-3.5" style={{ color: accentColor }} />
+                        )}
+                        {light.type === 'rim' && (
+                          <Sparkles className="w-3.5 h-3.5" style={{ color: accentColor }} />
+                        )}
+                        <span className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-[#111115] border border-[#32323E] text-[9px] font-mono-num font-bold text-white flex items-center justify-center">
+                          {idx + 1}
+                        </span>
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
               </div>
             )}
 

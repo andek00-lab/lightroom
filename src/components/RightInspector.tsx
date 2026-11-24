@@ -6,17 +6,17 @@ import {
   ChevronRight,
   Contrast,
   Copy,
+  Crop,
   Eraser,
   Eye,
   EyeOff,
   Image as ImageIcon,
-  Layers,
   Lock,
   Paintbrush,
   RotateCcw,
   ScanFace,
+  Scissors,
   Shapes,
-  Sparkles,
   SquareDashedBottom,
   Trash2,
   Type as TypeIcon,
@@ -25,6 +25,7 @@ import {
 import {
   BackgroundSettings,
   BlendMode,
+  DenoiseMode,
   EditorLayer,
   FaceLandmarks,
   FaceRetouchSettings,
@@ -32,10 +33,14 @@ import {
   LightroomSettings,
   MaskBrushSettings,
   RightTabId,
+  StudioLight,
   ToneCurvePoint,
 } from '../types/editor';
-import { RETOUCH_PRESETS } from '../data/presets';
+import { LIGHTROOM_PRESETS, RETOUCH_PRESETS, StudioLightPreset } from '../data/presets';
+import { CachedDenoiseResult, DenoiseProgress } from '../engine/denoiseEngine';
+import { DenoiseSection } from './DenoiseSection';
 import { HistogramView } from './HistogramView';
+import { StudioRelightSection } from './StudioRelightSection';
 import { StudioSlider } from './StudioSlider';
 import { ToneCurveEditor } from './ToneCurveEditor';
 
@@ -65,19 +70,20 @@ interface RightInspectorProps {
   ) => void;
   onUpdateCurve: (channel: 'rgb' | 'r' | 'g' | 'b', pts: ToneCurvePoint[]) => void;
   onResetLightroom: () => void;
-  onAutoGradeAI: () => void;
+  onApplyLightroomPreset: (values: Partial<LightroomSettings>) => void;
   onUpdateRetouch: (patch: Partial<FaceRetouchSettings>) => void;
   onResetRetouch: () => void;
-  onDetectFaceAI: () => void;
+  onDetectFaceLocal: () => void;
   onToggleFaceGuides: () => void;
+  onOpenYuNetModal: (mode: 'detect' | 'crop') => void;
   onSelectLayer: (id: string) => void;
   onUpdateLayer: (id: string, patch: Partial<EditorLayer>) => void;
   onMoveLayer: (id: string, direction: 'up' | 'down') => void;
   onReorderLayer: (fromId: string, toId: string) => void;
   onDuplicateLayer: (id: string) => void;
   onDeleteLayer: (id: string) => void;
-  onRemoveBackground: () => void;
-  onExtractLayers: () => void;
+  onOpenBiRefNetModal: () => void;
+  onOpenGrabCutModal: () => void;
   onCenterSelectedLayer: () => void;
   onUpdateMaskBrush: (patch: Partial<MaskBrushSettings>) => void;
   onStartMaskEdit: (layerId: string, fillVisible?: boolean) => void;
@@ -85,6 +91,27 @@ interface RightInspectorProps {
   onResetMask: (layerId: string, fillVisible: boolean) => void;
   onRemoveMask: (layerId: string) => void;
   onCommitHistory: () => void;
+  denoiseProcessing: boolean;
+  denoiseProgress: DenoiseProgress | null;
+  denoiseError: string | null;
+  denoiseCachedResult: CachedDenoiseResult | null;
+  denoiseSourceImageEl: HTMLImageElement | null;
+  beforeAfterEnabled: boolean;
+  isZoom100: boolean;
+  onChangeDenoiseMode: (mode: DenoiseMode) => void;
+  onChangeDenoiseAmount: (amount: number) => void;
+  onApplyDenoise: () => void;
+  onResetDenoise: () => void;
+  onCancelDenoise: () => void;
+  onToggleBeforeAfter: () => void;
+  onToggleZoom100: () => void;
+  selectedLightId: string | null;
+  hasSubjectMask: boolean;
+  onSelectLight: (id: string | null) => void;
+  onAddLight: () => void;
+  onUpdateLight: (id: string, patch: Partial<StudioLight>) => void;
+  onDeleteLight: (id: string) => void;
+  onApplyLightPreset: (presetId: StudioLightPreset['id']) => void;
 }
 
 const HSL_BANDS: Array<{
@@ -125,19 +152,20 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onUpdateHsl,
   onUpdateCurve,
   onResetLightroom,
-  onAutoGradeAI,
+  onApplyLightroomPreset,
   onUpdateRetouch,
   onResetRetouch,
-  onDetectFaceAI,
+  onDetectFaceLocal,
   onToggleFaceGuides,
+  onOpenYuNetModal,
   onSelectLayer,
   onUpdateLayer,
   onMoveLayer,
   onReorderLayer,
   onDuplicateLayer,
   onDeleteLayer,
-  onRemoveBackground,
-  onExtractLayers,
+  onOpenBiRefNetModal,
+  onOpenGrabCutModal,
   onCenterSelectedLayer,
   onUpdateMaskBrush,
   onStartMaskEdit,
@@ -145,15 +173,37 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onResetMask,
   onRemoveMask,
   onCommitHistory,
+  denoiseProcessing,
+  denoiseProgress,
+  denoiseError,
+  denoiseCachedResult,
+  denoiseSourceImageEl,
+  beforeAfterEnabled,
+  isZoom100,
+  onChangeDenoiseMode,
+  onChangeDenoiseAmount,
+  onApplyDenoise,
+  onResetDenoise,
+  onCancelDenoise,
+  onToggleBeforeAfter,
+  onToggleZoom100,
+  selectedLightId,
+  hasSubjectMask,
+  onSelectLight,
+  onAddLight,
+  onUpdateLight,
+  onDeleteLight,
+  onApplyLightPreset,
 }) => {
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     wb: true,
     tone: true,
+    relight: true,
     presence: true,
     color: true,
     curve: false,
     hsl: false,
-    effects: false,
+    effects: true,
   });
   const [hslBand, setHslBand] = useState<keyof LightroomSettings['hsl']>('orange');
   const [retouchSubTab, setRetouchSubTab] = useState<'skin' | 'reshape' | 'eyes' | 'makeup'>('skin');
@@ -173,7 +223,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         {(
           [
             { id: 'develop', label: 'Lightroom' },
-            { id: 'retouch', label: 'Retusz Twarzy' },
+            { id: 'retouch', label: 'Twarz i cera' },
             { id: 'layers', label: `Warstwy (${layers.length})` },
           ] as const
         ).map((tab) => {
@@ -204,20 +254,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             dimensionsLabel={dimensionsLabel}
           />
 
-          <div className="px-3.5 py-2.5 border-b border-[#26262C] flex items-center gap-2">
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={onAutoGradeAI}
-              className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded bg-[#23232A] hover:bg-[#2C2C36] border border-[#32323E] text-[11px] font-medium text-[#ECECEF] disabled:opacity-50 cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[#F59E0B]" />
-              Auto Tonacja AI
-            </button>
+          <div className="px-3.5 py-2 border-b border-[#26262C] flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-[#8E8E98]">
+              Korekcja lokalna (niedestrukcyjna)
+            </span>
             <button
               type="button"
               onClick={onResetLightroom}
-              className="flex items-center gap-1 py-1.5 px-2.5 rounded bg-[#1B1B20] hover:bg-[#25252C] border border-[#2C2C34] text-[11px] text-[#A1A1AA] hover:text-white cursor-pointer"
+              className="flex items-center gap-1 py-1 px-2.5 rounded bg-[#1B1B20] hover:bg-[#25252C] border border-[#2C2C34] text-[11px] text-[#A1A1AA] hover:text-white cursor-pointer"
               title="Resetuj wszystkie suwaki Lightroom"
             >
               <RotateCcw className="w-3 h-3" />
@@ -322,6 +366,42 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   onCommit={onCommitHistory}
                 />
               </div>
+            )}
+          </div>
+
+          {/* Accordion: Oświetlenie studyjne (Relight) */}
+          <div className="border-b border-[#26262C]">
+            <button
+              type="button"
+              onClick={() => toggleSec('relight')}
+              className="w-full px-3.5 py-2.5 flex items-center justify-between text-[12px] font-semibold text-[#E4E4E7] hover:bg-[#1E1E24] cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <span>Oświetlenie studyjne</span>
+                {(lightroom.studioLights?.length ?? 0) > 0 && (
+                  <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[#2563EB]/20 text-[#93C5FD]">
+                    {lightroom.studioLights?.length ?? 0}/3
+                  </span>
+                )}
+              </span>
+              {openSections.relight ? (
+                <ChevronDown className="w-3.5 h-3.5 text-[#71717A]" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-[#71717A]" />
+              )}
+            </button>
+            {openSections.relight && (
+              <StudioRelightSection
+                lights={lightroom.studioLights ?? []}
+                selectedLightId={selectedLightId}
+                hasSubjectMask={hasSubjectMask}
+                onSelectLight={onSelectLight}
+                onAddLight={onAddLight}
+                onUpdateLight={onUpdateLight}
+                onDeleteLight={onDeleteLight}
+                onApplyPreset={onApplyLightPreset}
+                onCommitHistory={onCommitHistory}
+              />
             )}
           </div>
 
@@ -585,21 +665,42 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   onChange={(v) => onUpdateLightroom({ grain: v })}
                   onCommit={onCommitHistory}
                 />
+
+                <DenoiseSection
+                  mode={lightroom.denoiseMode ?? 'standard'}
+                  amount={lightroom.denoiseAmount ?? 0}
+                  isProcessing={denoiseProcessing}
+                  progress={denoiseProgress}
+                  errorMessage={denoiseError}
+                  cachedResult={denoiseCachedResult}
+                  sourceImageEl={denoiseSourceImageEl}
+                  landmarks={landmarks}
+                  beforeAfterEnabled={beforeAfterEnabled}
+                  isZoom100={isZoom100}
+                  onChangeMode={onChangeDenoiseMode}
+                  onChangeAmount={onChangeDenoiseAmount}
+                  onApply={onApplyDenoise}
+                  onReset={onResetDenoise}
+                  onCancel={onCancelDenoise}
+                  onToggleBeforeAfter={onToggleBeforeAfter}
+                  onToggleZoom100={onToggleZoom100}
+                  onCommitHistory={onCommitHistory}
+                />
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* TAB 2: MODUŁ RETUSZ TWARZY (CAPCUT STYLE — TYLKO TWARZ I SKÓRA) */}
+      {/* TAB 2: MODUŁ TWARZ I CERA (WSZYSTKO DOTYCZĄCE TWARZY I CERY — 100% LOKALNIE) */}
       {activeTab === 'retouch' && (
         <div className="flex-1 overflow-y-auto px-3.5 py-3.5 space-y-4">
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="text-[13px] font-semibold text-[#F4F4F5]">Retusz Twarzy</h3>
+                <h3 className="text-[13px] font-semibold text-[#F4F4F5]">Twarz i cera</h3>
                 <p className="text-[10px] text-[#8E8E98]">
-                  Działa wyłącznie na skórze i obszarze twarzy
+                  Lokalna detekcja YuNet ONNX, retusz skóry, kształt, oczy, makijaż i tonacja cery
                 </p>
               </div>
               <button
@@ -608,7 +709,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   onUpdateRetouch({ enabled: !retouch.enabled });
                   onCommitHistory();
                 }}
-                className={`px-2.5 py-1 text-[11px] font-semibold rounded border cursor-pointer ${
+                className={`px-2.5 py-1 text-[11px] font-semibold rounded border cursor-pointer shrink-0 ${
                   retouch.enabled
                     ? 'bg-[#2563EB]/20 border-[#3B82F6] text-white'
                     : 'bg-[#141418] border-[#2C2C34] text-[#8E8E98]'
@@ -622,11 +723,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={onDetectFaceAI}
+                onClick={onDetectFaceLocal}
                 className="flex-1 flex items-center justify-center gap-1.5 py-2 px-2.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-[11px] font-semibold text-white cursor-pointer"
               >
                 <ScanFace className="w-3.5 h-3.5" />
-                Wykryj twarz AI
+                Wykryj twarz (ONNX)
               </button>
               <button
                 type="button"
@@ -644,22 +745,43 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 type="button"
                 onClick={onResetRetouch}
                 className="p-2 rounded bg-[#1D1D23] hover:bg-[#272730] border border-[#2D2D36] text-[#A1A1AA] hover:text-white cursor-pointer"
-                title="Resetuj retusz"
+                title="Resetuj retusz twarzy i cery"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
             </div>
 
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onOpenYuNetModal('crop')}
+                className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded bg-[#162436] hover:bg-[#1D314A] border border-[#38BDF8]/40 text-[11px] font-medium text-[#E0F2FE] cursor-pointer"
+              >
+                <Crop className="w-3.5 h-3.5 text-[#38BDF8]" />
+                Kadruj do twarzy
+              </button>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onOpenYuNetModal('detect')}
+                className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded bg-[#1B1F2A] hover:bg-[#232938] border border-[#323B50] text-[11px] font-medium text-[#D4D4D8] cursor-pointer"
+              >
+                <ScanFace className="w-3.5 h-3.5 text-[#38BDF8]" />
+                Detekcja YuNet
+              </button>
+            </div>
+
             {!landmarks.detected && (
               <div className="p-2.5 rounded bg-[#261F17] border border-[#4D3B23] text-[11px] text-[#FCD34D]">
-                Nie wykryto twarzy na tym zdjęciu. Kliknij „Wykryj twarz AI” lub przełącz na portret.
+                Nie wykryto twarzy na tym zdjęciu. Kliknij „Wykryj twarz (ONNX)” lub przełącz na portret.
               </div>
             )}
           </div>
 
-          {/* CapCut One-Click Presets */}
+          {/* CapCut One-Click Retouch Presets */}
           <div>
-            <div className="text-[11px] text-[#8E8E98] mb-1.5">Presety CapCut</div>
+            <div className="text-[11px] text-[#8E8E98] mb-1.5">Presety retuszu (Twarz i cera)</div>
             <div className="flex flex-wrap gap-1.5">
               {RETOUCH_PRESETS.map((p) => (
                 <button
@@ -677,7 +799,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </div>
           </div>
 
-          {/* CapCut Category Sub-Tabs */}
+          {/* Category Sub-Tabs */}
           <div className="grid grid-cols-4 gap-1 p-1 bg-[#121215] rounded-md border border-[#26262C]">
             {(
               [
@@ -702,57 +824,116 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             ))}
           </div>
 
-          {/* Sub-tab: Skóra */}
+          {/* Sub-tab: Skóra + Koloryt Cery */}
           {retouchSubTab === 'skin' && (
-            <div className="space-y-0.5">
-              <StudioSlider
-                label="Wygładzanie skóry"
-                value={retouch.smooth}
-                min={0}
-                max={100}
-                onChange={(v) => onUpdateRetouch({ smooth: v })}
-                onCommit={onCommitHistory}
-              />
-              <StudioSlider
-                label="Rozjaśnienie cery"
-                value={retouch.brighten}
-                min={0}
-                max={100}
-                onChange={(v) => onUpdateRetouch({ brighten: v })}
-                onCommit={onCommitHistory}
-              />
-              <StudioSlider
-                label="Wyrównanie kolorytu"
-                value={retouch.evenTone}
-                min={0}
-                max={100}
-                onChange={(v) => onUpdateRetouch({ evenTone: v })}
-                onCommit={onCommitHistory}
-              />
-              <StudioSlider
-                label="Redukcja cieni pod oczami"
-                value={retouch.darkCircles}
-                min={0}
-                max={100}
-                onChange={(v) => onUpdateRetouch({ darkCircles: v })}
-                onCommit={onCommitHistory}
-              />
-              <StudioSlider
-                label="Matowienie (Anty-błysk)"
-                value={retouch.matte}
-                min={0}
-                max={100}
-                onChange={(v) => onUpdateRetouch({ matte: v })}
-                onCommit={onCommitHistory}
-              />
-              <StudioSlider
-                label="Usuwanie niedoskonałości"
-                value={retouch.blemish}
-                min={0}
-                max={100}
-                onChange={(v) => onUpdateRetouch({ blemish: v })}
-                onCommit={onCommitHistory}
-              />
+            <div className="space-y-3">
+              <div className="space-y-0.5">
+                <StudioSlider
+                  label="Wygładzanie skóry"
+                  value={retouch.smooth}
+                  min={0}
+                  max={100}
+                  onChange={(v) => onUpdateRetouch({ smooth: v })}
+                  onCommit={onCommitHistory}
+                />
+                <StudioSlider
+                  label="Rozjaśnienie cery"
+                  value={retouch.brighten}
+                  min={0}
+                  max={100}
+                  onChange={(v) => onUpdateRetouch({ brighten: v })}
+                  onCommit={onCommitHistory}
+                />
+                <StudioSlider
+                  label="Wyrównanie kolorytu"
+                  value={retouch.evenTone}
+                  min={0}
+                  max={100}
+                  onChange={(v) => onUpdateRetouch({ evenTone: v })}
+                  onCommit={onCommitHistory}
+                />
+                <StudioSlider
+                  label="Redukcja cieni pod oczami"
+                  value={retouch.darkCircles}
+                  min={0}
+                  max={100}
+                  onChange={(v) => onUpdateRetouch({ darkCircles: v })}
+                  onCommit={onCommitHistory}
+                />
+                <StudioSlider
+                  label="Matowienie (Anty-błysk)"
+                  value={retouch.matte}
+                  min={0}
+                  max={100}
+                  onChange={(v) => onUpdateRetouch({ matte: v })}
+                  onCommit={onCommitHistory}
+                />
+                <StudioSlider
+                  label="Usuwanie niedoskonałości"
+                  value={retouch.blemish}
+                  min={0}
+                  max={100}
+                  onChange={(v) => onUpdateRetouch({ blemish: v })}
+                  onCommit={onCommitHistory}
+                />
+              </div>
+
+              <div className="border-t border-[#26262C] pt-3 space-y-1.5">
+                <div className="text-[11px] font-semibold text-[#D4D4D8]">
+                  Koloryt cery (Balans i HSL skóry)
+                </div>
+                <StudioSlider
+                  label="Ocieplenie skóry (Temp)"
+                  value={lightroom.temperature}
+                  min={-100}
+                  max={100}
+                  trackGradient="linear-gradient(90deg, #2563EB 0%, #3F3F46 50%, #F59E0B 100%)"
+                  onChange={(v) => onUpdateLightroom({ temperature: v })}
+                  onCommit={onCommitHistory}
+                />
+                <StudioSlider
+                  label="Odcień cery (HSL)"
+                  value={lightroom.hsl.orange.hue}
+                  min={-100}
+                  max={100}
+                  onChange={(v) => onUpdateHsl('orange', 'hue', v)}
+                  onCommit={onCommitHistory}
+                />
+                <StudioSlider
+                  label="Nasycenie cery (HSL)"
+                  value={lightroom.hsl.orange.saturation}
+                  min={-100}
+                  max={100}
+                  onChange={(v) => onUpdateHsl('orange', 'saturation', v)}
+                  onCommit={onCommitHistory}
+                />
+                <StudioSlider
+                  label="Jasność cery (HSL)"
+                  value={lightroom.hsl.orange.luminance}
+                  min={-100}
+                  max={100}
+                  onChange={(v) => onUpdateHsl('orange', 'luminance', v)}
+                  onCommit={onCommitHistory}
+                />
+
+                <div className="pt-1">
+                  <div className="text-[10.5px] text-[#8E8E98] mb-1.5">
+                    Presety tonacji cery (Lightroom)
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {LIGHTROOM_PRESETS.filter((p) => p.group === 'face').map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => onApplyLightroomPreset(preset.values)}
+                        className="px-2 py-1 text-[10.5px] rounded bg-[#1B1B22] hover:bg-[#252530] border border-[#2C2C36] text-[#D4D4D8] hover:text-white cursor-pointer"
+                      >
+                        {preset.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 
@@ -904,15 +1085,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
         </div>
       )}
 
-      {/* TAB 3: MODUŁ WARSTWY (KOLEJNOŚĆ, EDYCJA, MIESZANIE, WYODRĘBNIANIE) */}
+      {/* TAB 3: MODUŁ WARSTWY (KOLEJNOŚĆ, EDYCJA, MIESZANIE, MASKI) */}
       {activeTab === 'layers' && (
         <div className="flex-1 flex flex-col overflow-hidden">
           <div className="p-3 border-b border-[#26262C] grid grid-cols-2 gap-1.5 shrink-0">
             <button
               type="button"
               disabled={isBusy}
-              onClick={onRemoveBackground}
+              onClick={onOpenBiRefNetModal}
               className="flex items-center justify-center gap-1.5 py-2 px-2 rounded bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-[11px] font-semibold text-white cursor-pointer"
+              title="Usuń tło lokalnym modelem BiRefNet Lite"
             >
               <Eraser className="w-3.5 h-3.5" />
               Usuń tło
@@ -920,11 +1102,12 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             <button
               type="button"
               disabled={isBusy}
-              onClick={onExtractLayers}
-              className="flex items-center justify-center gap-1.5 py-2 px-2 rounded bg-[#23232C] hover:bg-[#2D2D38] border border-[#343440] disabled:opacity-50 text-[11px] font-medium text-[#ECECEF] cursor-pointer"
+              onClick={onOpenGrabCutModal}
+              className="flex items-center justify-center gap-1.5 py-2 px-2 rounded bg-[#1D2430] hover:bg-[#253042] border border-[#38BDF8]/40 disabled:opacity-50 text-[11px] font-medium text-[#E0F2FE] cursor-pointer"
+              title="Lokalne wycinanie OpenCV GrabCut bez AI"
             >
-              <Layers className="w-3.5 h-3.5 text-[#60A5FA]" />
-              Wyodrębnij
+              <Scissors className="w-3.5 h-3.5 text-[#38BDF8]" />
+              GrabCut
             </button>
           </div>
 

@@ -7,6 +7,8 @@ import {
   FaceRetouchSettings,
   LightroomSettings,
   SamplePhoto,
+  StudioLight,
+  StudioLightType,
   TextTemplate,
 } from '../types/editor';
 
@@ -48,8 +50,11 @@ export const DEFAULT_LIGHTROOM: LightroomSettings = {
   },
   sharpening: 0,
   noiseReduction: 0,
+  denoiseMode: 'standard',
+  denoiseAmount: 0,
   vignette: 0,
   grain: 0,
+  studioLights: [],
 };
 
 export const DEFAULT_FACE_LANDMARKS: FaceLandmarks = {
@@ -1257,3 +1262,171 @@ export const CANVA_ELEMENTS: CanvaElementCatalogItem[] = [
   { id: 'el-check', name: 'Znak Zweryfikowano', category: 'social', shape: 'check-badge', defaultFill: '#16A34A', defaultStroke: '#FFFFFF', defaultStrokeWidth: 4, defaultWidth: 120, defaultHeight: 120 },
   { id: 'el-rec', name: 'Kadr Kamery REC', category: 'social', shape: 'rec-frame', defaultFill: 'transparent', defaultStroke: '#EF4444', defaultStrokeWidth: 4, defaultWidth: 360, defaultHeight: 240 },
 ];
+
+export interface StudioLightPreset {
+  id: 'soft-window' | 'portrait-key' | 'contour-rim' | 'warm-glow';
+  name: string;
+  description: string;
+  requiresMask?: boolean;
+  buildLights: (landmarks?: FaceLandmarks) => StudioLight[];
+}
+
+export function createDefaultStudioLight(
+  index: number,
+  type: StudioLightType = 'spot',
+  landmarks?: FaceLandmarks
+): StudioLight {
+  const id = `light-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  if (type === 'directional') {
+    return {
+      id,
+      name: `Światło kierunkowe ${index + 1}`,
+      type: 'directional',
+      enabled: true,
+      x: 0.16,
+      y: 0.36,
+      intensity: 62,
+      temperature: 12,
+      color: '#FFF4E0',
+      useCustomColor: false,
+      size: 62,
+      softness: 78,
+      angle: 14,
+    };
+  }
+  if (type === 'rim') {
+    return {
+      id,
+      name: `Światło konturowe ${index + 1}`,
+      type: 'rim',
+      enabled: true,
+      x: 0.78,
+      y: 0.28,
+      intensity: 68,
+      temperature: -12,
+      color: '#BAE6FD',
+      useCustomColor: false,
+      size: 55,
+      softness: 72,
+      angle: 205,
+    };
+  }
+  const fx = landmarks?.detected ? Math.max(0.15, Math.min(0.85, landmarks.faceCenterX)) : 0.5;
+  const fy = landmarks?.detected ? Math.max(0.15, Math.min(0.85, landmarks.faceCenterY - 0.04)) : 0.38;
+  return {
+    id,
+    name: `Światło punktowe ${index + 1}`,
+    type: 'spot',
+    enabled: true,
+    x: index === 0 ? fx : index === 1 ? 0.24 : 0.76,
+    y: index === 0 ? fy : 0.32,
+    intensity: 58,
+    temperature: 10,
+    color: '#FFE8C8',
+    useCustomColor: false,
+    size: 46,
+    softness: 76,
+    angle: 25,
+  };
+}
+
+export const STUDIO_LIGHT_PRESETS: StudioLightPreset[] = [
+  {
+    id: 'soft-window',
+    name: 'Miękkie okno',
+    description: 'Naturalne światło boczne z miękkim przejściem',
+    buildLights: () => [
+      {
+        id: `light-win-${Date.now().toString(36)}`,
+        name: 'Miękkie okno (boczne)',
+        type: 'directional',
+        enabled: true,
+        x: 0.12,
+        y: 0.36,
+        intensity: 64,
+        temperature: 8,
+        color: '#F8FAFC',
+        useCustomColor: false,
+        size: 72,
+        softness: 86,
+        angle: 12,
+      },
+    ],
+  },
+  {
+    id: 'portrait-key',
+    name: 'Światło portretowe',
+    description: 'Delikatne, naturalne rozjaśnienie twarzy',
+    buildLights: (landmarks) => {
+      const fx = landmarks?.detected ? Math.max(0.18, Math.min(0.82, landmarks.faceCenterX)) : 0.5;
+      const fy = landmarks?.detected ? Math.max(0.16, Math.min(0.82, landmarks.faceCenterY - 0.03)) : 0.38;
+      return [
+        {
+          id: `light-port-${Date.now().toString(36)}`,
+          name: 'Światło portretowe',
+          type: 'spot',
+          enabled: true,
+          x: fx,
+          y: fy,
+          intensity: 54,
+          temperature: 12,
+          color: '#FFF3E0',
+          useCustomColor: false,
+          size: 48,
+          softness: 84,
+          angle: 0,
+        },
+      ];
+    },
+  },
+  {
+    id: 'contour-rim',
+    name: 'Kontur',
+    description: 'Subtelne oddzielenie sylwetki i włosów od tła',
+    requiresMask: true,
+    buildLights: () => [
+      {
+        id: `light-rim-${Date.now().toString(36)}`,
+        name: 'Kontur sylwetki',
+        type: 'rim',
+        enabled: true,
+        x: 0.82,
+        y: 0.24,
+        intensity: 72,
+        temperature: -18,
+        color: '#93C5FD',
+        useCustomColor: false,
+        size: 62,
+        softness: 74,
+        angle: 210,
+      },
+    ],
+  },
+  {
+    id: 'warm-glow',
+    name: 'Ciepły blask',
+    description: 'Miękkie, złociste oświetlenie studyjne',
+    buildLights: (landmarks) => {
+      const fx = landmarks?.detected ? Math.max(0.18, Math.min(0.82, landmarks.faceCenterX - 0.08)) : 0.38;
+      const fy = landmarks?.detected ? Math.max(0.16, Math.min(0.82, landmarks.faceCenterY - 0.06)) : 0.34;
+      return [
+        {
+          id: `light-warm-${Date.now().toString(36)}`,
+          name: 'Ciepły blask',
+          type: 'spot',
+          enabled: true,
+          x: fx,
+          y: fy,
+          intensity: 62,
+          temperature: 68,
+          color: '#FDBA74',
+          useCustomColor: true,
+          size: 60,
+          softness: 88,
+          angle: 20,
+        },
+      ];
+    },
+  },
+];
+

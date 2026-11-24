@@ -16,7 +16,6 @@ import {
   Italic,
   KeyRound,
   Keyboard,
-  Layers,
   LayoutTemplate,
   Loader2,
   Pipette,
@@ -25,7 +24,6 @@ import {
   Scissors,
   Search,
   SlidersHorizontal,
-  Sparkles,
   Star,
   Trash2,
   Type as TypeIcon,
@@ -91,7 +89,6 @@ interface LeftSidebarProps {
   onToggleSafeZones: () => void;
   onApplyQuickLayout: (layoutId: 'fb-promo' | 'reels-cover' | 'yt-thumb' | 'editorial-quote') => void;
   onApplyLightroomPreset: (values: Partial<LightroomSettings>) => void;
-  onAutoGradeAI: () => void;
   onUpdateBackground: (patch: Partial<BackgroundSettings>) => void;
   onDeleteBackgroundLayer: () => void;
   onToggleBgEyedropper: () => void;
@@ -99,10 +96,9 @@ interface LeftSidebarProps {
   onDeleteCustomColor: (hex: string) => void;
   onSaveCustomGradient: (name: string) => void;
   onDeleteCustomGradient: (id: string) => void;
-  onRemoveBackground: () => void;
   onOpenGrabCutModal: () => void;
+  onOpenBiRefNetModal: () => void;
   onRestoreOriginalBackground: () => void;
-  onExtractLayers: () => void;
   onAddText: (template?: TextTemplate) => void;
   onSaveCustomTextTemplate: (name: string, layer: TextLayer) => void;
   onDeleteCustomTextTemplate: (id: string) => void;
@@ -131,7 +127,6 @@ interface LeftSidebarProps {
   onReplaceLayerWithAi: (layerId: string, dataUrl: string) => void;
   onSetAiBackgroundImage: (dataUrl: string, name: string) => void;
   onOpenAiAsNewProject: (dataUrl: string, name: string) => void;
-  onSwitchModule: (m: LeftModuleId) => void;
   onShowToast: (text: string, type?: 'info' | 'error') => void;
 }
 
@@ -296,7 +291,6 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onToggleSafeZones,
   onApplyQuickLayout,
   onApplyLightroomPreset,
-  onAutoGradeAI,
   onUpdateBackground,
   onDeleteBackgroundLayer,
   onToggleBgEyedropper,
@@ -304,10 +298,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onDeleteCustomColor,
   onSaveCustomGradient,
   onDeleteCustomGradient,
-  onRemoveBackground,
   onOpenGrabCutModal,
+  onOpenBiRefNetModal,
   onRestoreOriginalBackground,
-  onExtractLayers,
   onAddText,
   onSaveCustomTextTemplate,
   onDeleteCustomTextTemplate,
@@ -336,7 +329,6 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onReplaceLayerWithAi,
   onSetAiBackgroundImage,
   onOpenAiAsNewProject,
-  onSwitchModule,
   onShowToast,
 }) => {
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -425,7 +417,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const selectedElement = selectedLayer?.type === 'element' ? (selectedLayer as ElementLayer) : null;
 
   const filteredPresets = LIGHTROOM_PRESETS.filter(
-    (p) => presetGroup === 'all' || p.group === presetGroup
+    (p) => p.group !== 'face' && (presetGroup === 'all' || p.group === presetGroup)
   );
 
   const allTextTemplates = [...customTextTemplates, ...BUILTIN_TEXT_TEMPLATES];
@@ -645,78 +637,24 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           </>
         )}
 
-        {/* MODULE: WYWOŁAJ / PRESETY LIGHTROOM */}
+        {/* MODULE: WYWOŁAJ / PRESETY LIGHTROOM (LOKALNE) */}
         {activeModule === 'presets' && (
           <>
             <div>
-              <h3 className="text-[13px] font-semibold text-[#F4F4F5] mb-1">Narzędzia AI Studio</h3>
-              <p className="text-[11px] text-[#8E8E98] mb-3">
-                Najważniejsze operacje jednym kliknięciem na aktywnym zdjęciu.
-              </p>
-              <div className="space-y-2">
-                <div className="grid grid-cols-2 gap-1.5">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={onRemoveBackground}
-                    className="flex flex-col items-center justify-center gap-1 py-2 px-2 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-[11px] font-semibold text-white text-center leading-tight transition-colors cursor-pointer"
-                  >
-                    <Eraser className="w-3.5 h-3.5 shrink-0" />
-                    <span>Usuń tło (Precyzyjne AI)</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={onOpenGrabCutModal}
-                    className="flex flex-col items-center justify-center gap-1 py-2 px-2 rounded-md bg-[#1D2430] hover:bg-[#253042] border border-[#38BDF8]/45 disabled:opacity-50 text-[11px] font-semibold text-[#E0F2FE] text-center leading-tight transition-colors cursor-pointer"
-                    title="Lokalna segmentacja OpenCV.js GrabCut bez użycia modeli AI"
-                  >
-                    <Scissors className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
-                    <span>Usuń tło (bez AI)</span>
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={onExtractLayers}
-                  className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-[#23232A] hover:bg-[#2C2C36] border border-[#32323D] disabled:opacity-50 text-[12px] font-medium text-[#ECECEF] transition-colors cursor-pointer"
-                >
-                  <Layers className="w-4 h-4 text-[#60A5FA]" />
-                  Wyodrębnij warstwy (Canva)
-                </button>
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={onAutoGradeAI}
-                  className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-[#1F1F25] hover:bg-[#282830] border border-[#2D2D36] disabled:opacity-50 text-[12px] font-medium text-[#D4D4D8] transition-colors cursor-pointer"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-[#F59E0B]" />
-                  Auto Tonacja Lightroom AI
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSwitchModule('create-ai')}
-                  className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-[#162231] hover:bg-[#1D2D42] border border-[#2B4C73] text-[12px] font-medium text-[#BAE6FD] transition-colors cursor-pointer"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-[#38BDF8]" />
-                  Stwórz lub edytuj obraz z AI
-                </button>
-              </div>
-            </div>
-
-            <div className="border-t border-[#26262C] pt-4">
-              <div className="flex items-center justify-between mb-2">
+              <div className="flex items-center justify-between mb-1">
                 <h3 className="text-[13px] font-semibold text-[#F4F4F5]">Presety Lightroom</h3>
                 <span className="text-[10px] font-mono-num text-[#71717A]">
                   {filteredPresets.length}
                 </span>
               </div>
+              <p className="text-[11px] text-[#8E8E98] mb-3">
+                Lokalne, niedestrukcyjne style kolorystyczne dla aktywnego zdjęcia.
+              </p>
 
               <div className="flex flex-wrap gap-1 mb-3">
                 {(
                   [
                     { id: 'all', label: 'Wszystkie' },
-                    { id: 'face', label: 'Twarz i Cera' },
                     { id: 'film', label: 'Film / Kolor' },
                     { id: 'social', label: 'Social' },
                   ] as const
@@ -838,7 +776,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           </>
         )}
 
-        {/* MODULE 3: TŁO (WŁASNE KOLORY I GRADIENTY + USUŃ TŁO) */}
+        {/* MODULE 3: TŁO (WŁASNE KOLORY I GRADIENTY + USUŃ TŁO BiRefNet / GrabCut) */}
         {activeModule === 'background' && (
           <>
             <div className="space-y-2">
@@ -846,20 +784,22 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 <button
                   type="button"
                   disabled={isBusy}
-                  onClick={onRemoveBackground}
+                  onClick={onOpenBiRefNetModal}
                   className="flex flex-col items-center justify-center gap-1 py-2 px-2 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-[11px] font-semibold text-white text-center leading-tight transition-colors cursor-pointer"
+                  title="Lokalny model BiRefNet Lite do precyzyjnego usuwania tła, włosów i krawędzi"
                 >
                   <Eraser className="w-3.5 h-3.5 shrink-0" />
-                  <span>Usuń tło (Precyzyjne AI)</span>
+                  <span>Usuń tło (BiRefNet)</span>
                 </button>
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={onOpenGrabCutModal}
                   className="flex flex-col items-center justify-center gap-1 py-2 px-2 rounded-md bg-[#1D2430] hover:bg-[#253042] border border-[#38BDF8]/45 disabled:opacity-50 text-[11px] font-semibold text-[#E0F2FE] text-center leading-tight transition-colors cursor-pointer"
+                  title="Lokalna segmentacja OpenCV.js GrabCut bez użycia modeli AI"
                 >
                   <Scissors className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
-                  <span>Usuń tło (bez AI)</span>
+                  <span>GrabCut (bez AI)</span>
                 </button>
               </div>
               {hasCutout && (
@@ -1332,7 +1272,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             <div className="border-t border-[#26262C] pt-4 space-y-2">
               <h3 className="text-[12px] font-semibold text-[#F4F4F5]">Wykończenie wyciętej postaci</h3>
               <p className="text-[11px] text-[#71717A]">
-                Działa po użyciu „Usuń tło” lub „Wyodrębnij warstwy”.
+                Działa po użyciu „Usuń tło” (BiRefNet) lub „GrabCut (bez AI)”.
               </p>
               <StudioSlider
                 label="Obrys postaci (YouTube / Ads)"
@@ -2558,7 +2498,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                     }`}
                   >
                     {apiStatus.testResult.ok
-                      ? `Połączenie aktywne (${apiStatus.testResult.latencyMs ?? 0} ms). Funkcje AI (Auto Tonacja, Wykrywanie Twarzy, Wyodrębnianie Warstw) działają poprawnie.`
+                      ? `Połączenie aktywne (${apiStatus.testResult.latencyMs ?? 0} ms). Moduł „Stwórz z AI” jest gotowy do pracy (pozostałe narzędzia działają lokalnie).`
                       : apiStatus.testResult.error || 'Błąd połączenia z API AI.'}
                   </div>
                 )}

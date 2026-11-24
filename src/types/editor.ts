@@ -1,4 +1,4 @@
-export type LeftModuleId = 'import' | 'create-ai' | 'templates' | 'background' | 'text' | 'elements' | 'settings' | 'presets';
+export type LeftModuleId = 'import' | 'create-ai' | 'presets' | 'templates' | 'background' | 'text' | 'elements' | 'settings';
 export type RightTabId = 'develop' | 'retouch' | 'layers';
 export type BlendMode = 'source-over' | 'multiply' | 'screen' | 'overlay' | 'soft-light';
 
@@ -50,9 +50,33 @@ export interface LightroomSettings {
   // Detail & Effects
   sharpening: number;  // 0..100
   noiseReduction: number; // 0..100
+  denoiseMode?: 'standard' | 'ai';
+  denoiseAmount?: number; // 0..100
   vignette: number;    // -100..100
   grain: number;       // 0..100
+  // Studio Relight (up to 3 non-destructive virtual lights)
+  studioLights?: StudioLight[];
 }
+
+export type StudioLightType = 'spot' | 'directional' | 'rim';
+
+export interface StudioLight {
+  id: string;
+  name: string;
+  type: StudioLightType;
+  enabled: boolean;
+  x: number;           // normalized [0..1]
+  y: number;           // normalized [0..1]
+  intensity: number;   // 0..100
+  temperature: number; // -100 (cool) .. 0 (neutral) .. 100 (warm)
+  color: string;       // optional hex tint
+  useCustomColor: boolean;
+  size: number;        // 10..100
+  softness: number;    // 0..100
+  angle: number;       // 0..360 degrees
+}
+
+export type DenoiseMode = 'standard' | 'ai';
 
 export interface FaceLandmarks {
   detected: boolean;
