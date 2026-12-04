@@ -19,11 +19,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Zainstaluj zaleznosci aplikacji
-        run: npm install
-
-      - name: Zainstaluj Electron i electron-builder
-        run: npm install --no-save electron@^34.0.0 electron-builder@^25.1.8
+      - name: Zainstaluj zaleznosci aplikacji (npm ci)
+        run: npm ci
 
       - name: Zbuduj aplikacje i instalator Windows (.exe)
         run: npm run dist:win
