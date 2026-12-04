@@ -107,7 +107,7 @@ async function createMainWindow() {
     autoHideMenuBar: true,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
-      preload: path.join(appRoot, 'electron', 'preload.mjs'),
+      preload: path.join(appRoot, 'electron', 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
