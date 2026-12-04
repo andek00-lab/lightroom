@@ -1,16 +1,31 @@
-import "dotenv/config";
+import dotenv from "dotenv";
 import crypto from "crypto";
 import express from "express";
 import fs from "fs";
+import type { Server } from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const APP_ROOT = process.env.PHOTOCLIP_APP_ROOT
+  ? path.resolve(process.env.PHOTOCLIP_APP_ROOT)
+  : __dirname;
+
+dotenv.config();
+if (process.env.PHOTOCLIP_ENV_PATH && fs.existsSync(process.env.PHOTOCLIP_ENV_PATH)) {
+  dotenv.config({ path: process.env.PHOTOCLIP_ENV_PATH, override: true });
+}
 
 const app = express();
-const PORT = process.env.NODE_ENV === "production" ? Number(process.env.PORT || 3000) : 3000;
+const REQUESTED_PORT =
+  process.env.PORT !== undefined
+    ? Number(process.env.PORT)
+    : process.env.NODE_ENV === "production"
+      ? 3000
+      : 3000;
+const BIND_HOST = process.env.PHOTOCLIP_HOST || "0.0.0.0";
 
 app.use(express.json({ limit: "50mb" }));
 
@@ -218,16 +233,23 @@ app.post("/api/ai/create-image", async (req, res) => {
   }
 });
 
-async function startServer() {
+export async function startServer(
+  portOverride?: number
+): Promise<{ port: number; server: Server }> {
   // Serve ONNX Runtime Web WASM/MJS assets locally for YuNet without external CDNs
-  app.use(
-    "/ort",
-    express.static(path.resolve(__dirname, "node_modules/onnxruntime-web/dist"))
-  );
+  const distOrtDir = path.resolve(APP_ROOT, "dist/ort");
+  const nodeOrtDir = path.resolve(APP_ROOT, "node_modules/onnxruntime-web/dist");
+  const resolvedOrtDir = fs.existsSync(distOrtDir) ? distOrtDir : nodeOrtDir;
+  if (fs.existsSync(resolvedOrtDir)) {
+    app.use("/ort", express.static(resolvedOrtDir));
+  }
+  if (resolvedOrtDir !== nodeOrtDir && fs.existsSync(nodeOrtDir)) {
+    app.use("/ort", express.static(nodeOrtDir));
+  }
 
   // Serve local YuNet ONNX model files with explicit binary Content-Type
-  const publicModelsDir = path.resolve(__dirname, "public/models");
-  const distModelsDir = path.resolve(__dirname, "dist/models");
+  const publicModelsDir = path.resolve(APP_ROOT, "public/models");
+  const distModelsDir = path.resolve(APP_ROOT, "dist/models");
   const resolvedModelsDir = fs.existsSync(publicModelsDir) ? publicModelsDir : distModelsDir;
   if (fs.existsSync(resolvedModelsDir)) {
     app.use(
@@ -260,7 +282,9 @@ async function startServer() {
   const NAFNET_FILE = "nafnet_sidd_width32_fp16.onnx";
   const NAFNET_UPSTREAM_URL =
     "https://huggingface.co/mlboydaisuke/NAFNet-SIDD-width32-OpenVINO/resolve/main/nafnet_sidd_width32_fp16.onnx";
-  const serverCacheModelsDir = path.resolve(__dirname, ".cache/models");
+  const serverCacheModelsDir = process.env.PHOTOCLIP_CACHE_DIR
+    ? path.resolve(process.env.PHOTOCLIP_CACHE_DIR)
+    : path.resolve(APP_ROOT, ".cache/models");
 
   const resolveLocalNafnetPath = () => {
     const candidates = [
@@ -665,16 +689,25 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, "dist");
+    const distDir = path.resolve(APP_ROOT, "dist");
     app.use(express.static(distDir));
     app.get("*", (_req, res) => {
       res.sendFile(path.join(distDir, "index.html"));
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`PhotoClip Pro running on http://localhost:${PORT}`);
+  const targetPort = portOverride !== undefined ? portOverride : REQUESTED_PORT;
+  return await new Promise<{ port: number; server: Server }>((resolve, reject) => {
+    const srv = app.listen(targetPort, BIND_HOST, () => {
+      const addr = srv.address();
+      const boundPort = typeof addr === "object" && addr ? addr.port : targetPort;
+      console.log(`PhotoClip Pro running on http://${BIND_HOST === "0.0.0.0" ? "localhost" : BIND_HOST}:${boundPort}`);
+      resolve({ port: boundPort, server: srv });
+    });
+    srv.on("error", (err) => reject(err));
   });
 }
 
-startServer();
+if (process.env.PHOTOCLIP_EMBEDDED !== "1") {
+  startServer();
+}

@@ -1,0 +1,49 @@
+appId: pl.photoclip.pro
+productName: PhotoClip Pro
+copyright: Copyright © 2026 PhotoClip Pro
+extraMetadata:
+  name: photoclip-pro
+  version: 1.0.0
+  description: PhotoClip Pro — Zaawansowany edytor zdjęć na Windows z lokalnym AI
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - electron/**/*
+  - build/icon.png
+  - package.json
+asar: true
+asarUnpack:
+  - dist/models/**/*
+  - dist/ort/**/*
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: PhotoClip Pro
+  uninstallDisplayName: PhotoClip Pro
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
+  include: build/installer.nsh
+  installerLanguages:
+    - pl_PL
+    - en_US
+  language: "1045"
+  artifactName: PhotoClip-Pro-${version}-${arch}-Setup.${ext}
+portable:
+  artifactName: PhotoClip-Pro-${version}-${arch}-Portable.${ext}

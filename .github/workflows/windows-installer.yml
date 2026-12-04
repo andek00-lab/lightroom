@@ -1,0 +1,39 @@
+name: Buduj instalke Windows (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Pobierz repozytorium
+        uses: actions/checkout@v4
+
+      - name: Konfiguruj Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Zainstaluj zaleznosci aplikacji
+        run: npm install
+
+      - name: Zainstaluj Electron i electron-builder
+        run: npm install --no-save electron@^34.0.0 electron-builder@^25.1.8
+
+      - name: Zbuduj aplikacje i instalator Windows (.exe)
+        run: npm run dist:win
+
+      - name: Udostepnij gotowe pliki .exe jako artefakty
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoClip-Pro-Windows-x64
+          path: |
+            release/*.exe
+            release/*.blockmap
+          if-no-files-found: error
