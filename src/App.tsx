@@ -2265,6 +2265,10 @@ export default function App() {
         onSelectModule={handleSelectLeftModule}
         onOpenFaceInspector={() => setRightTab('retouch')}
         onOpenExport={() => setExportOpen(true)}
+        canUndo={historyIdxRef.current > 0}
+        canRedo={historyIdxRef.current < historyRef.current.length - 1}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
       />
 
       {/* Main 3-Column Lightroom Workstation */}

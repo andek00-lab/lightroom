@@ -1,5 +1,5 @@
 import React from 'react';
-import { ImagePlus, ScanFace, Settings, Wand2 } from 'lucide-react';
+import { ImagePlus, Redo2, ScanFace, Settings, Undo2, Wand2 } from 'lucide-react';
 import { LeftModuleId } from '../types/editor';
 
 type TopBarNavId = LeftModuleId | 'face';
@@ -10,6 +10,10 @@ interface TopBarProps {
   onSelectModule: (m: LeftModuleId) => void;
   onOpenFaceInspector: () => void;
   onOpenExport: () => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
 }
 
 const NAV_ITEMS: Array<{
@@ -34,6 +38,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSelectModule,
   onOpenFaceInspector,
   onOpenExport,
+  canUndo = false,
+  canRedo = false,
+  onUndo,
+  onRedo,
 }) => {
   return (
     <header className="h-12 bg-[#161619] border-b border-[#26262C] px-5 flex items-center justify-between gap-4 shrink-0">
@@ -98,8 +106,30 @@ export const TopBar: React.FC<TopBarProps> = ({
         })}
       </nav>
 
-      {/* Zone 3: Primary Export button */}
+      {/* Zone 3: Undo / Redo + Primary Export button */}
       <div className="flex items-center gap-2 shrink-0">
+        {onUndo && (
+          <button
+            type="button"
+            disabled={!canUndo}
+            onClick={onUndo}
+            className="p-2 rounded bg-[#1D1D23] hover:bg-[#272730] border border-[#2D2D36] text-[#A1A1AA] hover:text-white disabled:opacity-30 transition-colors cursor-pointer"
+            title="Cofnij (Ctrl+Z)"
+          >
+            <Undo2 className="w-4 h-4" />
+          </button>
+        )}
+        {onRedo && (
+          <button
+            type="button"
+            disabled={!canRedo}
+            onClick={onRedo}
+            className="p-2 rounded bg-[#1D1D23] hover:bg-[#272730] border border-[#2D2D36] text-[#A1A1AA] hover:text-white disabled:opacity-30 transition-colors cursor-pointer"
+            title="Ponów (Ctrl+Y)"
+          >
+            <Redo2 className="w-4 h-4" />
+          </button>
+        )}
         <button
           type="button"
           onClick={onOpenExport}
