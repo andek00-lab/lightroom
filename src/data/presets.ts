@@ -1329,7 +1329,13 @@ export const CANVA_ELEMENTS: CanvaElementCatalogItem[] = [
 ];
 
 export interface StudioLightPreset {
-  id: 'soft-window' | 'portrait-key' | 'contour-rim' | 'warm-glow';
+  id:
+    | 'soft-window'
+    | 'portrait-key'
+    | 'contour-rim'
+    | 'warm-glow'
+    | 'studio-backlight'
+    | 'dual-backlight';
   name: string;
   description: string;
   requiresMask?: boolean;
@@ -1374,6 +1380,27 @@ export function createDefaultStudioLight(
       size: 55,
       softness: 72,
       angle: 205,
+    };
+  }
+  if (type === 'backlight') {
+    const fx = landmarks?.detected ? Math.max(0.15, Math.min(0.85, landmarks.faceCenterX)) : 0.5;
+    const fy = landmarks?.detected
+      ? Math.max(0.15, Math.min(0.85, landmarks.faceCenterY - 0.02))
+      : 0.36;
+    return {
+      id,
+      name: `Światło z tyłu ${index + 1}`,
+      type: 'backlight',
+      enabled: true,
+      x: fx,
+      y: fy,
+      intensity: 74,
+      temperature: 26,
+      color: '#FDE68A',
+      useCustomColor: false,
+      size: 64,
+      softness: 84,
+      angle: 0,
     };
   }
   const fx = landmarks?.detected ? Math.max(0.15, Math.min(0.85, landmarks.faceCenterX)) : 0.5;
@@ -1489,6 +1516,74 @@ export const STUDIO_LIGHT_PRESETS: StudioLightPreset[] = [
           size: 60,
           softness: 88,
           angle: 20,
+        },
+      ];
+    },
+  },
+  {
+    id: 'studio-backlight',
+    name: 'Światło z tyłu',
+    description: 'Miękka poświata studyjna za sylwetką i włosami',
+    buildLights: (landmarks) => {
+      const fx = landmarks?.detected ? Math.max(0.18, Math.min(0.82, landmarks.faceCenterX)) : 0.5;
+      const fy = landmarks?.detected ? Math.max(0.18, Math.min(0.82, landmarks.faceCenterY - 0.02)) : 0.36;
+      return [
+        {
+          id: `light-back-${Date.now().toString(36)}`,
+          name: 'Światło z tyłu',
+          type: 'backlight',
+          enabled: true,
+          x: fx,
+          y: fy,
+          intensity: 78,
+          temperature: 28,
+          color: '#FDE68A',
+          useCustomColor: false,
+          size: 68,
+          softness: 86,
+          angle: 0,
+        },
+      ];
+    },
+  },
+  {
+    id: 'dual-backlight',
+    name: 'Z tyłu + Kontur',
+    description: 'Efekt głębi z tylną poświatą i podświetleniem krawędzi',
+    requiresMask: true,
+    buildLights: (landmarks) => {
+      const fx = landmarks?.detected ? Math.max(0.18, Math.min(0.82, landmarks.faceCenterX)) : 0.5;
+      const fy = landmarks?.detected ? Math.max(0.18, Math.min(0.82, landmarks.faceCenterY - 0.02)) : 0.36;
+      return [
+        {
+          id: `light-back2-${Date.now().toString(36)}`,
+          name: 'Poświata z tyłu',
+          type: 'backlight',
+          enabled: true,
+          x: fx,
+          y: fy,
+          intensity: 76,
+          temperature: -22,
+          color: '#93C5FD',
+          useCustomColor: false,
+          size: 72,
+          softness: 88,
+          angle: 0,
+        },
+        {
+          id: `light-rim2-${Date.now().toString(36)}`,
+          name: 'Kontur krawędzi',
+          type: 'rim',
+          enabled: true,
+          x: Math.min(0.86, fx + 0.24),
+          y: Math.max(0.16, fy - 0.08),
+          intensity: 64,
+          temperature: 34,
+          color: '#FDBA74',
+          useCustomColor: false,
+          size: 54,
+          softness: 74,
+          angle: 205,
         },
       ];
     },

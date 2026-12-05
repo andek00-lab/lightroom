@@ -6,6 +6,7 @@ import type { Server } from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
+import { attachMcpBridgeHub } from "./server/mcpBridgeHub";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -236,6 +237,8 @@ app.post("/api/ai/create-image", async (req, res) => {
 export async function startServer(
   portOverride?: number
 ): Promise<{ port: number; server: Server }> {
+  let activeBoundPort = portOverride !== undefined ? portOverride : REQUESTED_PORT;
+  const mcpHub = attachMcpBridgeHub(app, { getPort: () => activeBoundPort });
   // Serve ONNX Runtime Web WASM/MJS assets locally for YuNet without external CDNs
   const distOrtDir = path.resolve(APP_ROOT, "dist/ort");
   const nodeOrtDir = path.resolve(APP_ROOT, "node_modules/onnxruntime-web/dist");
@@ -701,10 +704,22 @@ export async function startServer(
     const srv = app.listen(targetPort, BIND_HOST, () => {
       const addr = srv.address();
       const boundPort = typeof addr === "object" && addr ? addr.port : targetPort;
+      activeBoundPort = boundPort;
       console.log(`PhotoClip Pro running on http://${BIND_HOST === "0.0.0.0" ? "localhost" : BIND_HOST}:${boundPort}`);
       resolve({ port: boundPort, server: srv });
     });
-    srv.on("error", (err) => reject(err));
+    srv.on("close", () => {
+      mcpHub.cleanup();
+    });
+    srv.on("error", (err) => {
+      mcpHub.cleanup();
+      reject(err);
+    });
+    const onSig = () => {
+      mcpHub.cleanup();
+    };
+    process.once("SIGINT", onSig);
+    process.once("SIGTERM", onSig);
   });
 }
 

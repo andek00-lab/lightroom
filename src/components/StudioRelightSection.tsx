@@ -7,6 +7,7 @@ import {
   Plus,
   Sparkles,
   Sun,
+  Sunrise,
   Trash2,
 } from 'lucide-react';
 import { StudioLight, StudioLightType } from '../types/editor';
@@ -38,6 +39,7 @@ const LIGHT_TYPE_OPTIONS: Array<{ id: StudioLightType; label: string }> = [
   { id: 'spot', label: 'Punktowe' },
   { id: 'directional', label: 'Kierunkowe' },
   { id: 'rim', label: 'Konturowe' },
+  { id: 'backlight', label: 'Z tyłu' },
 ];
 
 export const StudioRelightSection: React.FC<StudioRelightSectionProps> = ({
@@ -110,7 +112,9 @@ export const StudioRelightSection: React.FC<StudioRelightSectionProps> = ({
                 ? 'Punktowe'
                 : light.type === 'directional'
                 ? 'Kierunkowe'
-                : 'Konturowe';
+                : light.type === 'rim'
+                ? 'Konturowe'
+                : 'Z tyłu';
             return (
               <div
                 key={light.id}
@@ -133,6 +137,9 @@ export const StudioRelightSection: React.FC<StudioRelightSectionProps> = ({
                   )}
                   {light.type === 'rim' && (
                     <Sparkles className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" />
+                  )}
+                  {light.type === 'backlight' && (
+                    <Sunrise className="w-3.5 h-3.5 text-[#FB923C] shrink-0" />
                   )}
                   <div className="min-w-0">
                     <div className="font-medium truncate leading-tight">
@@ -199,7 +206,7 @@ export const StudioRelightSection: React.FC<StudioRelightSectionProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-1">
+          <div className="grid grid-cols-2 gap-1">
             {LIGHT_TYPE_OPTIONS.map((opt) => (
               <button
                 key={opt.id}
@@ -208,7 +215,7 @@ export const StudioRelightSection: React.FC<StudioRelightSectionProps> = ({
                   onUpdateLight(selectedLight.id, { type: opt.id });
                   onCommitHistory();
                 }}
-                className={`py-1.5 px-1.5 rounded text-[10.5px] font-semibold border transition-colors cursor-pointer ${
+                className={`py-1.5 px-2 rounded text-[10.5px] font-semibold border transition-colors cursor-pointer ${
                   selectedLight.type === opt.id
                     ? 'bg-[#2563EB] border-[#60A5FA] text-white'
                     : 'bg-[#1B1B22] border-[#2C2C36] text-[#A1A1AA] hover:text-white'
@@ -225,6 +232,12 @@ export const StudioRelightSection: React.FC<StudioRelightSectionProps> = ({
               <span>
                 Brak maski postaci — światło konturowe nie jest symulowane na pełnym zdjęciu. Użyj najpierw narzędzia <strong>„Usuń tło”</strong> (BiRefNet) lub <strong>„GrabCut”</strong>, albo wczytaj PNG z przezroczystością.
               </span>
+            </div>
+          )}
+
+          {selectedLight.type === 'backlight' && !hasSubjectMask && (
+            <div className="p-2 rounded-md bg-[#1B1D24] border border-[#2F3544] text-[10px] text-[#CBD5E1] leading-relaxed">
+              Wskazówka: po wycięciu tła (<strong>„Usuń tło”</strong> lub <strong>„GrabCut”</strong>) światło z tyłu tworzy poświatę za sylwetką i włosami. Bez maski działa jako miękka poświata studyjna.
             </div>
           )}
 

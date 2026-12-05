@@ -6,12 +6,14 @@ import {
   FaceRetouchSettings,
   LightroomSettings,
   PhotoLayer,
+  StudioLight,
   TextLayer,
 } from '../types/editor';
 import { getCanvasFontFamily } from '../data/presets';
 import { applyCapCutFaceRetouch, applyLightroomDevelop } from './imageProcessing';
 import { blendDenoisedImageData } from './denoiseEngine';
 import { applyAdjustmentMasksToImageData } from './adjustmentMasks';
+import { drawBacklightsBehindLayer, hasCanvasAlphaTransparency } from './studioRelight';
 
 function drawRoundedRectPath(
   ctx: CanvasRenderingContext2D,
@@ -737,7 +739,8 @@ export function drawPhotoLayer(
   bg: BackgroundSettings,
   maskSource?: CanvasImageSource | null,
   showMaskOverlay = false,
-  extraOverlayCanvas?: HTMLCanvasElement | null
+  extraOverlayCanvas?: HTMLCanvasElement | null,
+  studioLights?: StudioLight[]
 ) {
   let effectiveSource: HTMLCanvasElement = sourceCanvas;
 
@@ -793,6 +796,21 @@ export function drawPhotoLayer(
     ctx.shadowOffsetY = bg.subjectShadowOffsetY;
   }
 
+  // Volumetric studio backlight behind isolated/transparent subject (drawn before subject so subject occludes light)
+  if (
+    layer.applyDevelop &&
+    studioLights &&
+    studioLights.some((l) => l.enabled && l.type === 'backlight' && l.intensity > 0)
+  ) {
+    const hasLayerMask =
+      Boolean(maskSource && layer.maskEnabled !== false) ||
+      isSubject ||
+      hasCanvasAlphaTransparency(sourceCanvas);
+    if (hasLayerMask) {
+      drawBacklightsBehindLayer(ctx, layer.width, layer.height, studioLights);
+    }
+  }
+
   ctx.drawImage(effectiveSource, -layer.width / 2, -layer.height / 2, layer.width, layer.height);
 
   // Optional Rubylith red overlay visualizing hidden areas of this layer's mask
@@ -838,6 +856,7 @@ export function renderCompositionToCanvas(params: {
   liveMaskOverride?: { layerId: string; canvas: HTMLCanvasElement } | null;
   maskOverlayLayerId?: string | null;
   photoOverlayLayer?: { layerId: string; canvas: HTMLCanvasElement } | null;
+  studioLights?: StudioLight[];
   forExport?: boolean;
 }) {
   const {
@@ -852,6 +871,7 @@ export function renderCompositionToCanvas(params: {
     liveMaskOverride,
     maskOverlayLayerId,
     photoOverlayLayer,
+    studioLights,
     forExport = false,
   } = params;
   if (targetCanvas.width !== width || targetCanvas.height !== height) {
@@ -878,7 +898,16 @@ export function renderCompositionToCanvas(params: {
           !forExport && photoOverlayLayer && photoOverlayLayer.layerId === layer.id
             ? photoOverlayLayer.canvas
             : null;
-        drawPhotoLayer(ctx, layer, srcCanvas, background, maskSource, showOverlay, extraOverlay);
+        drawPhotoLayer(
+          ctx,
+          layer,
+          srcCanvas,
+          background,
+          maskSource,
+          showOverlay,
+          extraOverlay,
+          studioLights
+        );
       }
     } else if (layer.type === 'element') {
       drawElementLayer(ctx, layer);

@@ -118,7 +118,7 @@ export interface LightroomSettings {
   adjustmentMasks?: AdjustmentMask[];
 }
 
-export type StudioLightType = 'spot' | 'directional' | 'rim';
+export type StudioLightType = 'spot' | 'directional' | 'rim' | 'backlight';
 
 export interface StudioLight {
   id: string;

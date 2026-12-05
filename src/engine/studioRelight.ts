@@ -252,7 +252,7 @@ export function applyStudioRelightToCanvas(
   const imgData = ctx.getImageData(0, 0, w, h);
   const data = imgData.data;
 
-  const needsRim = usable.some((l) => l.type === 'rim');
+  const needsRim = usable.some((l) => l.type === 'rim' || (l.type === 'backlight' && hasMask));
   const pyramid = needsRim ? getRimAlphaPyramid(options?.maskSource, sourceCanvas) : null;
 
   const prepared: PreparedLight[] = usable.slice(0, 3).map((light) => {
@@ -268,8 +268,9 @@ export function applyStudioRelightToCanvas(
       dx: Math.cos(rad),
       dy: Math.sin(rad),
     };
-    if (light.type === 'rim' && pyramid) {
-      const rimRadius = Math.round((3 + (light.size / 100) * 16) * (pyramid.rw / 320));
+    if ((light.type === 'rim' || (light.type === 'backlight' && hasMask)) && pyramid) {
+      const baseMul = light.type === 'backlight' ? 22 : 16;
+      const rimRadius = Math.round((3 + (light.size / 100) * baseMul) * (pyramid.rw / 320));
       item.rimBlurred = getBlurredAlpha(pyramid, rimRadius);
       item.rimAlpha = pyramid.alpha;
       item.rimW = pyramid.rw;
@@ -351,6 +352,35 @@ export function applyStudioRelightToCanvas(
             const directionalBias = 0.45 + 0.55 * posFalloff;
             weight = rimBand * directionalBias * 1.25;
           }
+        } else if (l.type === 'backlight') {
+          const lx = l.x * w;
+          const ly = l.y * h;
+          const radius = (0.24 + sizeNorm * 0.85) * maxDim;
+          const d = Math.hypot(x - lx, y - ly) / Math.max(1, radius);
+
+          if (hasMask && pl.rimBlurred && pl.rimAlpha && pl.rimW && pl.rimH) {
+            // Soft atmospheric light-wrap bleeding from behind into hair & silhouette edges
+            const rx = Math.min(pl.rimW - 1, Math.max(0, Math.round(nx * (pl.rimW - 1))));
+            const ry = Math.min(pl.rimH - 1, Math.max(0, Math.round(ny * (pl.rimH - 1))));
+            const rIdx = ry * pl.rimW + rx;
+            const a = pl.rimAlpha[rIdx];
+            if (a > 0.03 && d < 1.65) {
+              const blurA = pl.rimBlurred[rIdx];
+              const wrapGain = clamp01((1 - blurA) * (1.55 + soft * 0.7));
+              const radial = Math.exp(-d * d * (1.85 - soft * 0.95));
+              weight = Math.pow(wrapGain, 0.95) * Math.pow(a, 0.45) * radial * 0.92;
+            }
+          } else if (d < 1.75) {
+            // Full-photo backlight halo: gentle radial glow with soft center-haze & skin roll-off
+            const halo = Math.exp(-d * d * (2.2 - soft * 1.35));
+            const outerFade = 1 - smoothstep(0.75 + soft * 0.2, 1.65, d);
+            const rPx = data[idx];
+            const gPx = data[idx + 1];
+            const bPx = data[idx + 2];
+            const lumPx = (0.299 * rPx + 0.587 * gPx + 0.114 * bPx) / 255;
+            const bgAffinity = 0.52 + 0.48 * Math.pow(1 - lumPx, 0.7);
+            weight = halo * outerFade * bgAffinity * 0.82;
+          }
         }
 
         if (weight > 0.002) {
@@ -410,3 +440,54 @@ export function applyStudioRelightToCanvas(
   ctx.putImageData(imgData, 0, 0);
   return outCanvas;
 }
+
+/**
+ * Draws volumetric studio backlight glow behind a transparent/masked subject layer.
+ * Must be invoked right before drawing the subject image so the subject occludes the light source.
+ */
+export function drawBacklightsBehindLayer(
+  ctx: CanvasRenderingContext2D,
+  layerWidth: number,
+  layerHeight: number,
+  lights: StudioLight[] | undefined
+): void {
+  const backlights = (lights ?? []).filter(
+    (l) => l.enabled && l.type === 'backlight' && l.intensity > 0
+  );
+  if (backlights.length === 0) return;
+
+  const maxDim = Math.max(layerWidth, layerHeight);
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+
+  for (const light of backlights.slice(0, 3)) {
+    const cx = (light.x - 0.5) * layerWidth;
+    const cy = (light.y - 0.5) * layerHeight;
+    const sizeNorm = clamp01(light.size / 100);
+    const softNorm = clamp01(light.softness / 100);
+    const radius = (0.28 + sizeNorm * 0.92) * maxDim;
+    const strength = clamp01((light.intensity / 100) * 0.95);
+
+    const { tintR, tintG, tintB } = buildLightTint(light);
+    const rr = Math.round(clamp255(tintR * 238));
+    const gg = Math.round(clamp255(tintG * 238));
+    const bb = Math.round(clamp255(tintB * 238));
+
+    const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+    const coreStop = 0.08 + (1 - softNorm) * 0.22;
+    const midStop = 0.42 + softNorm * 0.22;
+
+    grad.addColorStop(0, `rgba(${rr}, ${gg}, ${bb}, ${(strength * 0.92).toFixed(3)})`);
+    grad.addColorStop(coreStop, `rgba(${rr}, ${gg}, ${bb}, ${(strength * 0.72).toFixed(3)})`);
+    grad.addColorStop(midStop, `rgba(${rr}, ${gg}, ${bb}, ${(strength * 0.26).toFixed(3)})`);
+    grad.addColorStop(1, `rgba(${rr}, ${gg}, ${bb}, 0)`);
+
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+

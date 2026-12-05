@@ -24,6 +24,7 @@ async function startEmbeddedBackend(appRoot) {
   process.env.PHOTOCLIP_HOST = '127.0.0.1';
   process.env.PHOTOCLIP_APP_ROOT = appRoot;
   process.env.PHOTOCLIP_CACHE_DIR = path.join(app.getPath('userData'), 'models-cache');
+  process.env.PHOTOCLIP_MCP_DISCOVERY_PATH = path.join(app.getPath('userData'), 'mcp-bridge.json');
   process.env.PHOTOCLIP_ENV_PATH = resolveEnvFilePath(appRoot);
 
   const serverModulePath = path.join(appRoot, 'dist-electron', 'server.mjs');

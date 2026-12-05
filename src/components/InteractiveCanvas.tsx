@@ -17,6 +17,7 @@ import {
   SplitSquareHorizontal,
   SquareDashedBottom,
   Sun,
+  Sunrise,
   Trash2,
   Undo2,
   X,
@@ -416,6 +417,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
       liveMaskOverride: liveOverride ?? null,
       maskOverlayLayerId: maskBrush.active && maskBrush.showOverlay ? maskBrush.layerId : null,
       photoOverlayLayer: overlayOverride ?? photoOverlayLayer,
+      studioLights,
       forExport: false,
     });
   };
@@ -438,6 +440,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
         : null,
       maskOverlayLayerId: maskBrush.active && maskBrush.showOverlay ? maskBrush.layerId : null,
       photoOverlayLayer,
+      studioLights,
       forExport: false,
     });
     onRenderedCanvas(c);
@@ -453,6 +456,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
     maskBrush.showOverlay,
     maskBrush.layerId,
     photoOverlayLayer,
+    studioLights,
     onRenderedCanvas,
     fontReadyTick,
   ]);
@@ -1997,12 +2001,14 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
                     ? '#38BDF8'
                     : light.type === 'rim'
                     ? '#A78BFA'
+                    : light.type === 'backlight'
+                    ? '#FB923C'
                     : '#FBBF24';
 
                   return (
                     <React.Fragment key={light.id}>
-                      {/* Spot area boundary circle */}
-                      {isSel && light.enabled && light.type === 'spot' && (
+                      {/* Spot or Backlight area boundary circle */}
+                      {isSel && light.enabled && (light.type === 'spot' || light.type === 'backlight') && (
                         <div
                           style={{
                             left: leftPct,
@@ -2011,7 +2017,9 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
                             height: spotDiameter,
                             borderColor: accentColor,
                           }}
-                          className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-dashed opacity-55 pointer-events-none"
+                          className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-dashed pointer-events-none ${
+                            light.type === 'backlight' ? 'opacity-45 ring-2 ring-inset ring-white/10' : 'opacity-55'
+                          }`}
                         />
                       )}
 
@@ -2099,6 +2107,9 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
                         )}
                         {light.type === 'rim' && (
                           <Sparkles className="w-3.5 h-3.5" style={{ color: accentColor }} />
+                        )}
+                        {light.type === 'backlight' && (
+                          <Sunrise className="w-3.5 h-3.5" style={{ color: accentColor }} />
                         )}
                         <span className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-[#111115] border border-[#32323E] text-[9px] font-mono-num font-bold text-white flex items-center justify-center">
                           {idx + 1}

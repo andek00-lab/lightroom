@@ -19,10 +19,12 @@ import {
   LayoutTemplate,
   Loader2,
   Pipette,
+  Plug,
   Plus,
   RefreshCw,
   Scissors,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Star,
   Trash2,
@@ -53,6 +55,8 @@ import {
   TextLayer,
   TextTemplate,
 } from '../types/editor';
+import { McpAuditEntry, McpBridgeSettings } from '../shared/mcpContract';
+import type { McpBridgeRuntimeStatus } from '../engine/mcpBridgeClient';
 import { CharacterReferenceImage, CreateAiPanel } from './CreateAiPanel';
 import { RestorationPanel } from './RestorationPanel';
 import { BatchPanel } from './BatchPanel';
@@ -179,6 +183,16 @@ interface LeftSidebarProps {
   onToggleShowGuides: () => void;
   onAddGuide: (orientation: 'horizontal' | 'vertical', position: number) => void;
   onClearGuides: () => void;
+  // Lumina AI Bridge (MCP)
+  activeProjectId: string;
+  activeProjectName: string;
+  mcpSettings: McpBridgeSettings;
+  mcpRuntimeStatus: McpBridgeRuntimeStatus | null;
+  mcpAuditLog: McpAuditEntry[];
+  onToggleMcpEnabled: (enabled: boolean) => void;
+  onUpdateMcpSettings: (patch: Partial<McpBridgeSettings>) => void;
+  onToggleApproveCurrentProject: () => void;
+  onClearMcpAuditLog: () => void;
 }
 
 // Crisp mini SVG thumbnail for each Canva element in the Elements browser
@@ -419,6 +433,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onToggleShowGuides,
   onAddGuide,
   onClearGuides,
+  activeProjectId,
+  activeProjectName,
+  mcpSettings,
+  mcpRuntimeStatus,
+  mcpAuditLog,
+  onToggleMcpEnabled,
+  onUpdateMcpSettings,
+  onToggleApproveCurrentProject,
+  onClearMcpAuditLog,
 }) => {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const bgImageInputRef = useRef<HTMLInputElement | null>(null);
@@ -2785,6 +2808,193 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   >
                     Wyczyść historię Ostatnich
                   </button>
+                )}
+              </div>
+            </div>
+
+            {/* 4. Lumina AI Bridge (MCP) */}
+            <div className="border-t border-[#26262C] pt-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Plug className="w-4 h-4 text-[#38BDF8]" />
+                  <h3 className="text-[13px] font-semibold text-[#F4F4F5]">
+                    Lumina AI Bridge (MCP)
+                  </h3>
+                </div>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-semibold uppercase tracking-wide border ${
+                    mcpSettings.enabled
+                      ? 'bg-[#052E16]/60 border-[#166534] text-[#4ADE80]'
+                      : 'bg-[#18181D] border-[#2C2C36] text-[#71717A]'
+                  }`}
+                >
+                  {mcpSettings.enabled ? 'Aktywny' : 'Wyłączony'}
+                </span>
+              </div>
+
+              <div className="p-3 rounded-lg bg-[#131317] border border-[#282832] space-y-2.5">
+                <label className="flex items-center justify-between gap-2 cursor-pointer">
+                  <div>
+                    <div className="text-[11px] font-medium text-[#ECECEF]">
+                      Włącz lokalny serwer MCP
+                    </div>
+                    <div className="text-[10px] text-[#7E7E8A]">
+                      Domyślnie wyłączone · wyłącznie localhost (127.0.0.1)
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={mcpSettings.enabled}
+                    onChange={(e) => onToggleMcpEnabled(e.target.checked)}
+                    className="accent-[#3B82F6] w-4 h-4 cursor-pointer"
+                  />
+                </label>
+
+                <div className="pt-2 border-t border-[#22222A] space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                    <span className="text-[#8E8E98]">Bieżący projekt:</span>
+                    <span className="text-[#E4E4E7] font-medium truncate max-w-[140px]">
+                      {activeProjectName}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!mcpSettings.enabled}
+                    onClick={onToggleApproveCurrentProject}
+                    className={`w-full py-1.5 px-2.5 rounded text-[11px] font-medium border flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      mcpSettings.approvedProjectIds.includes(activeProjectId)
+                        ? 'bg-[#052E16]/50 border-[#166534] text-[#86EFAC]'
+                        : 'bg-[#1D1D25] border-[#323240] text-[#D4D4D8] hover:border-[#3B82F6]'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    {mcpSettings.approvedProjectIds.includes(activeProjectId)
+                      ? 'Projekt zatwierdzony dla MCP (kliknij, aby cofnąć)'
+                      : 'Zatwierdź bieżący projekt dla MCP'}
+                  </button>
+                </div>
+
+                <label className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#22222A] cursor-pointer">
+                  <div>
+                    <div className="text-[11px] font-medium text-[#ECECEF]">
+                      Zgoda na podgląd zdjęcia
+                    </div>
+                    <div className="text-[10px] text-[#7E7E8A]">
+                      Zezwala na get_image_preview
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    disabled={!mcpSettings.enabled}
+                    checked={mcpSettings.allowImagePreview}
+                    onChange={(e) =>
+                      onUpdateMcpSettings({ allowImagePreview: e.target.checked })
+                    }
+                    className="accent-[#3B82F6] w-4 h-4 cursor-pointer disabled:opacity-40"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 pt-1.5 border-t border-[#22222A] cursor-pointer">
+                  <div>
+                    <div className="text-[11px] font-medium text-[#ECECEF]">
+                      Potwierdzaj zmiany ręcznie
+                    </div>
+                    <div className="text-[10px] text-[#7E7E8A]">
+                      Pytaj przed apply_adjustments, undo, redo
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    disabled={!mcpSettings.enabled}
+                    checked={mcpSettings.requireWriteApproval}
+                    onChange={(e) =>
+                      onUpdateMcpSettings({ requireWriteApproval: e.target.checked })
+                    }
+                    className="accent-[#3B82F6] w-4 h-4 cursor-pointer disabled:opacity-40"
+                  />
+                </label>
+
+                {mcpSettings.enabled && mcpRuntimeStatus && (
+                  <div className="p-2 rounded bg-[#0E1117] border border-[#242B3A] space-y-1 text-[10px]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#8E8E98]">Bridge lokalny:</span>
+                      <span className="font-mono-num text-[#7DD3FC]">
+                        {mcpRuntimeStatus.bridgeUrl}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#8E8E98]">Połączenie okna:</span>
+                      <span className="font-mono-num text-[#4ADE80]">
+                        {mcpRuntimeStatus.connectedClients > 0 ? 'Aktywne (SSE)' : 'Łączenie...'}
+                      </span>
+                    </div>
+                    <div className="text-[#71717A] break-all pt-1">
+                      Plik odkrywania: <span className="font-mono-num text-[#A1A1AA]">{mcpRuntimeStatus.discoveryPath}</span>
+                    </div>
+                  </div>
+                )}
+
+                <p className="text-[10px] leading-relaxed text-[#7E7E8A]">
+                  Pliki źródłowe są chronione przed nadpisaniem. Każda zaakceptowana zmiana AI tworzy dokładnie jeden krok Undo.
+                </p>
+              </div>
+
+              {/* Rejestr operacji AI */}
+              <div className="p-3 rounded-lg bg-[#131317] border border-[#282832] space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-[#E4E4E7]">
+                    Rejestr operacji AI ({mcpAuditLog.length})
+                  </span>
+                  {mcpAuditLog.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onClearMcpAuditLog}
+                      className="text-[10px] text-[#9A9AA6] hover:text-white cursor-pointer"
+                    >
+                      Wyczyść
+                    </button>
+                  )}
+                </div>
+
+                {mcpAuditLog.length === 0 ? (
+                  <p className="text-[10px] text-[#71717A]">
+                    Brak zarejestrowanych operacji MCP w tej sesji.
+                  </p>
+                ) : (
+                  <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                    {mcpAuditLog.slice(0, 30).map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="p-2 rounded bg-[#18181F] border border-[#252530] text-[10px] space-y-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-mono-num font-semibold text-[#93C5FD]">
+                            {entry.tool}
+                          </span>
+                          <span
+                            className={`px-1 rounded text-[9px] font-semibold uppercase ${
+                              entry.status === 'success'
+                                ? 'bg-[#052E16] text-[#4ADE80]'
+                                : entry.status === 'rejected'
+                                ? 'bg-[#451A03] text-[#FBBF24]'
+                                : 'bg-[#450A0A] text-[#F87171]'
+                            }`}
+                          >
+                            {entry.status}
+                          </span>
+                        </div>
+                        <div className="text-[#D4D4D8] leading-snug">{entry.summary}</div>
+                        <div className="flex items-center justify-between text-[#71717A] font-mono-num text-[9px]">
+                          <span>{new Date(entry.timestamp).toLocaleTimeString('pl-PL')}</span>
+                          <span>
+                            {entry.durationMs} ms
+                            {entry.undoStepCreated ? ' · +1 Undo' : ''}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
             </div>

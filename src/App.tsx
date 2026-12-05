@@ -107,6 +107,14 @@ import {
 } from './engine/denoiseEngine';
 
 import { CharacterReferenceImage } from './components/CreateAiPanel';
+import {
+  DEFAULT_MCP_BRIDGE_SETTINGS,
+  McpAuditEntry,
+  McpBridgeSettings,
+  McpPendingApproval,
+} from './shared/mcpContract';
+import { LuminaCommandEngine } from './engine/commandEngine';
+import { McpBridgeClient, McpBridgeRuntimeStatus } from './engine/mcpBridgeClient';
 
 const STORAGE_KEYS = {
   colors: 'lumina_custom_colors_v1',
@@ -119,6 +127,7 @@ const STORAGE_KEYS = {
   aiCharacterName: 'photoclip_ai_character_name_v1',
   brandKit: 'photoclip_brand_kit_v1',
   customCompTemplates: 'photoclip_custom_comp_templates_v1',
+  mcpSettings: 'photoclip_mcp_settings_v1',
 };
 
 const DEFAULT_PREFERENCES: EditorPreferences = {
@@ -299,6 +308,19 @@ export default function App() {
   const historyRef = useRef<EditorSnapshot[]>([]);
   const historyIdxRef = useRef<number>(-1);
   const [, setHistoryTick] = useState(0);
+
+  // Lumina AI Bridge (MCP) — strictly disabled by default
+  const [mcpSettings, setMcpSettings] = useState<McpBridgeSettings>(() => ({
+    ...DEFAULT_MCP_BRIDGE_SETTINGS,
+    ...readStorage<Partial<McpBridgeSettings>>(STORAGE_KEYS.mcpSettings, {}),
+    enabled: false,
+  }));
+  const [mcpRuntimeStatus, setMcpRuntimeStatus] = useState<McpBridgeRuntimeStatus | null>(null);
+  const [mcpAuditLog, setMcpAuditLog] = useState<McpAuditEntry[]>([]);
+  const [pendingMcpApproval, setPendingMcpApproval] = useState<McpPendingApproval | null>(null);
+  const pendingApprovalResolveRef = useRef<((approved: boolean) => void) | null>(null);
+  const commandEngineRef = useRef<LuminaCommandEngine | null>(null);
+  const mcpBridgeClientRef = useRef<McpBridgeClient | null>(null);
 
   const showToast = useCallback((text: string, type: 'info' | 'error' = 'info') => {
     setToast({ text, type });
@@ -510,17 +532,19 @@ export default function App() {
   }, []);
 
   const handleUndo = useCallback(() => {
-    if (historyIdxRef.current <= 0) return;
+    if (historyIdxRef.current <= 0) return false;
     historyIdxRef.current -= 1;
     applySnapshot(historyRef.current[historyIdxRef.current]);
     setHistoryTick((t) => t + 1);
+    return true;
   }, [applySnapshot]);
 
   const handleRedo = useCallback(() => {
-    if (historyIdxRef.current >= historyRef.current.length - 1) return;
+    if (historyIdxRef.current >= historyRef.current.length - 1) return false;
     historyIdxRef.current += 1;
     applySnapshot(historyRef.current[historyIdxRef.current]);
     setHistoryTick((t) => t + 1);
+    return true;
   }, [applySnapshot]);
 
   // Load selected photo into studio canvas (starts a fresh project session)
@@ -2108,6 +2132,7 @@ export default function App() {
         layers,
         processedPhotoMap: exportPhotoMap,
         photoMaskMap,
+        studioLights: lightroom.studioLights,
         forExport: true,
       });
       ctx.drawImage(tempCanvas, 0, 0);
@@ -2251,6 +2276,7 @@ export default function App() {
           layers: scaledLayers,
           processedPhotoMap: exportPhotoMap,
           photoMaskMap,
+          studioLights: lightroom.studioLights,
           forExport: true,
         });
         const data = await canvasToUint8Array(outCanvas, format, quality);
@@ -3144,6 +3170,247 @@ export default function App() {
     adjustmentBrush,
   ]);
 
+  // Persist MCP preferences (always keeping `enabled` safe across cold restarts or synced)
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.mcpSettings,
+        JSON.stringify({
+          ...mcpSettings,
+          enabled: false, // cold boot always starts disabled by security policy
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [mcpSettings]);
+
+  // Synchronous runtime ref for LuminaCommandEngine (zero stale React closure)
+  const runtimeSnapshotRef = useRef({
+    activeProjectId,
+    activePhoto,
+    activeTemplateId,
+    canvasWidth,
+    canvasHeight,
+    lightroom,
+    retouch,
+    background,
+    layers,
+    layerGroups,
+    guides,
+    histogram,
+    mcpSettings,
+  });
+  runtimeSnapshotRef.current = {
+    activeProjectId,
+    activePhoto,
+    activeTemplateId,
+    canvasWidth,
+    canvasHeight,
+    lightroom,
+    retouch,
+    background,
+    layers,
+    layerGroups,
+    guides,
+    histogram,
+    mcpSettings,
+  };
+
+  const resolvePendingMcpApproval = useCallback((approved: boolean) => {
+    const resolver = pendingApprovalResolveRef.current;
+    pendingApprovalResolveRef.current = null;
+    setPendingMcpApproval(null);
+    resolver?.(approved);
+  }, []);
+
+  if (!commandEngineRef.current) {
+    commandEngineRef.current = new LuminaCommandEngine({
+      getState: () => {
+        const cur = runtimeSnapshotRef.current;
+        return {
+          projectId: cur.activeProjectId,
+          projectName: cur.activePhoto?.name ?? 'Projekt Lumina',
+          activePhoto: cur.activePhoto ?? null,
+          templateId: cur.activeTemplateId,
+          canvasWidth: cur.canvasWidth,
+          canvasHeight: cur.canvasHeight,
+          lightroom: cur.lightroom,
+          retouch: cur.retouch,
+          background: cur.background,
+          layers: cur.layers,
+          canUndo: historyIdxRef.current > 0,
+          canRedo: historyIdxRef.current < historyRef.current.length - 1,
+          historyLength: historyRef.current.length,
+          historyIndex: historyIdxRef.current,
+          renderedCanvas: latestCanvasRef.current,
+          histogram: cur.histogram,
+        };
+      },
+      getMcpSettings: () => runtimeSnapshotRef.current.mcpSettings,
+      approveProject: (projectId) => {
+        setMcpSettings((prev) => {
+          if (prev.approvedProjectIds.includes(projectId)) return prev;
+          const next = {
+            ...prev,
+            approvedProjectIds: [...prev.approvedProjectIds, projectId],
+          };
+          runtimeSnapshotRef.current.mcpSettings = next;
+          return next;
+        });
+      },
+      setPreviewConsent: (allowed) => {
+        setMcpSettings((prev) => {
+          const next = { ...prev, allowImagePreview: allowed };
+          runtimeSnapshotRef.current.mcpSettings = next;
+          return next;
+        });
+      },
+      applyLightroomAtomic: (nextLightroom) => {
+        const cur = runtimeSnapshotRef.current;
+        cur.lightroom = nextLightroom;
+        setLightroom(nextLightroom);
+
+        const snap: EditorSnapshot = cloneSnapshot({
+          templateId: cur.activeTemplateId,
+          canvasWidth: cur.canvasWidth,
+          canvasHeight: cur.canvasHeight,
+          lightroom: nextLightroom,
+          retouch: cur.retouch,
+          background: cur.background,
+          layers: cur.layers,
+          layerGroups: cur.layerGroups,
+          guides: cur.guides,
+        });
+        const nextStack = historyRef.current.slice(0, historyIdxRef.current + 1);
+        nextStack.push(snap);
+        if (nextStack.length > 35) nextStack.shift();
+        historyRef.current = nextStack;
+        historyIdxRef.current = nextStack.length - 1;
+        setHistoryTick((t) => t + 1);
+        scheduleAutoSave();
+      },
+      performUndo: () => {
+        if (historyIdxRef.current <= 0) return false;
+        historyIdxRef.current -= 1;
+        const target = historyRef.current[historyIdxRef.current];
+        runtimeSnapshotRef.current.lightroom = target.lightroom;
+        runtimeSnapshotRef.current.retouch = target.retouch;
+        runtimeSnapshotRef.current.background = target.background;
+        runtimeSnapshotRef.current.layers = target.layers;
+        runtimeSnapshotRef.current.canvasWidth = target.canvasWidth;
+        runtimeSnapshotRef.current.canvasHeight = target.canvasHeight;
+        runtimeSnapshotRef.current.activeTemplateId = target.templateId;
+        applySnapshot(target);
+        setHistoryTick((t) => t + 1);
+        return true;
+      },
+      performRedo: () => {
+        if (historyIdxRef.current >= historyRef.current.length - 1) return false;
+        historyIdxRef.current += 1;
+        const target = historyRef.current[historyIdxRef.current];
+        runtimeSnapshotRef.current.lightroom = target.lightroom;
+        runtimeSnapshotRef.current.retouch = target.retouch;
+        runtimeSnapshotRef.current.background = target.background;
+        runtimeSnapshotRef.current.layers = target.layers;
+        runtimeSnapshotRef.current.canvasWidth = target.canvasWidth;
+        runtimeSnapshotRef.current.canvasHeight = target.canvasHeight;
+        runtimeSnapshotRef.current.activeTemplateId = target.templateId;
+        applySnapshot(target);
+        setHistoryTick((t) => t + 1);
+        return true;
+      },
+      requestUserApproval: (pending, signal) =>
+        new Promise<boolean>((resolve) => {
+          if (signal?.aborted) {
+            resolve(false);
+            return;
+          }
+          // Cancel any older dangling request cleanly
+          if (pendingApprovalResolveRef.current) {
+            pendingApprovalResolveRef.current(false);
+            pendingApprovalResolveRef.current = null;
+          }
+          const onAbort = () => {
+            if (pendingApprovalResolveRef.current === finish) {
+              pendingApprovalResolveRef.current = null;
+              setPendingMcpApproval(null);
+            }
+            resolve(false);
+          };
+          const finish = (ok: boolean) => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(ok);
+          };
+          pendingApprovalResolveRef.current = finish;
+          signal?.addEventListener('abort', onAbort, { once: true });
+          setPendingMcpApproval(pending);
+        }),
+      appendAuditEntry: (entry) => {
+        setMcpAuditLog((prev) => [entry, ...prev].slice(0, 200));
+      },
+      computeHistogramFromCanvas: computeHistogram,
+    });
+  }
+
+  // Initialize Bridge client once and synchronize enabled state (disabled by default)
+  useEffect(() => {
+    if (!commandEngineRef.current) return;
+    const bridge = new McpBridgeClient(commandEngineRef.current, (status) => {
+      setMcpRuntimeStatus(status);
+    });
+    mcpBridgeClientRef.current = bridge;
+    void bridge.syncEnabled(false);
+    return () => {
+      void bridge.syncEnabled(false);
+      bridge.disconnectStream();
+      mcpBridgeClientRef.current = null;
+    };
+  }, []);
+
+  const handleToggleMcpEnabled = useCallback(
+    async (enabled: boolean) => {
+      setMcpSettings((prev) => {
+        const next = { ...prev, enabled };
+        runtimeSnapshotRef.current.mcpSettings = next;
+        return next;
+      });
+      const status = await mcpBridgeClientRef.current?.syncEnabled(enabled);
+      if (enabled) {
+        if (status) {
+          showToast(
+            `Włączono Lumina AI Bridge (MCP) lokalnie na ${status.bridgeUrl}. Zatwierdź projekt przed połączeniem klienta.`
+          );
+        } else {
+          showToast('Włączono integrację MCP.', 'info');
+        }
+      } else {
+        if (pendingApprovalResolveRef.current) {
+          resolvePendingMcpApproval(false);
+        }
+        showToast('Integracja MCP została wyłączona.');
+      }
+    },
+    [resolvePendingMcpApproval, showToast]
+  );
+
+  const handleToggleApproveCurrentProject = useCallback(() => {
+    setMcpSettings((prev) => {
+      const exists = prev.approvedProjectIds.includes(activeProjectId);
+      const nextApproved = exists
+        ? prev.approvedProjectIds.filter((id) => id !== activeProjectId)
+        : [...prev.approvedProjectIds, activeProjectId];
+      const next = { ...prev, approvedProjectIds: nextApproved };
+      runtimeSnapshotRef.current.mcpSettings = next;
+      showToast(
+        exists
+          ? 'Cofnięto dostęp MCP do bieżącego projektu.'
+          : 'Zatwierdzono bieżący projekt dla lokalnego MCP.'
+      );
+      return next;
+    });
+  }, [activeProjectId, showToast]);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#121214] text-[#ECECEF] overflow-hidden">
       {/* Top Studio Header (Strict 3-zone contract) */}
@@ -3361,6 +3628,21 @@ export default function App() {
             setGuides((prev) => [...prev, { id: makeId('guide'), orientation, position }])
           }
           onClearGuides={() => setGuides([])}
+          activeProjectId={activeProjectId}
+          activeProjectName={activePhoto?.name ?? 'Projekt Lumina'}
+          mcpSettings={mcpSettings}
+          mcpRuntimeStatus={mcpRuntimeStatus}
+          mcpAuditLog={mcpAuditLog}
+          onToggleMcpEnabled={handleToggleMcpEnabled}
+          onUpdateMcpSettings={(patch) =>
+            setMcpSettings((prev) => {
+              const next = { ...prev, ...patch };
+              runtimeSnapshotRef.current.mcpSettings = next;
+              return next;
+            })
+          }
+          onToggleApproveCurrentProject={handleToggleApproveCurrentProject}
+          onClearMcpAuditLog={() => setMcpAuditLog([])}
         />
 
         {/* Center Real-time Multi-Layer Preview Viewport */}
@@ -3625,6 +3907,53 @@ export default function App() {
         onClose={() => setIsBiRefNetModalOpen(false)}
         onAcceptMask={handleAcceptBiRefNetMask}
       />
+
+      {/* Pending External MCP Client Approval Prompt */}
+      {pendingMcpApproval && (
+        <div className="fixed bottom-[104px] right-6 z-50 w-[340px] p-3.5 rounded-xl bg-[#16171E] border border-[#3B82F6] shadow-2xl space-y-2.5">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="text-[11px] font-semibold text-[#60A5FA] uppercase tracking-wide">
+                Lumina AI Bridge (MCP)
+              </div>
+              <div className="text-[12.5px] font-semibold text-white mt-0.5">
+                {pendingMcpApproval.title}
+              </div>
+            </div>
+            <span className="px-1.5 py-0.5 rounded bg-[#1E293B] border border-[#334155] font-mono-num text-[10px] text-[#93C5FD]">
+              {pendingMcpApproval.tool}
+            </span>
+          </div>
+          <p className="text-[11px] text-[#CBD5E1] leading-relaxed">
+            {pendingMcpApproval.description}
+          </p>
+          {pendingMcpApproval.payloadSummary.length > 0 && (
+            <ul className="p-2 rounded bg-[#0F1016] border border-[#242633] space-y-1 text-[10.5px] text-[#E4E4E7]">
+              {pendingMcpApproval.payloadSummary.map((line, idx) => (
+                <li key={idx} className="leading-snug">
+                  • {line}
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => resolvePendingMcpApproval(false)}
+              className="px-3 py-1.5 rounded bg-[#23191D] hover:bg-[#3A2228] border border-[#7F1D1D] text-[11px] font-medium text-[#FCA5A5] cursor-pointer"
+            >
+              Odrzuć
+            </button>
+            <button
+              type="button"
+              onClick={() => resolvePendingMcpApproval(true)}
+              className="px-3 py-1.5 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-[11px] font-semibold text-white cursor-pointer"
+            >
+              Zatwierdź
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Subtle Studio Notification Toast */}
       {toast && (
