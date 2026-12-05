@@ -1,4 +1,15 @@
-export type LeftModuleId = 'import' | 'create-ai' | 'presets' | 'templates' | 'background' | 'text' | 'elements' | 'settings';
+export type LeftModuleId =
+  | 'import'
+  | 'create-ai'
+  | 'presets'
+  | 'restoration'
+  | 'batch'
+  | 'templates'
+  | 'background'
+  | 'text'
+  | 'elements'
+  | 'brand-kit'
+  | 'settings';
 export type RightTabId = 'develop' | 'retouch' | 'layers';
 export type BlendMode = 'source-over' | 'multiply' | 'screen' | 'overlay' | 'soft-light';
 
@@ -11,6 +22,53 @@ export interface HslChannel {
   hue: number;        // -100..100
   saturation: number; // -100..100
   luminance: number;  // -100..100
+}
+
+export type AdjustmentMaskSource =
+  | 'auto-sky'
+  | 'auto-subject'
+  | 'auto-face'
+  | 'auto-background'
+  | 'linear'
+  | 'radial'
+  | 'brush';
+
+export interface AdjustmentMaskValues {
+  exposure: number;    // -2..2
+  contrast: number;    // -100..100
+  temperature: number; // -100..100
+  tint: number;        // -100..100
+  saturation: number;  // -100..100
+  vibrance: number;    // -100..100
+  hueShift: number;    // -180..180
+  sharpness: number;   // 0..100
+  clarity: number;     // -100..100
+}
+
+export interface AdjustmentMask {
+  id: string;
+  name: string;
+  enabled: boolean;
+  inverted: boolean;
+  showOverlay?: boolean;
+  opacity: number; // 0..100
+  feather: number; // 0..100
+  source: AdjustmentMaskSource;
+  linear?: { startX: number; startY: number; endX: number; endY: number };
+  radial?: { centerX: number; centerY: number; radiusX: number; radiusY: number };
+  brushDataUrl?: string; // grayscale alpha mask PNG (independent from transparency maskSrc)
+  autoDataUrl?: string;  // cached generated grayscale mask PNG for auto-sky/subject/face/bg
+  adjustments: AdjustmentMaskValues;
+}
+
+export interface AdjustmentBrushSettings {
+  active: boolean;
+  maskId: string | null;
+  mode: 'paint' | 'erase';
+  size: number;
+  hardness: number;
+  opacity: number;
+  showOverlay: boolean;
 }
 
 export interface LightroomSettings {
@@ -56,6 +114,8 @@ export interface LightroomSettings {
   grain: number;       // 0..100
   // Studio Relight (up to 3 non-destructive virtual lights)
   studioLights?: StudioLight[];
+  // Localized Adjustment Masks (independent from layer transparency masks)
+  adjustmentMasks?: AdjustmentMask[];
 }
 
 export type StudioLightType = 'spot' | 'directional' | 'rim';
@@ -78,6 +138,53 @@ export interface StudioLight {
 
 export type DenoiseMode = 'standard' | 'ai';
 
+export interface FaceMeshPoint {
+  x: number; // normalized 0..1
+  y: number; // normalized 0..1
+}
+
+export interface FaceMeshContours {
+  jawline: FaceMeshPoint[];
+  leftBrow: FaceMeshPoint[];
+  rightBrow: FaceMeshPoint[];
+  nose: FaceMeshPoint[];
+  leftEye: FaceMeshPoint[];
+  rightEye: FaceMeshPoint[];
+  outerLip: FaceMeshPoint[];
+  innerLip: FaceMeshPoint[];
+  forehead: FaceMeshPoint[];
+}
+
+export interface FaceMeshPerson {
+  id: string;
+  label: string;
+  enabled: boolean;
+  score: number;
+  box: { x: number; y: number; width: number; height: number };
+  faceCenterX: number;
+  faceCenterY: number;
+  faceRadiusX: number;
+  faceRadiusY: number;
+  leftEyeX: number;
+  leftEyeY: number;
+  rightEyeX: number;
+  rightEyeY: number;
+  eyeRadius: number;
+  noseX: number;
+  noseY: number;
+  mouthX: number;
+  mouthY: number;
+  mouthWidth: number;
+  mouthHeight: number;
+  chinY: number;
+  rollAngle: number;
+  densePoints: FaceMeshPoint[];
+  contours: FaceMeshContours;
+  retouchOverrides?: Partial<FaceRetouchSettings>;
+}
+
+export type FaceMaskPreviewLayer = 'none' | 'skin' | 'lips' | 'eyes' | 'hair';
+
 export interface FaceLandmarks {
   detected: boolean;
   faceCenterX: number;
@@ -96,6 +203,10 @@ export interface FaceLandmarks {
   mouthWidth: number;
   mouthHeight: number;
   chinY: number;
+  faces?: FaceMeshPerson[];
+  activeFaceId?: string | 'all';
+  showMesh?: boolean;
+  maskPreviewLayer?: FaceMaskPreviewLayer;
 }
 
 export interface FaceRetouchSettings {
@@ -113,9 +224,10 @@ export interface FaceRetouchSettings {
   eyeEnlarge: number;    // 0..100 Powiększanie oczu
   noseSlim: number;      // 0..100 Wyszczuplanie nosa
   lipPlump: number;      // 0..100 Pełniejsze usta
-  // Eyes & Smile
+  // Eyes & Smile & Hair
   eyeBrighten: number;   // 0..100 Rozjaśnienie i ostrość oczu
   teethWhiten: number;   // 0..100 Wybielanie zębów
+  hairShine?: number;    // 0..100 Blask i głębia włosów (maska włosów)
   // CapCut Makeup
   lipstick: number;      // 0..100 Pomadka
   lipstickColor: string;
@@ -174,6 +286,7 @@ export interface BaseLayer {
   width: number;  // px
   height: number; // px
   rotation: number; // degrees
+  groupId?: string;
 }
 
 export interface PhotoLayer extends BaseLayer {
@@ -281,12 +394,66 @@ export interface ElementLayer extends BaseLayer {
 
 export type EditorLayer = PhotoLayer | TextLayer | ElementLayer;
 
+export interface LayerGroup {
+  id: string;
+  name: string;
+  collapsed: boolean;
+  visible: boolean;
+  locked: boolean;
+}
+
+export interface CanvasGuide {
+  id: string;
+  orientation: 'horizontal' | 'vertical';
+  position: number; // normalized 0..1
+}
+
+export interface BrandLogoItem {
+  id: string;
+  name: string;
+  src: string;
+}
+
+export interface BrandKitData {
+  brandName: string;
+  logos: BrandLogoItem[];
+  colors: string[];
+  headingFont: string;
+  bodyFont: string;
+}
+
+export interface CustomCompositionTemplate {
+  id: string;
+  name: string;
+  canvasWidth: number;
+  canvasHeight: number;
+  ratioLabel: string;
+  background: BackgroundSettings;
+  overlayLayers: EditorLayer[];
+  createdAt: number;
+}
+
+export interface ColorHintPin {
+  id: string;
+  x: number; // 0..1 normalized on photo
+  y: number; // 0..1 normalized on photo
+  color: string;
+  radius: number; // 0.05..0.5
+}
+
+export type RestorationToolMode =
+  | 'scratch'
+  | 'object-remove'
+  | 'sharpen'
+  | 'colorize'
+  | 'upscale';
+
 export interface TextTemplate {
   id: string;
   name: string;
   isCustom?: boolean;
   previewText: string;
-  style: Omit<TextLayer, 'id' | 'name' | 'type' | 'visible' | 'locked' | 'opacity' | 'blendMode' | 'x' | 'y' | 'width' | 'height' | 'rotation'>;
+  style: Omit<TextLayer, 'id' | 'name' | 'type' | 'visible' | 'locked' | 'opacity' | 'blendMode' | 'x' | 'y' | 'width' | 'height' | 'rotation' | 'groupId'>;
 }
 
 export interface SamplePhoto {
@@ -319,6 +486,8 @@ export interface EditorSnapshot {
   retouch: FaceRetouchSettings;
   background: BackgroundSettings;
   layers: EditorLayer[];
+  layerGroups?: LayerGroup[];
+  guides?: CanvasGuide[];
 }
 
 export interface RecentProject {
@@ -339,6 +508,8 @@ export interface RecentProject {
   landmarks: FaceLandmarks;
   background: BackgroundSettings;
   layers: EditorLayer[];
+  layerGroups?: LayerGroup[];
+  guides?: CanvasGuide[];
 }
 
 export interface EditorPreferences {

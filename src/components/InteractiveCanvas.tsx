@@ -24,13 +24,18 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  AdjustmentBrushSettings,
+  AdjustmentMask,
   BackgroundSettings,
   BeforeAfterState,
+  CanvasGuide,
   CanvasTemplate,
+  ColorHintPin,
   EditorLayer,
   FaceLandmarks,
   MaskBrushSettings,
   PhotoLayer,
+  RestorationToolMode,
   StudioLight,
   TextLayer,
 } from '../types/editor';
@@ -38,6 +43,8 @@ import { CANVAS_TEMPLATES } from '../data/presets';
 import { renderCompositionToCanvas } from '../engine/canvasRenderer';
 import { BgRemovalProgress } from '../engine/backgroundRemoval';
 import { getMaskDimensions, stampMaskBrushStroke } from '../engine/layerMask';
+import { stampAdjustmentBrushStroke } from '../engine/adjustmentMasks';
+import { getEffectiveFacePersons } from '../engine/faceMeshEngine';
 
 interface InteractiveCanvasProps {
   canvasWidth: number;
@@ -49,6 +56,7 @@ interface InteractiveCanvasProps {
   selectedLayerId: string | null;
   processedPhotoMap: Map<string, HTMLCanvasElement>;
   photoMaskMap: Map<string, CanvasImageSource>;
+  photoOverlayLayer?: { layerId: string; canvas: HTMLCanvasElement } | null;
   originalImageEl: HTMLImageElement | null;
   beforeAfter: BeforeAfterState;
   showSafeZones: boolean;
@@ -63,6 +71,7 @@ interface InteractiveCanvasProps {
   busyProgress: BgRemovalProgress | null;
   onSelectLayer: (id: string | null) => void;
   onUpdateLayer: (id: string, patch: Partial<EditorLayer>) => void;
+  onUpdateLayersBatch?: (updates: Array<{ id: string; patch: Partial<EditorLayer> }>) => void;
   onUpdateLandmarks: (patch: Partial<FaceLandmarks>) => void;
   onCommitHistory: () => void;
   onUndo: () => void;
@@ -86,6 +95,26 @@ interface InteractiveCanvasProps {
   onSelectLight?: (id: string | null) => void;
   onUpdateLight?: (id: string, patch: Partial<StudioLight>) => void;
   onLightDragStateChange?: (dragging: boolean) => void;
+  // Adjustment Masks
+  adjustmentMasks?: AdjustmentMask[];
+  selectedAdjMaskId?: string | null;
+  adjustmentBrush?: AdjustmentBrushSettings;
+  onUpdateAdjMask?: (id: string, patch: Partial<AdjustmentMask>) => void;
+  onUpdateAdjBrush?: (patch: Partial<AdjustmentBrushSettings>) => void;
+  // Restoration interactive tools
+  activeLeftModule?: string;
+  restorationToolMode?: RestorationToolMode;
+  restorationBrushActive?: boolean;
+  restorationBrushSize?: number;
+  restorationMaskSrc?: string | null;
+  onCommitRepairMask?: (dataUrl: string) => void;
+  colorPins?: ColorHintPin[];
+  onAddColorPin?: (nx: number, ny: number) => void;
+  onMoveColorPin?: (id: string, nx: number, ny: number) => void;
+  // Guides
+  guides?: CanvasGuide[];
+  showGuides?: boolean;
+  onUpdateGuide?: (id: string, position: number) => void;
 }
 
 type HandleType = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'rotate';
@@ -100,6 +129,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
   selectedLayerId,
   processedPhotoMap,
   photoMaskMap,
+  photoOverlayLayer = null,
   originalImageEl,
   beforeAfter,
   showSafeZones,
@@ -114,6 +144,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
   busyProgress,
   onSelectLayer,
   onUpdateLayer,
+  onUpdateLayersBatch,
   onUpdateLandmarks,
   onCommitHistory,
   onUndo,
@@ -137,11 +168,38 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
   onSelectLight,
   onUpdateLight,
   onLightDragStateChange,
+  adjustmentMasks = [],
+  selectedAdjMaskId = null,
+  adjustmentBrush,
+  onUpdateAdjMask,
+  onUpdateAdjBrush,
+  activeLeftModule,
+  restorationToolMode,
+  restorationBrushActive = false,
+  restorationBrushSize = 24,
+  restorationMaskSrc = null,
+  onCommitRepairMask,
+  colorPins = [],
+  onAddColorPin,
+  onMoveColorPin,
+  guides = [],
+  showGuides = true,
+  onUpdateGuide,
 }) => {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const afterCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const beforeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const liveMaskRef = useRef<{
+    layerId: string;
+    canvas: HTMLCanvasElement;
+    ctx: CanvasRenderingContext2D;
+    layerW: number;
+    layerH: number;
+    lastNorm: { u: number; v: number };
+  } | null>(null);
+  const liveExtraBrushRef = useRef<{
+    target: 'adj' | 'repair';
+    maskId?: string;
     layerId: string;
     canvas: HTMLCanvasElement;
     ctx: CanvasRenderingContext2D;
@@ -340,7 +398,10 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
     };
   }, [activeTextFontKey]);
 
-  const renderPreviewNow = (liveOverride?: { layerId: string; canvas: HTMLCanvasElement } | null) => {
+  const renderPreviewNow = (
+    liveOverride?: { layerId: string; canvas: HTMLCanvasElement } | null,
+    overlayOverride?: { layerId: string; canvas: HTMLCanvasElement } | null
+  ) => {
     const c = afterCanvasRef.current;
     if (!c) return;
     renderCompositionToCanvas({
@@ -354,6 +415,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
       photoMaskMap,
       liveMaskOverride: liveOverride ?? null,
       maskOverlayLayerId: maskBrush.active && maskBrush.showOverlay ? maskBrush.layerId : null,
+      photoOverlayLayer: overlayOverride ?? photoOverlayLayer,
       forExport: false,
     });
   };
@@ -375,6 +437,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
         ? { layerId: liveMaskRef.current.layerId, canvas: liveMaskRef.current.canvas }
         : null,
       maskOverlayLayerId: maskBrush.active && maskBrush.showOverlay ? maskBrush.layerId : null,
+      photoOverlayLayer,
       forExport: false,
     });
     onRenderedCanvas(c);
@@ -389,6 +452,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
     maskBrush.active,
     maskBrush.showOverlay,
     maskBrush.layerId,
+    photoOverlayLayer,
     onRenderedCanvas,
     fontReadyTick,
   ]);
@@ -451,9 +515,25 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
 
   // Drag / Move / Transform state
   const dragStateRef = useRef<{
-    kind: 'move' | 'handle' | 'face' | 'light-pos' | 'light-angle';
+    kind:
+      | 'move'
+      | 'handle'
+      | 'face'
+      | 'light-pos'
+      | 'light-angle'
+      | 'adj-linear-start'
+      | 'adj-linear-end'
+      | 'adj-radial-center'
+      | 'adj-radial-rx'
+      | 'adj-radial-ry'
+      | 'guide'
+      | 'color-pin';
     layerId?: string;
     lightId?: string;
+    adjMaskId?: string;
+    guideId?: string;
+    guideOrientation?: 'horizontal' | 'vertical';
+    pinId?: string;
     handle?: HandleType;
     startClientX: number;
     startClientY: number;
@@ -468,6 +548,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
     centerClientX?: number;
     centerClientY?: number;
     startAngle?: number;
+    groupMemberOrigins?: Array<{ id: string; origX: number; origY: number }>;
   } | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -581,6 +662,113 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
       }
     }
 
+    // Adjustment Mask Brush painting
+    if (adjustmentBrush?.active && adjustmentBrush.maskId) {
+      const targetPhoto =
+        layers.find((l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')) ??
+        layers.find((l): l is PhotoLayer => l.type === 'photo');
+      const adjMask = adjustmentMasks.find((m) => m.id === adjustmentBrush.maskId);
+      if (targetPhoto && adjMask) {
+        e.preventDefault();
+        e.stopPropagation();
+        const bw = 512;
+        const bh = Math.max(64, Math.round((512 * targetPhoto.height) / Math.max(1, targetPhoto.width)));
+        const bCanvas = document.createElement('canvas');
+        bCanvas.width = bw;
+        bCanvas.height = bh;
+        const bCtx = bCanvas.getContext('2d')!;
+        if (adjMask.brushDataUrl) {
+          const prevImg = new Image();
+          prevImg.src = adjMask.brushDataUrl;
+          if (prevImg.complete && prevImg.naturalWidth > 0) {
+            bCtx.drawImage(prevImg, 0, 0, bw, bh);
+          }
+        }
+        const pt = clientToCanvas(e.clientX, e.clientY);
+        const norm = canvasPointToLayerNorm(targetPhoto, pt.x, pt.y);
+        stampAdjustmentBrushStroke(bCtx, bw, bh, targetPhoto.width, targetPhoto.height, norm, norm, {
+          mode: adjustmentBrush.mode,
+          size: adjustmentBrush.size,
+          hardness: adjustmentBrush.hardness,
+          opacity: adjustmentBrush.opacity,
+        });
+        liveExtraBrushRef.current = {
+          target: 'adj',
+          maskId: adjMask.id,
+          layerId: targetPhoto.id,
+          canvas: bCanvas,
+          ctx: bCtx,
+          layerW: targetPhoto.width,
+          layerH: targetPhoto.height,
+          lastNorm: norm,
+        };
+        setBrushCursor({ clientX: e.clientX, clientY: e.clientY });
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+    }
+
+    // Restoration Brush painting (scratch / unwanted object removal)
+    if (restorationBrushActive) {
+      const targetPhoto =
+        layers.find((l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')) ??
+        layers.find((l): l is PhotoLayer => l.type === 'photo');
+      if (targetPhoto) {
+        e.preventDefault();
+        e.stopPropagation();
+        const bw = 768;
+        const bh = Math.max(64, Math.round((768 * targetPhoto.height) / Math.max(1, targetPhoto.width)));
+        const rCanvas = document.createElement('canvas');
+        rCanvas.width = bw;
+        rCanvas.height = bh;
+        const rCtx = rCanvas.getContext('2d')!;
+        if (restorationMaskSrc) {
+          const prevImg = new Image();
+          prevImg.src = restorationMaskSrc;
+          if (prevImg.complete && prevImg.naturalWidth > 0) {
+            rCtx.drawImage(prevImg, 0, 0, bw, bh);
+          }
+        }
+        const pt = clientToCanvas(e.clientX, e.clientY);
+        const norm = canvasPointToLayerNorm(targetPhoto, pt.x, pt.y);
+        rCtx.save();
+        rCtx.fillStyle = 'rgba(239, 68, 68, 0.85)';
+        rCtx.beginPath();
+        rCtx.arc(norm.u * bw, norm.v * bh, Math.max(2, (restorationBrushSize * 0.5 * bw) / targetPhoto.width), 0, Math.PI * 2);
+        rCtx.fill();
+        rCtx.restore();
+
+        liveExtraBrushRef.current = {
+          target: 'repair',
+          layerId: targetPhoto.id,
+          canvas: rCanvas,
+          ctx: rCtx,
+          layerW: targetPhoto.width,
+          layerH: targetPhoto.height,
+          lastNorm: norm,
+        };
+        setBrushCursor({ clientX: e.clientX, clientY: e.clientY });
+        e.currentTarget.setPointerCapture(e.pointerId);
+        renderPreviewNow(null, { layerId: targetPhoto.id, canvas: rCanvas });
+        return;
+      }
+    }
+
+    // Colorization Pin Placement on click
+    if (activeLeftModule === 'restoration' && restorationToolMode === 'colorize' && onAddColorPin) {
+      const targetPhoto =
+        layers.find((l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')) ??
+        layers.find((l): l is PhotoLayer => l.type === 'photo');
+      if (targetPhoto) {
+        const pt = clientToCanvas(e.clientX, e.clientY);
+        const norm = canvasPointToLayerNorm(targetPhoto, pt.x, pt.y);
+        if (norm.u >= 0 && norm.u <= 1 && norm.v >= 0 && norm.v <= 1) {
+          onAddColorPin(norm.u, norm.v);
+          return;
+        }
+      }
+    }
+
     if (isDraggingSplit || editingTextId) return;
     const pt = clientToCanvas(e.clientX, e.clientY);
     const hit = hitTestLayer(pt.x, pt.y);
@@ -590,6 +778,12 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
     }
     onSelectLayer(hit.id);
     if (hit.locked) return;
+
+    const groupMemberOrigins = hit.groupId
+      ? layers
+          .filter((l) => l.groupId === hit.groupId && !l.locked)
+          .map((l) => ({ id: l.id, origX: l.x, origY: l.y }))
+      : undefined;
 
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStateRef.current = {
@@ -602,6 +796,7 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
       origW: hit.width,
       origH: hit.height,
       origRot: hit.rotation,
+      groupMemberOrigins,
     };
   };
 
@@ -679,6 +874,50 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
       return;
     }
 
+    if (adjustmentBrush?.active || restorationBrushActive) {
+      setBrushCursor({ clientX: e.clientX, clientY: e.clientY });
+      const eb = liveExtraBrushRef.current;
+      if (eb) {
+        const targetPhoto = layers.find((l): l is PhotoLayer => l.id === eb.layerId && l.type === 'photo');
+        if (targetPhoto) {
+          const pt = clientToCanvas(e.clientX, e.clientY);
+          const norm = canvasPointToLayerNorm(targetPhoto, pt.x, pt.y);
+          if (eb.target === 'adj' && adjustmentBrush) {
+            stampAdjustmentBrushStroke(
+              eb.ctx,
+              eb.canvas.width,
+              eb.canvas.height,
+              eb.layerW,
+              eb.layerH,
+              eb.lastNorm,
+              norm,
+              {
+                mode: adjustmentBrush.mode,
+                size: adjustmentBrush.size,
+                hardness: adjustmentBrush.hardness,
+                opacity: adjustmentBrush.opacity,
+              }
+            );
+          } else {
+            // Repair brush line segment in translucent red
+            const rPx = Math.max(2, (restorationBrushSize * 0.5 * eb.canvas.width) / Math.max(1, eb.layerW));
+            eb.ctx.save();
+            eb.ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
+            eb.ctx.lineWidth = rPx * 2;
+            eb.ctx.lineCap = 'round';
+            eb.ctx.beginPath();
+            eb.ctx.moveTo(eb.lastNorm.u * eb.canvas.width, eb.lastNorm.v * eb.canvas.height);
+            eb.ctx.lineTo(norm.u * eb.canvas.width, norm.v * eb.canvas.height);
+            eb.ctx.stroke();
+            eb.ctx.restore();
+            renderPreviewNow(null, { layerId: eb.layerId, canvas: eb.canvas });
+          }
+          eb.lastNorm = norm;
+        }
+      }
+      return;
+    }
+
     if (isDraggingSplit) {
       const rect = stageRef.current?.getBoundingClientRect();
       if (rect) {
@@ -690,6 +929,67 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
 
     const ds = dragStateRef.current;
     if (!ds) return;
+
+    if (ds.kind === 'guide' && ds.guideId && ds.guideOrientation) {
+      const pt = clientToCanvas(e.clientX, e.clientY);
+      const pos =
+        ds.guideOrientation === 'vertical'
+          ? Math.max(0.01, Math.min(0.99, pt.x / Math.max(1, canvasWidth)))
+          : Math.max(0.01, Math.min(0.99, pt.y / Math.max(1, canvasHeight)));
+      onUpdateGuide?.(ds.guideId, Number(pos.toFixed(4)));
+      return;
+    }
+
+    if (ds.kind === 'color-pin' && ds.pinId) {
+      const targetPhoto =
+        layers.find((l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')) ??
+        layers.find((l): l is PhotoLayer => l.type === 'photo');
+      if (!targetPhoto) return;
+      const pt = clientToCanvas(e.clientX, e.clientY);
+      const norm = canvasPointToLayerNorm(targetPhoto, pt.x, pt.y);
+      onMoveColorPin?.(
+        ds.pinId,
+        Math.max(0.01, Math.min(0.99, norm.u)),
+        Math.max(0.01, Math.min(0.99, norm.v))
+      );
+      return;
+    }
+
+    if (
+      (ds.kind === 'adj-linear-start' ||
+        ds.kind === 'adj-linear-end' ||
+        ds.kind === 'adj-radial-center' ||
+        ds.kind === 'adj-radial-rx' ||
+        ds.kind === 'adj-radial-ry') &&
+      ds.adjMaskId
+    ) {
+      const targetPhoto =
+        layers.find((l): l is PhotoLayer => l.type === 'photo' && (l.role === 'main' || l.role === 'subject-cutout')) ??
+        layers.find((l): l is PhotoLayer => l.type === 'photo');
+      const mask = adjustmentMasks.find((m) => m.id === ds.adjMaskId);
+      if (!targetPhoto || !mask) return;
+      const pt = clientToCanvas(e.clientX, e.clientY);
+      const norm = canvasPointToLayerNorm(targetPhoto, pt.x, pt.y);
+      const u = Math.max(0.01, Math.min(0.99, norm.u));
+      const v = Math.max(0.01, Math.min(0.99, norm.v));
+
+      if (ds.kind === 'adj-linear-start' && mask.linear) {
+        onUpdateAdjMask?.(mask.id, { linear: { ...mask.linear, startX: u, startY: v } });
+      } else if (ds.kind === 'adj-linear-end' && mask.linear) {
+        onUpdateAdjMask?.(mask.id, { linear: { ...mask.linear, endX: u, endY: v } });
+      } else if (ds.kind === 'adj-radial-center' && mask.radial) {
+        onUpdateAdjMask?.(mask.id, { radial: { ...mask.radial, centerX: u, centerY: v } });
+      } else if (ds.kind === 'adj-radial-rx' && mask.radial) {
+        onUpdateAdjMask?.(mask.id, {
+          radial: { ...mask.radial, radiusX: Math.max(0.04, Math.min(0.9, Math.abs(u - mask.radial.centerX))) },
+        });
+      } else if (ds.kind === 'adj-radial-ry' && mask.radial) {
+        onUpdateAdjMask?.(mask.id, {
+          radial: { ...mask.radial, radiusY: Math.max(0.04, Math.min(0.9, Math.abs(v - mask.radial.centerY))) },
+        });
+      }
+      return;
+    }
 
     if (ds.kind === 'face') {
       const mainPhoto = layers.find(
@@ -760,26 +1060,55 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
       let nextX = ds.origX + dx;
       let nextY = ds.origY + dy;
 
+      const snapThreshold = 10 / scale;
+      let snappedX = false;
+      let snappedY = false;
+
+      // Snap to user canvas guides first
+      if (showGuides && guides.length > 0) {
+        for (const g of guides) {
+          if (g.orientation === 'vertical') {
+            const gx = g.position * canvasWidth;
+            if (Math.abs(nextX - gx) < snapThreshold) {
+              nextX = gx;
+              snappedX = true;
+            }
+          } else {
+            const gy = g.position * canvasHeight;
+            if (Math.abs(nextY - gy) < snapThreshold) {
+              nextY = gy;
+              snappedY = true;
+            }
+          }
+        }
+      }
+
       // Smart snap to canvas center (configurable in Ustawienia)
       if (snapToCenter) {
-        const snapThreshold = 10 / scale;
-        if (Math.abs(nextX - canvasWidth / 2) < snapThreshold) {
+        if (!snappedX && Math.abs(nextX - canvasWidth / 2) < snapThreshold) {
           nextX = canvasWidth / 2;
-          setSnapGuideX(true);
-        } else {
-          setSnapGuideX(false);
+          snappedX = true;
         }
-        if (Math.abs(nextY - canvasHeight / 2) < snapThreshold) {
+        if (!snappedY && Math.abs(nextY - canvasHeight / 2) < snapThreshold) {
           nextY = canvasHeight / 2;
-          setSnapGuideY(true);
-        } else {
-          setSnapGuideY(false);
+          snappedY = true;
         }
-      } else {
-        setSnapGuideX(false);
-        setSnapGuideY(false);
       }
-      onUpdateLayer(ds.layerId, { x: nextX, y: nextY });
+      setSnapGuideX(snappedX);
+      setSnapGuideY(snappedY);
+
+      if (ds.groupMemberOrigins && ds.groupMemberOrigins.length > 1 && onUpdateLayersBatch) {
+        const appliedDx = nextX - ds.origX;
+        const appliedDy = nextY - ds.origY;
+        onUpdateLayersBatch(
+          ds.groupMemberOrigins.map((m) => ({
+            id: m.id,
+            patch: { x: m.origX + appliedDx, y: m.origY + appliedDy },
+          }))
+        );
+      } else {
+        onUpdateLayer(ds.layerId, { x: nextX, y: nextY });
+      }
       return;
     }
 
@@ -853,6 +1182,17 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
       const maskUrl = finished.canvas.toDataURL('image/png');
       onUpdateLayer(finished.layerId, { maskSrc: maskUrl, maskEnabled: true });
       setTimeout(() => onCommitHistory(), 20);
+    }
+    if (liveExtraBrushRef.current) {
+      const eb = liveExtraBrushRef.current;
+      liveExtraBrushRef.current = null;
+      const url = eb.canvas.toDataURL('image/png');
+      if (eb.target === 'adj' && eb.maskId) {
+        onUpdateAdjMask?.(eb.maskId, { brushDataUrl: url });
+        setTimeout(() => onCommitHistory(), 20);
+      } else if (eb.target === 'repair') {
+        onCommitRepairMask?.(url);
+      }
     }
     if (isDraggingSplit) {
       setIsDraggingSplit(false);
@@ -1260,24 +1600,18 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
               <div className="absolute left-0 right-0 top-1/2 h-[1px] bg-[#38BDF8] pointer-events-none z-20" />
             )}
 
-            {/* Optional Face Retouch Calibration Overlay */}
-            {showFaceGuides && landmarks.detected && mainPhotoForGuides && (
-              <div
-                className="absolute pointer-events-none z-20"
-                style={{
-                  left: (mainPhotoForGuides.x - mainPhotoForGuides.width / 2) * scale,
-                  top: (mainPhotoForGuides.y - mainPhotoForGuides.height / 2) * scale,
-                  width: mainPhotoForGuides.width * scale,
-                  height: mainPhotoForGuides.height * scale,
-                }}
-              >
-                {/* Draggable Face Oval */}
+            {/* Canvas Guides (Prowadnice) */}
+            {showGuides &&
+              guides.map((g) => (
                 <div
+                  key={g.id}
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     stageRef.current?.setPointerCapture(e.pointerId);
                     dragStateRef.current = {
-                      kind: 'face',
+                      kind: 'guide',
+                      guideId: g.id,
+                      guideOrientation: g.orientation,
                       startClientX: e.clientX,
                       startClientY: e.clientY,
                       origX: 0,
@@ -1285,43 +1619,351 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
                       origW: 0,
                       origH: 0,
                       origRot: 0,
-                      origFaceX: landmarks.faceCenterX,
-                      origFaceY: landmarks.faceCenterY,
                     };
                   }}
-                  style={{
-                    left: `${(landmarks.faceCenterX - landmarks.faceRadiusX) * 100}%`,
-                    top: `${(landmarks.faceCenterY - landmarks.faceRadiusY) * 100}%`,
-                    width: `${landmarks.faceRadiusX * 200}%`,
-                    height: `${landmarks.faceRadiusY * 200}%`,
-                  }}
-                  className="absolute rounded-full border border-dashed border-[#34D399] bg-[#34D399]/10 pointer-events-auto cursor-move"
-                  title="Przeciągnij, aby ręcznie skorygować maskę twarzy"
-                />
-                {/* Eyes & Mouth indicators */}
+                  style={
+                    g.orientation === 'vertical'
+                      ? { left: `${g.position * 100}%`, top: 0, bottom: 0, width: 9, transform: 'translateX(-50%)' }
+                      : { top: `${g.position * 100}%`, left: 0, right: 0, height: 9, transform: 'translateY(-50%)' }
+                  }
+                  className={`absolute z-[22] flex items-center justify-center ${
+                    g.orientation === 'vertical' ? 'cursor-ew-resize' : 'cursor-ns-resize'
+                  }`}
+                  title="Przeciągnij prowadnicę"
+                >
+                  <div
+                    className={`${
+                      g.orientation === 'vertical' ? 'w-[1px] h-full border-l' : 'h-[1px] w-full border-t'
+                    } border-dashed border-[#22D3EE]/85 pointer-events-none`}
+                  />
+                </div>
+              ))}
+
+            {/* Optional Dense 76-pt Face Mesh & Multi-Face Overlay */}
+            {showFaceGuides && landmarks.detected && mainPhotoForGuides && (() => {
+              const persons = getEffectiveFacePersons(
+                landmarks,
+                mainPhotoForGuides.width / Math.max(1, mainPhotoForGuides.height)
+              );
+              const showDenseMesh = landmarks.showMesh ?? true;
+              const toPath = (pts: Array<{ x: number; y: number }>, closed = false) =>
+                pts
+                  .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${(p.x * 100).toFixed(2)} ${(p.y * 100).toFixed(2)}`)
+                  .join(' ') + (closed ? ' Z' : '');
+
+              return (
                 <div
+                  className="absolute pointer-events-none z-20"
                   style={{
-                    left: `${landmarks.leftEyeX * 100}%`,
-                    top: `${landmarks.leftEyeY * 100}%`,
+                    left: (mainPhotoForGuides.x - mainPhotoForGuides.width / 2) * scale,
+                    top: (mainPhotoForGuides.y - mainPhotoForGuides.height / 2) * scale,
+                    width: mainPhotoForGuides.width * scale,
+                    height: mainPhotoForGuides.height * scale,
                   }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full border border-[#38BDF8]"
-                />
+                >
+                  {showDenseMesh && (
+                    <svg
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      className="absolute inset-0 w-full h-full pointer-events-none"
+                    >
+                      {persons.map((fp) => {
+                        const isSel = !landmarks.activeFaceId || landmarks.activeFaceId === fp.id;
+                        const strokeMain = isSel ? 'rgba(52, 211, 153, 0.85)' : 'rgba(148, 163, 184, 0.45)';
+                        return (
+                          <g key={fp.id} opacity={fp.enabled ? 1 : 0.35}>
+                            <path d={toPath(fp.contours.jawline)} fill="none" stroke={strokeMain} strokeWidth="0.32" />
+                            <path d={toPath(fp.contours.forehead)} fill="none" stroke={strokeMain} strokeWidth="0.28" strokeDasharray="0.8 0.6" />
+                            <path d={toPath(fp.contours.leftBrow)} fill="none" stroke="#60A5FA" strokeWidth="0.3" />
+                            <path d={toPath(fp.contours.rightBrow)} fill="none" stroke="#60A5FA" strokeWidth="0.3" />
+                            <path d={toPath(fp.contours.leftEye, true)} fill="none" stroke="#38BDF8" strokeWidth="0.32" />
+                            <path d={toPath(fp.contours.rightEye, true)} fill="none" stroke="#38BDF8" strokeWidth="0.32" />
+                            <path d={toPath(fp.contours.nose)} fill="none" stroke={strokeMain} strokeWidth="0.28" />
+                            <path d={toPath(fp.contours.outerLip, true)} fill="none" stroke="#F472B6" strokeWidth="0.32" />
+                            <path d={toPath(fp.contours.innerLip, true)} fill="none" stroke="#F472B6" strokeWidth="0.22" />
+                            {fp.densePoints.map((pt, idx) => (
+                              <circle
+                                key={idx}
+                                cx={pt.x * 100}
+                                cy={pt.y * 100}
+                                r="0.35"
+                                fill="#E0F2FE"
+                              />
+                            ))}
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  )}
+
+                  {persons.map((fp) => (
+                    <button
+                      key={`badge-${fp.id}`}
+                      type="button"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        onUpdateLandmarks({ activeFaceId: fp.id });
+                      }}
+                      style={{
+                        left: `${fp.faceCenterX * 100}%`,
+                        top: `${Math.max(2, (fp.faceCenterY - fp.faceRadiusY) * 100 - 3)}%`,
+                      }}
+                      className={`absolute -translate-x-1/2 -translate-y-full px-1.5 py-0.5 rounded text-[9px] font-semibold pointer-events-auto cursor-pointer border ${
+                        landmarks.activeFaceId === fp.id
+                          ? 'bg-[#2563EB] border-white text-white'
+                          : 'bg-black/75 border-[#34D399]/60 text-[#A7F3D0]'
+                      }`}
+                    >
+                      {fp.label}
+                    </button>
+                  ))}
+
+                  {/* Draggable primary Face Oval */}
+                  <div
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      stageRef.current?.setPointerCapture(e.pointerId);
+                      dragStateRef.current = {
+                        kind: 'face',
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        origX: 0,
+                        origY: 0,
+                        origW: 0,
+                        origH: 0,
+                        origRot: 0,
+                        origFaceX: landmarks.faceCenterX,
+                        origFaceY: landmarks.faceCenterY,
+                      };
+                    }}
+                    style={{
+                      left: `${(landmarks.faceCenterX - landmarks.faceRadiusX) * 100}%`,
+                      top: `${(landmarks.faceCenterY - landmarks.faceRadiusY) * 100}%`,
+                      width: `${landmarks.faceRadiusX * 200}%`,
+                      height: `${landmarks.faceRadiusY * 200}%`,
+                    }}
+                    className="absolute rounded-full border border-dashed border-[#34D399]/70 bg-[#34D399]/5 pointer-events-auto cursor-move"
+                    title="Przeciągnij, aby ręcznie skorygować maskę twarzy"
+                  />
+                </div>
+              );
+            })()}
+
+            {/* Adjustment Mask Linear / Radial Interactive Handles */}
+            {!isHoldingOriginal &&
+              !showSplitOverlay &&
+              !maskBrush.active &&
+              targetPhotoForLights &&
+              (() => {
+                const selAdj = adjustmentMasks.find(
+                  (m) => m.id === selectedAdjMaskId && m.enabled && (m.source === 'linear' || m.source === 'radial')
+                );
+                if (!selAdj) return null;
+                return (
+                  <div
+                    className="absolute pointer-events-none z-[24] overflow-visible"
+                    style={{
+                      left: targetPhotoForLights.x * scale,
+                      top: targetPhotoForLights.y * scale,
+                      width: targetPhotoForLights.width * scale,
+                      height: targetPhotoForLights.height * scale,
+                      transform: `translate(-50%, -50%) rotate(${targetPhotoForLights.rotation}deg)`,
+                    }}
+                  >
+                    {selAdj.source === 'linear' && selAdj.linear && (
+                      <>
+                        <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 w-full h-full">
+                          <line
+                            x1={selAdj.linear.startX * 100}
+                            y1={selAdj.linear.startY * 100}
+                            x2={selAdj.linear.endX * 100}
+                            y2={selAdj.linear.endY * 100}
+                            stroke="#38BDF8"
+                            strokeWidth="0.5"
+                            strokeDasharray="1.5 1"
+                          />
+                        </svg>
+                        <div
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            stageRef.current?.setPointerCapture(e.pointerId);
+                            dragStateRef.current = {
+                              kind: 'adj-linear-start',
+                              adjMaskId: selAdj.id,
+                              startClientX: e.clientX,
+                              startClientY: e.clientY,
+                              origX: 0,
+                              origY: 0,
+                              origW: 0,
+                              origH: 0,
+                              origRot: 0,
+                            };
+                          }}
+                          style={{
+                            left: `${selAdj.linear.startX * 100}%`,
+                            top: `${selAdj.linear.startY * 100}%`,
+                          }}
+                          title="Początek gradientu (100%)"
+                          className="absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full bg-[#38BDF8] border-2 border-white shadow pointer-events-auto cursor-grab"
+                        />
+                        <div
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            stageRef.current?.setPointerCapture(e.pointerId);
+                            dragStateRef.current = {
+                              kind: 'adj-linear-end',
+                              adjMaskId: selAdj.id,
+                              startClientX: e.clientX,
+                              startClientY: e.clientY,
+                              origX: 0,
+                              origY: 0,
+                              origW: 0,
+                              origH: 0,
+                              origRot: 0,
+                            };
+                          }}
+                          style={{
+                            left: `${selAdj.linear.endX * 100}%`,
+                            top: `${selAdj.linear.endY * 100}%`,
+                          }}
+                          title="Koniec gradientu (0%)"
+                          className="absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full bg-[#18181F] border-2 border-[#38BDF8] shadow pointer-events-auto cursor-grab"
+                        />
+                      </>
+                    )}
+
+                    {selAdj.source === 'radial' && selAdj.radial && (
+                      <>
+                        <div
+                          style={{
+                            left: `${(selAdj.radial.centerX - selAdj.radial.radiusX) * 100}%`,
+                            top: `${(selAdj.radial.centerY - selAdj.radial.radiusY) * 100}%`,
+                            width: `${selAdj.radial.radiusX * 200}%`,
+                            height: `${selAdj.radial.radiusY * 200}%`,
+                          }}
+                          className="absolute rounded-full border border-dashed border-[#FBBF24] pointer-events-none"
+                        />
+                        <div
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            stageRef.current?.setPointerCapture(e.pointerId);
+                            dragStateRef.current = {
+                              kind: 'adj-radial-center',
+                              adjMaskId: selAdj.id,
+                              startClientX: e.clientX,
+                              startClientY: e.clientY,
+                              origX: 0,
+                              origY: 0,
+                              origW: 0,
+                              origH: 0,
+                              origRot: 0,
+                            };
+                          }}
+                          style={{
+                            left: `${selAdj.radial.centerX * 100}%`,
+                            top: `${selAdj.radial.centerY * 100}%`,
+                          }}
+                          title="Przesuń maskę radialną"
+                          className="absolute -translate-x-1/2 -translate-y-1/2 w-4 h-4 rounded-full bg-[#FBBF24] border-2 border-white shadow pointer-events-auto cursor-move"
+                        />
+                        <div
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            stageRef.current?.setPointerCapture(e.pointerId);
+                            dragStateRef.current = {
+                              kind: 'adj-radial-rx',
+                              adjMaskId: selAdj.id,
+                              startClientX: e.clientX,
+                              startClientY: e.clientY,
+                              origX: 0,
+                              origY: 0,
+                              origW: 0,
+                              origH: 0,
+                              origRot: 0,
+                            };
+                          }}
+                          style={{
+                            left: `${(selAdj.radial.centerX + selAdj.radial.radiusX) * 100}%`,
+                            top: `${selAdj.radial.centerY * 100}%`,
+                          }}
+                          title="Zmień szerokość elipsy"
+                          className="absolute -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-[#18181F] border-2 border-[#FBBF24] shadow pointer-events-auto cursor-ew-resize"
+                        />
+                        <div
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            stageRef.current?.setPointerCapture(e.pointerId);
+                            dragStateRef.current = {
+                              kind: 'adj-radial-ry',
+                              adjMaskId: selAdj.id,
+                              startClientX: e.clientX,
+                              startClientY: e.clientY,
+                              origX: 0,
+                              origY: 0,
+                              origW: 0,
+                              origH: 0,
+                              origRot: 0,
+                            };
+                          }}
+                          style={{
+                            left: `${selAdj.radial.centerX * 100}%`,
+                            top: `${(selAdj.radial.centerY + selAdj.radial.radiusY) * 100}%`,
+                          }}
+                          title="Zmień wysokość elipsy"
+                          className="absolute -translate-x-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-[#18181F] border-2 border-[#FBBF24] shadow pointer-events-auto cursor-ns-resize"
+                        />
+                      </>
+                    )}
+                  </div>
+                );
+              })()}
+
+            {/* Colorization Hint Pins Overlay */}
+            {activeLeftModule === 'restoration' &&
+              restorationToolMode === 'colorize' &&
+              targetPhotoForLights &&
+              colorPins.length > 0 && (
                 <div
+                  className="absolute pointer-events-none z-[26]"
                   style={{
-                    left: `${landmarks.rightEyeX * 100}%`,
-                    top: `${landmarks.rightEyeY * 100}%`,
+                    left: targetPhotoForLights.x * scale,
+                    top: targetPhotoForLights.y * scale,
+                    width: targetPhotoForLights.width * scale,
+                    height: targetPhotoForLights.height * scale,
+                    transform: `translate(-50%, -50%) rotate(${targetPhotoForLights.rotation}deg)`,
                   }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full border border-[#38BDF8]"
-                />
-                <div
-                  style={{
-                    left: `${landmarks.mouthX * 100}%`,
-                    top: `${landmarks.mouthY * 100}%`,
-                  }}
-                  className="absolute -translate-x-1/2 -translate-y-1/2 w-5 h-2 rounded-full border border-[#F472B6]"
-                />
-              </div>
-            )}
+                >
+                  {colorPins.map((pin, idx) => (
+                    <div
+                      key={pin.id}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        stageRef.current?.setPointerCapture(e.pointerId);
+                        dragStateRef.current = {
+                          kind: 'color-pin',
+                          pinId: pin.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          origX: 0,
+                          origY: 0,
+                          origW: 0,
+                          origH: 0,
+                          origRot: 0,
+                        };
+                      }}
+                      style={{
+                        left: `${pin.x * 100}%`,
+                        top: `${pin.y * 100}%`,
+                        backgroundColor: pin.color,
+                      }}
+                      title={`Punkt koloru #${idx + 1} — przeciągnij, aby przesunąć`}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-full border-2 border-white shadow-lg pointer-events-auto cursor-grab flex items-center justify-center text-[9px] font-bold text-white drop-shadow"
+                    >
+                      {idx + 1}
+                    </div>
+                  ))}
+                </div>
+              )}
 
             {/* Virtual Studio Lighting (Relight) On-Canvas Interactive Handles (Never Exported) */}
             {!isHoldingOriginal &&
@@ -1743,6 +2385,74 @@ export const InteractiveCanvas: React.FC<InteractiveCanvasProps> = ({
             }}
             className={`pointer-events-none fixed z-50 rounded-full border-2 shadow-[0_0_0_1px_rgba(0,0,0,0.75)] ${
               maskBrush.mode === 'hide' ? 'border-[#F87171]' : 'border-[#34D399]'
+            }`}
+          />
+        )}
+
+        {/* Active Adjustment Mask Brush Bar & Cursor */}
+        {adjustmentBrush?.active && adjustmentBrush.maskId && (
+          <div className="fixed top-[104px] left-1/2 -translate-x-1/2 z-40 px-3 py-2 rounded-xl bg-[#15151C]/95 border border-[#38BDF8] shadow-2xl flex items-center gap-2.5 text-[11px] text-[#ECECEF]">
+            <span className="font-semibold text-white">Pędzel korekcyjny</span>
+            <button
+              type="button"
+              onClick={() => onUpdateAdjBrush?.({ mode: 'paint' })}
+              className={`px-2 py-1 rounded border text-[11px] cursor-pointer ${
+                adjustmentBrush.mode === 'paint'
+                  ? 'bg-[#10B981]/25 border-[#10B981] text-[#6EE7B7]'
+                  : 'bg-[#1D1D26] border-[#2E2E3A] text-[#A1A1AA]'
+              }`}
+            >
+              Dodaj
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdateAdjBrush?.({ mode: 'erase' })}
+              className={`px-2 py-1 rounded border text-[11px] cursor-pointer ${
+                adjustmentBrush.mode === 'erase'
+                  ? 'bg-[#EF4444]/25 border-[#EF4444] text-[#FCA5A5]'
+                  : 'bg-[#1D1D26] border-[#2E2E3A] text-[#A1A1AA]'
+              }`}
+            >
+              Wymaż
+            </button>
+            <input
+              type="range"
+              min={8}
+              max={260}
+              value={adjustmentBrush.size}
+              onChange={(e) => onUpdateAdjBrush?.({ size: Number(e.target.value) })}
+              className="lr-slider w-20"
+            />
+            <span className="font-mono-num text-[10.5px] text-[#93C5FD] w-10">
+              {adjustmentBrush.size}px
+            </span>
+            <button
+              type="button"
+              onClick={() => onUpdateAdjBrush?.({ active: false, maskId: null })}
+              className="px-2.5 py-1 rounded bg-[#2563EB] hover:bg-[#1D4ED8] text-[11px] font-semibold text-white cursor-pointer"
+            >
+              Gotowe
+            </button>
+          </div>
+        )}
+
+        {(adjustmentBrush?.active || restorationBrushActive) && brushCursor && (
+          <div
+            style={{
+              left: brushCursor.clientX,
+              top: brushCursor.clientY,
+              width: Math.max(
+                8,
+                (restorationBrushActive ? restorationBrushSize : adjustmentBrush?.size ?? 48) * scale
+              ),
+              height: Math.max(
+                8,
+                (restorationBrushActive ? restorationBrushSize : adjustmentBrush?.size ?? 48) * scale
+              ),
+              transform: 'translate(-50%, -50%)',
+            }}
+            className={`pointer-events-none fixed z-50 rounded-full border-2 shadow-[0_0_0_1px_rgba(0,0,0,0.75)] ${
+              restorationBrushActive ? 'border-[#EF4444]' : 'border-[#38BDF8]'
             }`}
           />
         )}

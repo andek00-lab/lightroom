@@ -33,20 +33,30 @@ import {
 } from 'lucide-react';
 import {
   BackgroundSettings,
+  BrandKitData,
+  BrandLogoItem,
+  CanvasGuide,
   CanvasTemplate,
+  ColorHintPin,
+  CustomCompositionTemplate,
   CustomGradient,
   EditorLayer,
   EditorPreferences,
   ElementLayer,
   ElementShapeKind,
+  FaceRetouchSettings,
   LeftModuleId,
   LightroomSettings,
   PhotoLayer,
+  RestorationToolMode,
   SamplePhoto,
   TextLayer,
   TextTemplate,
 } from '../types/editor';
 import { CharacterReferenceImage, CreateAiPanel } from './CreateAiPanel';
+import { RestorationPanel } from './RestorationPanel';
+import { BatchPanel } from './BatchPanel';
+import { BrandKitPanel } from './BrandKitPanel';
 import {
   BUILTIN_TEXT_TEMPLATES,
   CANVA_ELEMENTS,
@@ -128,6 +138,47 @@ interface LeftSidebarProps {
   onSetAiBackgroundImage: (dataUrl: string, name: string) => void;
   onOpenAiAsNewProject: (dataUrl: string, name: string) => void;
   onShowToast: (text: string, type?: 'info' | 'error') => void;
+  // Restoration module
+  restorationSourceWidth: number;
+  restorationSourceHeight: number;
+  restorationToolMode: RestorationToolMode;
+  restorationBrushActive: boolean;
+  restorationBrushSize: number;
+  hasRepairMask: boolean;
+  colorPins: ColorHintPin[];
+  activePinColor: string;
+  restorationProcessing: boolean;
+  restorationStatus: string | null;
+  onChangeRestorationToolMode: (mode: RestorationToolMode) => void;
+  onToggleRestorationBrush: (active: boolean) => void;
+  onChangeRestorationBrushSize: (size: number) => void;
+  onAutoDetectScratches: (sensitivity: number) => void;
+  onClearRepairMask: () => void;
+  onApplyInpaint: (radius: number) => void;
+  onApplySharpen: (strength: number, suppressGrain: number) => void;
+  onChangeActivePinColor: (hex: string) => void;
+  onDeleteColorPin: (id: string) => void;
+  onClearColorPins: () => void;
+  onApplyColorize: (intensity: number) => void;
+  onApplyUpscale: (factor: 2 | 4, crispness: number) => void;
+  // Batch module
+  activeLightroom: LightroomSettings;
+  activeRetouch: FaceRetouchSettings;
+  // Brand Kit & Guides & Custom Composition Templates
+  brandKit: BrandKitData;
+  customCompTemplates: CustomCompositionTemplate[];
+  guides: CanvasGuide[];
+  showGuides: boolean;
+  onUpdateBrandKit: (patch: Partial<BrandKitData>) => void;
+  onAddBrandLogoLayer: (logo: BrandLogoItem) => void;
+  onApplyBrandColor: (hex: string, target: 'auto' | 'text' | 'element' | 'background') => void;
+  onAddBrandText: (role: 'heading' | 'body') => void;
+  onSaveCompositionTemplate: (name: string) => void;
+  onApplyCompositionTemplate: (tpl: CustomCompositionTemplate) => void;
+  onDeleteCompositionTemplate: (id: string) => void;
+  onToggleShowGuides: () => void;
+  onAddGuide: (orientation: 'horizontal' | 'vertical', position: number) => void;
+  onClearGuides: () => void;
 }
 
 // Crisp mini SVG thumbnail for each Canva element in the Elements browser
@@ -330,6 +381,44 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onSetAiBackgroundImage,
   onOpenAiAsNewProject,
   onShowToast,
+  restorationSourceWidth,
+  restorationSourceHeight,
+  restorationToolMode,
+  restorationBrushActive,
+  restorationBrushSize,
+  hasRepairMask,
+  colorPins,
+  activePinColor,
+  restorationProcessing,
+  restorationStatus,
+  onChangeRestorationToolMode,
+  onToggleRestorationBrush,
+  onChangeRestorationBrushSize,
+  onAutoDetectScratches,
+  onClearRepairMask,
+  onApplyInpaint,
+  onApplySharpen,
+  onChangeActivePinColor,
+  onDeleteColorPin,
+  onClearColorPins,
+  onApplyColorize,
+  onApplyUpscale,
+  activeLightroom,
+  activeRetouch,
+  brandKit,
+  customCompTemplates,
+  guides,
+  showGuides,
+  onUpdateBrandKit,
+  onAddBrandLogoLayer,
+  onApplyBrandColor,
+  onAddBrandText,
+  onSaveCompositionTemplate,
+  onApplyCompositionTemplate,
+  onDeleteCompositionTemplate,
+  onToggleShowGuides,
+  onAddGuide,
+  onClearGuides,
 }) => {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const bgImageInputRef = useRef<HTMLInputElement | null>(null);
@@ -470,6 +559,68 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             onSetAsBackgroundImage={onSetAiBackgroundImage}
             onOpenAsNewProject={onOpenAiAsNewProject}
             onShowToast={onShowToast}
+          />
+        )}
+
+        {/* MODULE: RENOWACJA ZDJĘĆ I LOKALNE AI */}
+        {activeModule === 'restoration' && (
+          <RestorationPanel
+            activePhotoLayer={aiTargetPhotoLayer}
+            sourceWidth={restorationSourceWidth}
+            sourceHeight={restorationSourceHeight}
+            toolMode={restorationToolMode}
+            brushActive={restorationBrushActive}
+            brushSize={restorationBrushSize}
+            hasRepairMask={hasRepairMask}
+            colorPins={colorPins}
+            activePinColor={activePinColor}
+            isProcessing={restorationProcessing}
+            statusMessage={restorationStatus}
+            onChangeToolMode={onChangeRestorationToolMode}
+            onToggleBrush={onToggleRestorationBrush}
+            onChangeBrushSize={onChangeRestorationBrushSize}
+            onAutoDetectScratches={onAutoDetectScratches}
+            onClearRepairMask={onClearRepairMask}
+            onApplyInpaint={onApplyInpaint}
+            onApplySharpen={onApplySharpen}
+            onChangeActivePinColor={onChangeActivePinColor}
+            onDeleteColorPin={onDeleteColorPin}
+            onClearColorPins={onClearColorPins}
+            onApplyColorize={onApplyColorize}
+            onApplyUpscale={onApplyUpscale}
+          />
+        )}
+
+        {/* MODULE: OBRÓBKA SERYJNA ZDJĘĆ */}
+        {activeModule === 'batch' && (
+          <BatchPanel
+            photos={photos}
+            activeLightroom={activeLightroom}
+            activeRetouch={activeRetouch}
+            onUploadPhotos={onUploadPhotos}
+            onApplyPresetToCurrent={onApplyLightroomPreset}
+            onShowToast={onShowToast}
+          />
+        )}
+
+        {/* MODULE: STUDIO GRAFICZNE I BRAND KIT */}
+        {activeModule === 'brand-kit' && (
+          <BrandKitPanel
+            brandKit={brandKit}
+            customTemplates={customCompTemplates}
+            selectedLayer={selectedLayer}
+            guides={guides}
+            showGuides={showGuides}
+            onUpdateBrandKit={onUpdateBrandKit}
+            onAddBrandLogoLayer={onAddBrandLogoLayer}
+            onApplyBrandColor={onApplyBrandColor}
+            onAddBrandText={onAddBrandText}
+            onSaveCompositionTemplate={onSaveCompositionTemplate}
+            onApplyCompositionTemplate={onApplyCompositionTemplate}
+            onDeleteCompositionTemplate={onDeleteCompositionTemplate}
+            onToggleShowGuides={onToggleShowGuides}
+            onAddGuide={onAddGuide}
+            onClearGuides={onClearGuides}
           />
         )}
 

@@ -1,5 +1,9 @@
 import {
+  AdjustmentMask,
+  AdjustmentMaskSource,
+  AdjustmentMaskValues,
   BackgroundSettings,
+  BrandKitData,
   CanvasTemplate,
   CustomGradient,
   ElementShapeKind,
@@ -55,6 +59,62 @@ export const DEFAULT_LIGHTROOM: LightroomSettings = {
   vignette: 0,
   grain: 0,
   studioLights: [],
+  adjustmentMasks: [],
+};
+
+export const DEFAULT_ADJUSTMENT_MASK_VALUES: AdjustmentMaskValues = {
+  exposure: 0,
+  contrast: 0,
+  temperature: 0,
+  tint: 0,
+  saturation: 0,
+  vibrance: 0,
+  hueShift: 0,
+  sharpness: 0,
+  clarity: 0,
+};
+
+export function createDefaultAdjustmentMask(
+  source: AdjustmentMaskSource,
+  index: number
+): AdjustmentMask {
+  const names: Record<AdjustmentMaskSource, string> = {
+    'auto-sky': 'Niebo (Auto)',
+    'auto-subject': 'Postać (Auto)',
+    'auto-face': 'Twarz (Auto)',
+    'auto-background': 'Tło (Auto)',
+    linear: 'Gradient liniowy',
+    radial: 'Gradient radialny',
+    brush: 'Pędzel korekcyjny',
+  };
+  const id = `adjmask-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  return {
+    id,
+    name: `${names[source]} ${index + 1}`,
+    enabled: true,
+    inverted: false,
+    showOverlay: false,
+    opacity: 100,
+    feather: source.startsWith('auto-') ? 10 : 45,
+    source,
+    linear:
+      source === 'linear'
+        ? { startX: 0.5, startY: 0.08, endX: 0.5, endY: 0.58 }
+        : undefined,
+    radial:
+      source === 'radial'
+        ? { centerX: 0.5, centerY: 0.48, radiusX: 0.32, radiusY: 0.36 }
+        : undefined,
+    adjustments: { ...DEFAULT_ADJUSTMENT_MASK_VALUES },
+  };
+}
+
+export const DEFAULT_BRAND_KIT: BrandKitData = {
+  brandName: 'Moja Marka',
+  logos: [],
+  colors: ['#2563EB', '#0F172A', '#FACC15', '#F8FAFC', '#E11D48'],
+  headingFont: 'Montserrat',
+  bodyFont: 'Inter',
 };
 
 export const DEFAULT_FACE_LANDMARKS: FaceLandmarks = {
@@ -75,6 +135,10 @@ export const DEFAULT_FACE_LANDMARKS: FaceLandmarks = {
   mouthWidth: 0.22,
   mouthHeight: 0.075,
   chinY: 0.75,
+  faces: [],
+  activeFaceId: 'all',
+  showMesh: true,
+  maskPreviewLayer: 'none',
 };
 
 export const DEFAULT_RETOUCH: FaceRetouchSettings = {
@@ -92,6 +156,7 @@ export const DEFAULT_RETOUCH: FaceRetouchSettings = {
   lipPlump: 0,
   eyeBrighten: 0,
   teethWhiten: 0,
+  hairShine: 0,
   lipstick: 0,
   lipstickColor: '#C94B5C',
   blush: 0,

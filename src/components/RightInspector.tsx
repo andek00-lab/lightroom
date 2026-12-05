@@ -1,7 +1,14 @@
 import React, { useState } from 'react';
 import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignEndHorizontal,
+  AlignEndVertical,
+  AlignStartHorizontal,
+  AlignStartVertical,
   ArrowDown,
   ArrowUp,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Contrast,
@@ -10,6 +17,9 @@ import {
   Eraser,
   Eye,
   EyeOff,
+  Folder,
+  FolderOpen,
+  FolderPlus,
   Image as ImageIcon,
   Lock,
   Paintbrush,
@@ -17,19 +27,26 @@ import {
   ScanFace,
   Scissors,
   Shapes,
+  Square,
   SquareDashedBottom,
   Trash2,
   Type as TypeIcon,
+  Ungroup,
   Unlock,
 } from 'lucide-react';
 import {
+  AdjustmentMask,
+  AdjustmentMaskSource,
+  AdjustmentMaskValues,
   BackgroundSettings,
   BlendMode,
   DenoiseMode,
   EditorLayer,
   FaceLandmarks,
+  FaceMaskPreviewLayer,
   FaceRetouchSettings,
   HistogramData,
+  LayerGroup,
   LightroomSettings,
   MaskBrushSettings,
   RightTabId,
@@ -38,6 +55,8 @@ import {
 } from '../types/editor';
 import { LIGHTROOM_PRESETS, RETOUCH_PRESETS, StudioLightPreset } from '../data/presets';
 import { CachedDenoiseResult, DenoiseProgress } from '../engine/denoiseEngine';
+import { getEffectiveFacePersons } from '../engine/faceMeshEngine';
+import { AdjustmentMasksSection } from './AdjustmentMasksSection';
 import { DenoiseSection } from './DenoiseSection';
 import { HistogramView } from './HistogramView';
 import { StudioRelightSection } from './StudioRelightSection';
@@ -112,6 +131,27 @@ interface RightInspectorProps {
   onUpdateLight: (id: string, patch: Partial<StudioLight>) => void;
   onDeleteLight: (id: string) => void;
   onApplyLightPreset: (presetId: StudioLightPreset['id']) => void;
+  // Adjustment Masks
+  selectedAdjMaskId: string | null;
+  activeAdjBrushMaskId: string | null;
+  generatingAdjSource: AdjustmentMaskSource | null;
+  onSelectAdjMask: (id: string | null) => void;
+  onAddAdjMask: (source: AdjustmentMaskSource) => void;
+  onUpdateAdjMask: (id: string, patch: Partial<AdjustmentMask>) => void;
+  onUpdateAdjMaskValues: (id: string, patch: Partial<AdjustmentMaskValues>) => void;
+  onDeleteAdjMask: (id: string) => void;
+  onTogglePaintAdjMask: (id: string) => void;
+  onResetAdjMaskValues: (id: string) => void;
+  // Dense Face Mesh & Multi-face
+  onUpdateLandmarks: (patch: Partial<FaceLandmarks>) => void;
+  // Layer Grouping & Alignment
+  layerGroups: LayerGroup[];
+  onCreateLayerGroup: (layerIds: string[]) => void;
+  onUngroupLayers: (groupId: string) => void;
+  onToggleGroupCollapse: (groupId: string) => void;
+  onToggleGroupVisible: (groupId: string) => void;
+  onToggleGroupLock: (groupId: string) => void;
+  onAlignLayer: (alignment: 'left' | 'center-h' | 'right' | 'top' | 'center-v' | 'bottom') => void;
 }
 
 const HSL_BANDS: Array<{
@@ -194,10 +234,29 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onUpdateLight,
   onDeleteLight,
   onApplyLightPreset,
+  selectedAdjMaskId,
+  activeAdjBrushMaskId,
+  generatingAdjSource,
+  onSelectAdjMask,
+  onAddAdjMask,
+  onUpdateAdjMask,
+  onUpdateAdjMaskValues,
+  onDeleteAdjMask,
+  onTogglePaintAdjMask,
+  onResetAdjMaskValues,
+  onUpdateLandmarks,
+  layerGroups,
+  onCreateLayerGroup,
+  onUngroupLayers,
+  onToggleGroupCollapse,
+  onToggleGroupVisible,
+  onToggleGroupLock,
+  onAlignLayer,
 }) => {
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     wb: true,
     tone: true,
+    adjMasks: false,
     relight: true,
     presence: true,
     color: true,
@@ -208,6 +267,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [hslBand, setHslBand] = useState<keyof LightroomSettings['hsl']>('orange');
   const [retouchSubTab, setRetouchSubTab] = useState<'skin' | 'reshape' | 'eyes' | 'makeup'>('skin');
   const [dragLayerId, setDragLayerId] = useState<string | null>(null);
+  const [checkedLayerIds, setCheckedLayerIds] = useState<string[]>([]);
 
   const toggleSec = (k: string) =>
     setOpenSections((prev) => ({ ...prev, [k]: !prev[k] }));
@@ -215,6 +275,33 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const selectedLayer = layers.find((l) => l.id === selectedLayerId) ?? null;
   // Display top-most layer first in the Layers panel (standard Photoshop/Canva order)
   const layersTopFirst = [...layers].reverse();
+
+  // Multi-face effective values (either global retouch or active face override merged on global)
+  const facePersons = getEffectiveFacePersons(landmarks);
+  const activeFaceId = landmarks.activeFaceId ?? 'all';
+  const activeFacePerson =
+    activeFaceId !== 'all'
+      ? facePersons.find((f) => f.id === activeFaceId) ?? null
+      : null;
+  const effectiveRetouch: FaceRetouchSettings = activeFacePerson?.retouchOverrides
+    ? { ...retouch, ...activeFacePerson.retouchOverrides }
+    : retouch;
+
+  const handleRetouchFieldChange = (patch: Partial<FaceRetouchSettings>) => {
+    if (activeFacePerson && landmarks.faces && landmarks.faces.length > 0) {
+      const nextFaces = landmarks.faces.map((f) =>
+        f.id === activeFacePerson.id
+          ? {
+              ...f,
+              retouchOverrides: { ...(f.retouchOverrides ?? {}), ...patch },
+            }
+          : f
+      );
+      onUpdateLandmarks({ faces: nextFaces });
+    } else {
+      onUpdateRetouch(patch);
+    }
+  };
 
   return (
     <aside className="w-[312px] bg-[#18181C] border-l border-[#26262C] flex flex-col shrink-0 overflow-hidden">
@@ -366,6 +453,46 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   onCommit={onCommitHistory}
                 />
               </div>
+            )}
+          </div>
+
+          {/* Accordion: Maski korekcyjne (Niezależne maski lokalne) */}
+          <div className="border-b border-[#26262C]">
+            <button
+              type="button"
+              onClick={() => toggleSec('adjMasks')}
+              className="w-full px-3.5 py-2.5 flex items-center justify-between text-[12px] font-semibold text-[#E4E4E7] hover:bg-[#1E1E24] cursor-pointer"
+            >
+              <span className="flex items-center gap-2">
+                <span>Maski korekcyjne</span>
+                {(lightroom.adjustmentMasks?.length ?? 0) > 0 && (
+                  <span className="font-mono-num text-[10px] px-1.5 py-0.5 rounded bg-[#2563EB]/20 text-[#93C5FD]">
+                    {lightroom.adjustmentMasks?.filter((m) => m.enabled).length ?? 0}/
+                    {lightroom.adjustmentMasks?.length ?? 0}
+                  </span>
+                )}
+              </span>
+              {openSections.adjMasks ? (
+                <ChevronDown className="w-3.5 h-3.5 text-[#71717A]" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-[#71717A]" />
+              )}
+            </button>
+            {openSections.adjMasks && (
+              <AdjustmentMasksSection
+                masks={lightroom.adjustmentMasks ?? []}
+                selectedMaskId={selectedAdjMaskId}
+                activeBrushMaskId={activeAdjBrushMaskId}
+                generatingSource={generatingAdjSource}
+                onSelectMask={onSelectAdjMask}
+                onAddMask={onAddAdjMask}
+                onUpdateMask={onUpdateAdjMask}
+                onUpdateMaskValues={onUpdateAdjMaskValues}
+                onDeleteMask={onDeleteAdjMask}
+                onTogglePaintMask={onTogglePaintAdjMask}
+                onResetMaskValues={onResetAdjMaskValues}
+                onCommitHistory={onCommitHistory}
+              />
             )}
           </div>
 
@@ -777,18 +904,126 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 Nie wykryto twarzy na tym zdjęciu. Kliknij „Wykryj twarz (ONNX)” lub przełącz na portret.
               </div>
             )}
+
+            {/* Multi-Face Selector & Dense Mesh + Anatomical Mask Preview */}
+            {landmarks.detected && (
+              <div className="p-2.5 rounded-md bg-[#121216] border border-[#262630] space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10.5px] font-semibold text-[#E4E4E7]">
+                    Wykryte osoby ({facePersons.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateLandmarks({ showMesh: !(landmarks.showMesh ?? true) })
+                    }
+                    className={`px-2 py-0.5 rounded text-[10px] border cursor-pointer ${
+                      (landmarks.showMesh ?? true)
+                        ? 'bg-[#2563EB]/20 border-[#3B82F6] text-[#93C5FD]'
+                        : 'bg-[#18181E] border-[#2C2C34] text-[#8E8E98]'
+                    }`}
+                  >
+                    Siatka 76 pkt
+                  </button>
+                </div>
+
+                {facePersons.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onUpdateLandmarks({ activeFaceId: 'all' })}
+                      className={`px-2 py-1 rounded text-[10px] font-medium border cursor-pointer ${
+                        activeFaceId === 'all'
+                          ? 'bg-[#2563EB] border-[#60A5FA] text-white'
+                          : 'bg-[#191920] border-[#2C2C36] text-[#A1A1AA] hover:text-white'
+                      }`}
+                    >
+                      Wszystkie ({facePersons.length})
+                    </button>
+                    {facePersons.map((fp) => {
+                      const isSel = activeFaceId === fp.id;
+                      return (
+                        <div key={fp.id} className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => onUpdateLandmarks({ activeFaceId: fp.id })}
+                            className={`px-2 py-1 rounded-l text-[10px] font-medium border cursor-pointer ${
+                              isSel
+                                ? 'bg-[#2563EB] border-[#60A5FA] text-white'
+                                : 'bg-[#191920] border-[#2C2C36] text-[#D4D4D8] hover:text-white'
+                            } ${!fp.enabled ? 'opacity-45 line-through' : ''}`}
+                          >
+                            {fp.label}
+                          </button>
+                          {landmarks.faces && landmarks.faces.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextFaces = landmarks.faces!.map((x) =>
+                                  x.id === fp.id ? { ...x, enabled: !x.enabled } : x
+                                );
+                                onUpdateLandmarks({ faces: nextFaces });
+                                onCommitHistory();
+                              }}
+                              title={fp.enabled ? 'Wyłącz retusz tej osoby' : 'Włącz retusz tej osoby'}
+                              className="px-1.5 py-1 rounded-r bg-[#191920] border border-l-0 border-[#2C2C36] text-[#9A9AA6] hover:text-white cursor-pointer"
+                            >
+                              {fp.enabled ? (
+                                <Eye className="w-3 h-3 text-[#60A5FA]" />
+                              ) : (
+                                <EyeOff className="w-3 h-3" />
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="space-y-1 pt-1 border-t border-[#22222A]">
+                  <div className="text-[10px] text-[#8E8E98]">Podgląd maski anatomicznej</div>
+                  <div className="grid grid-cols-5 gap-1">
+                    {(
+                      [
+                        { id: 'none', label: 'Brak' },
+                        { id: 'skin', label: 'Skóra' },
+                        { id: 'lips', label: 'Usta' },
+                        { id: 'eyes', label: 'Oczy' },
+                        { id: 'hair', label: 'Włosy' },
+                      ] as Array<{ id: FaceMaskPreviewLayer; label: string }>
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => onUpdateLandmarks({ maskPreviewLayer: m.id })}
+                        className={`py-1 rounded text-[10px] border cursor-pointer ${
+                          (landmarks.maskPreviewLayer ?? 'none') === m.id
+                            ? 'bg-[#2563EB]/25 border-[#3B82F6] text-white'
+                            : 'bg-[#17171D] border-[#2A2A34] text-[#9A9AA6] hover:text-white'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* CapCut One-Click Retouch Presets */}
           <div>
-            <div className="text-[11px] text-[#8E8E98] mb-1.5">Presety retuszu (Twarz i cera)</div>
+            <div className="text-[11px] text-[#8E8E98] mb-1.5">
+              Presety retuszu {activeFacePerson ? `(${activeFacePerson.label})` : '(Twarz i cera)'}
+            </div>
             <div className="flex flex-wrap gap-1.5">
               {RETOUCH_PRESETS.map((p) => (
                 <button
                   key={p.id}
                   type="button"
                   onClick={() => {
-                    onUpdateRetouch(p.values);
+                    handleRetouchFieldChange(p.values);
                     onCommitHistory();
                   }}
                   className="px-2.5 py-1 text-[11px] font-medium rounded bg-[#202027] hover:bg-[#2B2B35] border border-[#2E2E38] text-[#E4E4E7] transition-colors cursor-pointer"
@@ -830,50 +1065,58 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <div className="space-y-0.5">
                 <StudioSlider
                   label="Wygładzanie skóry"
-                  value={retouch.smooth}
+                  value={effectiveRetouch.smooth}
                   min={0}
                   max={100}
-                  onChange={(v) => onUpdateRetouch({ smooth: v })}
+                  onChange={(v) => handleRetouchFieldChange({ smooth: v })}
                   onCommit={onCommitHistory}
                 />
                 <StudioSlider
                   label="Rozjaśnienie cery"
-                  value={retouch.brighten}
+                  value={effectiveRetouch.brighten}
                   min={0}
                   max={100}
-                  onChange={(v) => onUpdateRetouch({ brighten: v })}
+                  onChange={(v) => handleRetouchFieldChange({ brighten: v })}
                   onCommit={onCommitHistory}
                 />
                 <StudioSlider
                   label="Wyrównanie kolorytu"
-                  value={retouch.evenTone}
+                  value={effectiveRetouch.evenTone}
                   min={0}
                   max={100}
-                  onChange={(v) => onUpdateRetouch({ evenTone: v })}
+                  onChange={(v) => handleRetouchFieldChange({ evenTone: v })}
                   onCommit={onCommitHistory}
                 />
                 <StudioSlider
                   label="Redukcja cieni pod oczami"
-                  value={retouch.darkCircles}
+                  value={effectiveRetouch.darkCircles}
                   min={0}
                   max={100}
-                  onChange={(v) => onUpdateRetouch({ darkCircles: v })}
+                  onChange={(v) => handleRetouchFieldChange({ darkCircles: v })}
                   onCommit={onCommitHistory}
                 />
                 <StudioSlider
                   label="Matowienie (Anty-błysk)"
-                  value={retouch.matte}
+                  value={effectiveRetouch.matte}
                   min={0}
                   max={100}
-                  onChange={(v) => onUpdateRetouch({ matte: v })}
+                  onChange={(v) => handleRetouchFieldChange({ matte: v })}
                   onCommit={onCommitHistory}
                 />
                 <StudioSlider
                   label="Usuwanie niedoskonałości"
-                  value={retouch.blemish}
+                  value={effectiveRetouch.blemish}
                   min={0}
                   max={100}
-                  onChange={(v) => onUpdateRetouch({ blemish: v })}
+                  onChange={(v) => handleRetouchFieldChange({ blemish: v })}
+                  onCommit={onCommitHistory}
+                />
+                <StudioSlider
+                  label="Blask włosów (Maska włosów)"
+                  value={effectiveRetouch.hairShine ?? 0}
+                  min={0}
+                  max={100}
+                  onChange={(v) => handleRetouchFieldChange({ hairShine: v })}
                   onCommit={onCommitHistory}
                 />
               </div>
@@ -942,42 +1185,42 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             <div className="space-y-0.5">
               <StudioSlider
                 label="Wyszczuplanie twarzy"
-                value={retouch.slimFace}
+                value={effectiveRetouch.slimFace}
                 min={0}
                 max={100}
-                onChange={(v) => onUpdateRetouch({ slimFace: v })}
+                onChange={(v) => handleRetouchFieldChange({ slimFace: v })}
                 onCommit={onCommitHistory}
               />
               <StudioSlider
                 label="V-Line (Podbródek)"
-                value={retouch.vLine}
+                value={effectiveRetouch.vLine}
                 min={0}
                 max={100}
-                onChange={(v) => onUpdateRetouch({ vLine: v })}
+                onChange={(v) => handleRetouchFieldChange({ vLine: v })}
                 onCommit={onCommitHistory}
               />
               <StudioSlider
                 label="Powiększanie oczu"
-                value={retouch.eyeEnlarge}
+                value={effectiveRetouch.eyeEnlarge}
                 min={0}
                 max={100}
-                onChange={(v) => onUpdateRetouch({ eyeEnlarge: v })}
+                onChange={(v) => handleRetouchFieldChange({ eyeEnlarge: v })}
                 onCommit={onCommitHistory}
               />
               <StudioSlider
                 label="Wyszczuplanie nosa"
-                value={retouch.noseSlim}
+                value={effectiveRetouch.noseSlim}
                 min={0}
                 max={100}
-                onChange={(v) => onUpdateRetouch({ noseSlim: v })}
+                onChange={(v) => handleRetouchFieldChange({ noseSlim: v })}
                 onCommit={onCommitHistory}
               />
               <StudioSlider
                 label="Pełniejsze usta"
-                value={retouch.lipPlump}
+                value={effectiveRetouch.lipPlump}
                 min={0}
                 max={100}
-                onChange={(v) => onUpdateRetouch({ lipPlump: v })}
+                onChange={(v) => handleRetouchFieldChange({ lipPlump: v })}
                 onCommit={onCommitHistory}
               />
             </div>
@@ -988,26 +1231,26 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             <div className="space-y-0.5">
               <StudioSlider
                 label="Rozjaśnienie i blask oczu"
-                value={retouch.eyeBrighten}
+                value={effectiveRetouch.eyeBrighten}
                 min={0}
                 max={100}
-                onChange={(v) => onUpdateRetouch({ eyeBrighten: v })}
+                onChange={(v) => handleRetouchFieldChange({ eyeBrighten: v })}
                 onCommit={onCommitHistory}
               />
               <StudioSlider
                 label="Wybielanie zębów"
-                value={retouch.teethWhiten}
+                value={effectiveRetouch.teethWhiten}
                 min={0}
                 max={100}
-                onChange={(v) => onUpdateRetouch({ teethWhiten: v })}
+                onChange={(v) => handleRetouchFieldChange({ teethWhiten: v })}
                 onCommit={onCommitHistory}
               />
               <StudioSlider
                 label="Redukcja cieni pod oczami"
-                value={retouch.darkCircles}
+                value={effectiveRetouch.darkCircles}
                 min={0}
                 max={100}
-                onChange={(v) => onUpdateRetouch({ darkCircles: v })}
+                onChange={(v) => handleRetouchFieldChange({ darkCircles: v })}
                 onCommit={onCommitHistory}
               />
             </div>
@@ -1019,10 +1262,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <div>
                 <StudioSlider
                   label="Pomadka / Usta"
-                  value={retouch.lipstick}
+                  value={effectiveRetouch.lipstick}
                   min={0}
                   max={100}
-                  onChange={(v) => onUpdateRetouch({ lipstick: v })}
+                  onChange={(v) => handleRetouchFieldChange({ lipstick: v })}
                   onCommit={onCommitHistory}
                 />
                 <div className="flex items-center gap-1.5 mt-1">
@@ -1030,9 +1273,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     <button
                       key={shade}
                       type="button"
-                      onClick={() => onUpdateRetouch({ lipstickColor: shade, lipstick: Math.max(25, retouch.lipstick) })}
+                      onClick={() =>
+                        handleRetouchFieldChange({
+                          lipstickColor: shade,
+                          lipstick: Math.max(25, effectiveRetouch.lipstick),
+                        })
+                      }
                       className={`w-6 h-6 rounded-full border cursor-pointer ${
-                        retouch.lipstickColor === shade ? 'border-white scale-110' : 'border-[#34343E]'
+                        effectiveRetouch.lipstickColor === shade ? 'border-white scale-110' : 'border-[#34343E]'
                       }`}
                       style={{ backgroundColor: shade }}
                     />
@@ -1043,10 +1291,10 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <div>
                 <StudioSlider
                   label="Róż na policzkach"
-                  value={retouch.blush}
+                  value={effectiveRetouch.blush}
                   min={0}
                   max={100}
-                  onChange={(v) => onUpdateRetouch({ blush: v })}
+                  onChange={(v) => handleRetouchFieldChange({ blush: v })}
                   onCommit={onCommitHistory}
                 />
                 <div className="flex items-center gap-1.5 mt-1">
@@ -1054,9 +1302,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     <button
                       key={shade}
                       type="button"
-                      onClick={() => onUpdateRetouch({ blushColor: shade, blush: Math.max(22, retouch.blush) })}
+                      onClick={() =>
+                        handleRetouchFieldChange({
+                          blushColor: shade,
+                          blush: Math.max(22, effectiveRetouch.blush),
+                        })
+                      }
                       className={`w-6 h-6 rounded-full border cursor-pointer ${
-                        retouch.blushColor === shade ? 'border-white scale-110' : 'border-[#34343E]'
+                        effectiveRetouch.blushColor === shade ? 'border-white scale-110' : 'border-[#34343E]'
                       }`}
                       style={{ backgroundColor: shade }}
                     />
@@ -1066,18 +1319,18 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
               <StudioSlider
                 label="Konturowanie policzków"
-                value={retouch.contour}
+                value={effectiveRetouch.contour}
                 min={0}
                 max={100}
-                onChange={(v) => onUpdateRetouch({ contour: v })}
+                onChange={(v) => handleRetouchFieldChange({ contour: v })}
                 onCommit={onCommitHistory}
               />
               <StudioSlider
                 label="Podkreślenie brwi"
-                value={retouch.brows}
+                value={effectiveRetouch.brows}
                 min={0}
                 max={100}
-                onChange={(v) => onUpdateRetouch({ brows: v })}
+                onChange={(v) => handleRetouchFieldChange({ brows: v })}
                 onCommit={onCommitHistory}
               />
             </div>
@@ -1111,128 +1364,263 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </button>
           </div>
 
+          {/* Layer Alignment & Grouping Action Bar */}
+          <div className="px-2.5 py-2 border-b border-[#26262C] bg-[#141418] space-y-1.5 shrink-0">
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] text-[#8E8E98]">Wyrównaj warstwę:</span>
+              <div className="flex items-center gap-0.5">
+                {(
+                  [
+                    { id: 'left', title: 'Wyrównaj do lewej', icon: <AlignStartHorizontal className="w-3.5 h-3.5" /> },
+                    { id: 'center-h', title: 'Wyśrodkuj poziomo', icon: <AlignCenterHorizontal className="w-3.5 h-3.5" /> },
+                    { id: 'right', title: 'Wyrównaj do prawej', icon: <AlignEndHorizontal className="w-3.5 h-3.5" /> },
+                    { id: 'top', title: 'Wyrównaj do góry', icon: <AlignStartVertical className="w-3.5 h-3.5" /> },
+                    { id: 'center-v', title: 'Wyśrodkuj pionowo', icon: <AlignCenterVertical className="w-3.5 h-3.5" /> },
+                    { id: 'bottom', title: 'Wyrównaj do dołu', icon: <AlignEndVertical className="w-3.5 h-3.5" /> },
+                  ] as const
+                ).map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    disabled={!selectedLayer}
+                    onClick={() => onAlignLayer(a.id)}
+                    title={a.title}
+                    className="p-1 rounded bg-[#1D1D24] hover:bg-[#272732] border border-[#2C2C36] text-[#D4D4D8] hover:text-white disabled:opacity-35 cursor-pointer"
+                  >
+                    {a.icon}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-1.5">
+              <button
+                type="button"
+                disabled={checkedLayerIds.length < 2}
+                onClick={() => {
+                  onCreateLayerGroup(checkedLayerIds);
+                  setCheckedLayerIds([]);
+                }}
+                className="flex-1 flex items-center justify-center gap-1 py-1 px-2 rounded bg-[#1D2536] hover:bg-[#26324A] border border-[#3B82F6]/40 disabled:opacity-35 text-[10px] font-medium text-[#93C5FD] cursor-pointer"
+              >
+                <FolderPlus className="w-3 h-3" />
+                Grupuj zaznaczone ({checkedLayerIds.length})
+              </button>
+              {checkedLayerIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setCheckedLayerIds([])}
+                  className="px-2 py-1 rounded bg-[#1C1C22] border border-[#2E2E38] text-[10px] text-[#A1A1AA] hover:text-white cursor-pointer"
+                >
+                  Odznacz
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* Layer Stack List (Top -> Bottom z-order) */}
           <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
-            {layersTopFirst.map((layer, visualIdx) => {
-              const isSelected = layer.id === selectedLayerId;
-              const isTop = visualIdx === 0;
-              const isBottom = visualIdx === layersTopFirst.length - 1;
+            {(() => {
+              const renderedGroupHeaders = new Set<string>();
+              return layersTopFirst.map((layer, visualIdx) => {
+                const isSelected = layer.id === selectedLayerId;
+                const isTop = visualIdx === 0;
+                const isBottom = visualIdx === layersTopFirst.length - 1;
+                const isChecked = checkedLayerIds.includes(layer.id);
+                const group = layer.groupId
+                  ? layerGroups.find((g) => g.id === layer.groupId) ?? null
+                  : null;
+                const showGroupHeader = group && !renderedGroupHeaders.has(group.id);
+                if (group) renderedGroupHeaders.add(group.id);
 
-              return (
-                <div
-                  key={layer.id}
-                  draggable
-                  onDragStart={() => setDragLayerId(layer.id)}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={() => {
-                    if (dragLayerId && dragLayerId !== layer.id) {
-                      onReorderLayer(dragLayerId, layer.id);
-                    }
-                    setDragLayerId(null);
-                  }}
-                  onClick={() => onSelectLayer(layer.id)}
-                  className={`group flex items-center gap-2 px-2.5 py-2 rounded-md border transition-colors cursor-pointer ${
-                    isSelected
-                      ? 'bg-[#2563EB]/15 border-[#3B82F6] text-white'
-                      : 'bg-[#1D1D23] border-[#282830] text-[#D4D4D8] hover:bg-[#23232B]'
-                  } ${!layer.visible ? 'opacity-50' : ''}`}
-                >
-                  <div className="w-6 h-6 rounded bg-[#131317] border border-[#2C2C34] flex items-center justify-center shrink-0">
-                    {layer.type === 'photo' && <ImageIcon className="w-3.5 h-3.5 text-[#60A5FA]" />}
-                    {layer.type === 'text' && <TypeIcon className="w-3.5 h-3.5 text-[#FACC15]" />}
-                    {layer.type === 'element' && <Shapes className="w-3.5 h-3.5 text-[#34D399]" />}
-                  </div>
+                if (group && group.collapsed && !showGroupHeader) {
+                  return null;
+                }
 
-                  {layer.type === 'photo' && layer.maskSrc && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (maskBrush.active && maskBrush.layerId === layer.id) {
-                          onUpdateMaskBrush({ active: false });
-                        } else {
-                          onStartMaskEdit(layer.id, true);
-                        }
-                      }}
-                      title={
-                        maskBrush.active && maskBrush.layerId === layer.id
-                          ? 'Zakończ malowanie maski'
-                          : 'Maluj maskę warstwy pędzlem'
-                      }
-                      className={`w-6 h-6 rounded border overflow-hidden shrink-0 cursor-pointer relative bg-[#111114] ${
-                        maskBrush.active && maskBrush.layerId === layer.id
-                          ? 'border-[#3B82F6] ring-1 ring-[#3B82F6]'
-                          : 'border-[#383846] hover:border-[#60A5FA]'
-                      } ${layer.maskEnabled === false ? 'opacity-40' : ''}`}
-                    >
-                      <img
-                        src={layer.maskSrc}
-                        alt="Maska"
-                        className="w-full h-full object-cover"
-                      />
-                    </button>
-                  )}
+                return (
+                  <React.Fragment key={layer.id}>
+                    {showGroupHeader && group && (
+                      <div className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md bg-[#161B26] border border-[#2B374D] text-[#E0F2FE]">
+                        <button
+                          type="button"
+                          onClick={() => onToggleGroupCollapse(group.id)}
+                          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                        >
+                          {group.collapsed ? (
+                            <Folder className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                          ) : (
+                            <FolderOpen className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                          )}
+                          <span className="text-[11px] font-semibold truncate">{group.name}</span>
+                        </button>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onToggleGroupVisible(group.id)}
+                            title={group.visible ? 'Ukryj grupę' : 'Pokaż grupę'}
+                            className="p-1 text-[#93C5FD] hover:text-white cursor-pointer"
+                          >
+                            {group.visible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onToggleGroupLock(group.id)}
+                            title={group.locked ? 'Odblokuj grupę' : 'Zablokuj grupę'}
+                            className="p-1 text-[#93C5FD] hover:text-white cursor-pointer"
+                          >
+                            {group.locked ? <Lock className="w-3 h-3 text-[#F59E0B]" /> : <Unlock className="w-3 h-3" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onUngroupLayers(group.id)}
+                            title="Rozgrupuj warstwy"
+                            className="p-1 text-[#93C5FD] hover:text-red-300 cursor-pointer"
+                          >
+                            <Ungroup className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
-                  <div className="flex-1 min-w-0">
-                    <div className="text-[12px] font-medium truncate">{layer.name}</div>
-                    <div className="font-mono-num text-[10px] text-[#71717A]">
-                      {Math.round(layer.width)}×{Math.round(layer.height)} · {layer.opacity}%
-                      {layer.type === 'photo' && layer.maskSrc ? ' · Maska' : ''}
-                    </div>
-                  </div>
+                    {(!group || !group.collapsed) && (
+                      <div
+                        draggable
+                        onDragStart={() => setDragLayerId(layer.id)}
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={() => {
+                          if (dragLayerId && dragLayerId !== layer.id) {
+                            onReorderLayer(dragLayerId, layer.id);
+                          }
+                          setDragLayerId(null);
+                        }}
+                        onClick={() => onSelectLayer(layer.id)}
+                        className={`group flex items-center gap-1.5 px-2 py-2 rounded-md border transition-colors cursor-pointer ${
+                          group ? 'ml-3' : ''
+                        } ${
+                          isSelected
+                            ? 'bg-[#2563EB]/15 border-[#3B82F6] text-white'
+                            : 'bg-[#1D1D23] border-[#282830] text-[#D4D4D8] hover:bg-[#23232B]'
+                        } ${!layer.visible ? 'opacity-50' : ''}`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCheckedLayerIds((prev) =>
+                              prev.includes(layer.id)
+                                ? prev.filter((x) => x !== layer.id)
+                                : [...prev, layer.id]
+                            );
+                          }}
+                          title="Zaznacz do grupowania"
+                          className="p-0.5 text-[#71717A] hover:text-white shrink-0 cursor-pointer"
+                        >
+                          {isChecked ? (
+                            <CheckSquare className="w-3.5 h-3.5 text-[#60A5FA]" />
+                          ) : (
+                            <Square className="w-3.5 h-3.5" />
+                          )}
+                        </button>
 
-                  <div className="flex items-center gap-0.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={isTop}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onMoveLayer(layer.id, 'up');
-                      }}
-                      className="p-1 text-[#8E8E98] hover:text-white disabled:opacity-25 cursor-pointer"
-                      title="Przesuń warstwę wyżej"
-                    >
-                      <ArrowUp className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBottom}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onMoveLayer(layer.id, 'down');
-                      }}
-                      className="p-1 text-[#8E8E98] hover:text-white disabled:opacity-25 cursor-pointer"
-                      title="Przesuń warstwę niżej"
-                    >
-                      <ArrowDown className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onUpdateLayer(layer.id, { visible: !layer.visible });
-                        onCommitHistory();
-                      }}
-                      className="p-1 text-[#8E8E98] hover:text-white cursor-pointer"
-                      title={layer.visible ? 'Ukryj warstwę' : 'Pokaż warstwę'}
-                    >
-                      {layer.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onUpdateLayer(layer.id, { locked: !layer.locked });
-                      }}
-                      className="p-1 text-[#8E8E98] hover:text-white cursor-pointer"
-                      title={layer.locked ? 'Odblokuj' : 'Zablokuj'}
-                    >
-                      {layer.locked ? <Lock className="w-3 h-3 text-[#F59E0B]" /> : <Unlock className="w-3 h-3" />}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+                        <div className="w-6 h-6 rounded bg-[#131317] border border-[#2C2C34] flex items-center justify-center shrink-0">
+                          {layer.type === 'photo' && <ImageIcon className="w-3.5 h-3.5 text-[#60A5FA]" />}
+                          {layer.type === 'text' && <TypeIcon className="w-3.5 h-3.5 text-[#FACC15]" />}
+                          {layer.type === 'element' && <Shapes className="w-3.5 h-3.5 text-[#34D399]" />}
+                        </div>
+
+                        {layer.type === 'photo' && layer.maskSrc && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (maskBrush.active && maskBrush.layerId === layer.id) {
+                                onUpdateMaskBrush({ active: false });
+                              } else {
+                                onStartMaskEdit(layer.id, true);
+                              }
+                            }}
+                            title={
+                              maskBrush.active && maskBrush.layerId === layer.id
+                                ? 'Zakończ malowanie maski'
+                                : 'Maluj maskę warstwy pędzlem'
+                            }
+                            className={`w-6 h-6 rounded border overflow-hidden shrink-0 cursor-pointer relative bg-[#111114] ${
+                              maskBrush.active && maskBrush.layerId === layer.id
+                                ? 'border-[#3B82F6] ring-1 ring-[#3B82F6]'
+                                : 'border-[#383846] hover:border-[#60A5FA]'
+                            } ${layer.maskEnabled === false ? 'opacity-40' : ''}`}
+                          >
+                            <img
+                              src={layer.maskSrc}
+                              alt="Maska"
+                              className="w-full h-full object-cover"
+                            />
+                          </button>
+                        )}
+
+                        <div className="flex-1 min-w-0">
+                          <div className="text-[12px] font-medium truncate">{layer.name}</div>
+                          <div className="font-mono-num text-[10px] text-[#71717A]">
+                            {Math.round(layer.width)}×{Math.round(layer.height)} · {layer.opacity}%
+                            {layer.type === 'photo' && layer.maskSrc ? ' · Maska' : ''}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isTop}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onMoveLayer(layer.id, 'up');
+                            }}
+                            className="p-1 text-[#8E8E98] hover:text-white disabled:opacity-25 cursor-pointer"
+                            title="Przesuń warstwę wyżej"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBottom}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onMoveLayer(layer.id, 'down');
+                            }}
+                            className="p-1 text-[#8E8E98] hover:text-white disabled:opacity-25 cursor-pointer"
+                            title="Przesuń warstwę niżej"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUpdateLayer(layer.id, { visible: !layer.visible });
+                              onCommitHistory();
+                            }}
+                            className="p-1 text-[#8E8E98] hover:text-white cursor-pointer"
+                            title={layer.visible ? 'Ukryj warstwę' : 'Pokaż warstwę'}
+                          >
+                            {layer.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onUpdateLayer(layer.id, { locked: !layer.locked });
+                            }}
+                            className="p-1 text-[#8E8E98] hover:text-white cursor-pointer"
+                            title={layer.locked ? 'Odblokuj' : 'Zablokuj'}
+                          >
+                            {layer.locked ? <Lock className="w-3 h-3 text-[#F59E0B]" /> : <Unlock className="w-3 h-3" />}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </React.Fragment>
+                );
+              });
+            })()}
 
             {/* Editable & Deletable "Warstwa Tło" (Color / Gradient / Background Image) */}
             {(background.mode === 'solid' ||

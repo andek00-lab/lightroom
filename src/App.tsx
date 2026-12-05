@@ -1,8 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AdjustmentBrushSettings,
+  AdjustmentMask,
+  AdjustmentMaskSource,
+  AdjustmentMaskValues,
   BackgroundSettings,
   BeforeAfterState,
+  BrandKitData,
+  BrandLogoItem,
+  CanvasGuide,
   CanvasTemplate,
+  ColorHintPin,
+  CustomCompositionTemplate,
   CustomGradient,
   DenoiseMode,
   EditorLayer,
@@ -12,11 +21,13 @@ import {
   FaceLandmarks,
   FaceRetouchSettings,
   HistogramData,
+  LayerGroup,
   LeftModuleId,
   LightroomSettings,
   MaskBrushSettings,
   PhotoLayer,
   RecentProject,
+  RestorationToolMode,
   RightTabId,
   SamplePhoto,
   StudioLight,
@@ -28,8 +39,11 @@ import {
   BUILTIN_TEXT_TEMPLATES,
   CANVAS_TEMPLATES,
   CanvaElementCatalogItem,
+  createDefaultAdjustmentMask,
   createDefaultStudioLight,
+  DEFAULT_ADJUSTMENT_MASK_VALUES,
   DEFAULT_BACKGROUND,
+  DEFAULT_BRAND_KIT,
   DEFAULT_FACE_LANDMARKS,
   DEFAULT_LIGHTROOM,
   DEFAULT_RETOUCH,
@@ -68,6 +82,23 @@ import { YuNetCropModal } from './components/YuNetCropModal';
 import { BiRefNetCompareModal } from './components/BiRefNetCompareModal';
 import { detectFacesYuNet, YUNET_CROP_ASPECTS } from './engine/yunetFaceDetection';
 import {
+  createFacePersonFromYuNet,
+  renderAnatomicalMaskPreviewCanvas,
+} from './engine/faceMeshEngine';
+import {
+  createEmptyAdjustmentBrushDataUrl,
+  generateAutoAdjustmentMaskDataUrl,
+  renderAdjustmentMaskRubylithCanvas,
+} from './engine/adjustmentMasks';
+import {
+  colorizeArchivalPhoto,
+  detectScratchesAndDustMask,
+  inpaintImageRegion,
+  sharpenOldPhoto,
+  upscaleImageLocal,
+} from './engine/restorationEngine';
+import { canvasToUint8Array, createZipBlob } from './engine/zipArchive';
+import {
   DenoiseProgress,
   computeAndCacheDenoise,
   getCachedDenoise,
@@ -86,6 +117,8 @@ const STORAGE_KEYS = {
   preferences: 'lumina_editor_preferences_v1',
   aiCharacterRefs: 'photoclip_ai_character_refs_v1',
   aiCharacterName: 'photoclip_ai_character_name_v1',
+  brandKit: 'photoclip_brand_kit_v1',
+  customCompTemplates: 'photoclip_custom_comp_templates_v1',
 };
 
 const DEFAULT_PREFERENCES: EditorPreferences = {
@@ -158,6 +191,9 @@ export default function App() {
     ...DEFAULT_BACKGROUND,
   }));
   const [layers, setLayers] = useState<EditorLayer[]>([]);
+  const [layerGroups, setLayerGroups] = useState<LayerGroup[]>([]);
+  const [guides, setGuides] = useState<CanvasGuide[]>([]);
+  const [showGuides, setShowGuides] = useState<boolean>(true);
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
   const [selectedLightId, setSelectedLightId] = useState<string | null>(null);
   const [isDraggingRelight, setIsDraggingRelight] = useState(false);
@@ -171,6 +207,29 @@ export default function App() {
     opacity: 100,
     showOverlay: false,
   });
+
+  // Independent Adjustment Masks state
+  const [selectedAdjMaskId, setSelectedAdjMaskId] = useState<string | null>(null);
+  const [generatingAdjSource, setGeneratingAdjSource] = useState<AdjustmentMaskSource | null>(null);
+  const [adjustmentBrush, setAdjustmentBrush] = useState<AdjustmentBrushSettings>({
+    active: false,
+    maskId: null,
+    mode: 'paint',
+    size: 54,
+    hardness: 60,
+    opacity: 100,
+    showOverlay: false,
+  });
+
+  // Local Photo Restoration state
+  const [restorationToolMode, setRestorationToolMode] = useState<RestorationToolMode>('scratch');
+  const [restorationBrushActive, setRestorationBrushActive] = useState(false);
+  const [restorationBrushSize, setRestorationBrushSize] = useState(24);
+  const [restorationMaskSrc, setRestorationMaskSrc] = useState<string | null>(null);
+  const [colorPins, setColorPins] = useState<ColorHintPin[]>([]);
+  const [activePinColor, setActivePinColor] = useState('#E0A888');
+  const [restorationProcessing, setRestorationProcessing] = useState(false);
+  const [restorationStatus, setRestorationStatus] = useState<string | null>(null);
 
   // Before / After Comparison State
   const [beforeAfter, setBeforeAfter] = useState<BeforeAfterState>({
@@ -212,6 +271,13 @@ export default function App() {
   );
   const [characterName, setCharacterName] = useState<string>(() =>
     readStorage<string>(STORAGE_KEYS.aiCharacterName, '')
+  );
+  const [brandKit, setBrandKit] = useState<BrandKitData>(() => ({
+    ...DEFAULT_BRAND_KIT,
+    ...readStorage<Partial<BrandKitData>>(STORAGE_KEYS.brandKit, {}),
+  }));
+  const [customCompTemplates, setCustomCompTemplates] = useState<CustomCompositionTemplate[]>(() =>
+    readStorage<CustomCompositionTemplate[]>(STORAGE_KEYS.customCompTemplates, [])
   );
 
   // Layer Clipboard (Ctrl+C / Ctrl+V)
@@ -287,6 +353,20 @@ export default function App() {
       // Ignore storage error
     }
   }, [characterName]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.brandKit, JSON.stringify(brandKit));
+    } catch {
+      // Ignore quota exceeded
+    }
+  }, [brandKit]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.customCompTemplates, JSON.stringify(customCompTemplates));
+    } catch {
+      // Ignore quota exceeded
+    }
+  }, [customCompTemplates]);
 
   const ensureImageLoaded = useCallback(async (src: string): Promise<HTMLImageElement> => {
     const existing = imageCacheRef.current.get(src);
@@ -339,9 +419,11 @@ export default function App() {
         canvasHeight,
         lightroom: JSON.parse(JSON.stringify(lightroom)),
         retouch: { ...retouch },
-        landmarks: { ...landmarks },
+        landmarks: JSON.parse(JSON.stringify(landmarks)),
         background: JSON.parse(JSON.stringify(background)),
         layers: JSON.parse(JSON.stringify(layers)),
+        layerGroups: JSON.parse(JSON.stringify(layerGroups)),
+        guides: JSON.parse(JSON.stringify(guides)),
       };
 
       setRecentProjects((prev) =>
@@ -359,7 +441,9 @@ export default function App() {
       background,
       canvasHeight,
       canvasWidth,
+      guides,
       landmarks,
+      layerGroups,
       layers,
       lightroom,
       photos,
@@ -392,6 +476,8 @@ export default function App() {
       retouch,
       background,
       layers,
+      layerGroups,
+      guides,
     });
     const nextStack = historyRef.current.slice(0, historyIdxRef.current + 1);
     nextStack.push(snap);
@@ -400,7 +486,7 @@ export default function App() {
     historyIdxRef.current = nextStack.length - 1;
     setHistoryTick((t) => t + 1);
     scheduleAutoSave();
-  }, [activeTemplateId, canvasWidth, canvasHeight, lightroom, retouch, background, layers, scheduleAutoSave]);
+  }, [activeTemplateId, canvasWidth, canvasHeight, lightroom, retouch, background, layers, layerGroups, guides, scheduleAutoSave]);
 
   const applySnapshot = useCallback((snap: EditorSnapshot) => {
     const s = cloneSnapshot(snap);
@@ -411,9 +497,15 @@ export default function App() {
     setRetouch(s.retouch);
     setBackground(s.background);
     setLayers(s.layers);
+    setLayerGroups(s.layerGroups ?? []);
+    setGuides(s.guides ?? []);
     const snapLights = s.lightroom.studioLights ?? [];
     setSelectedLightId((prev) =>
       prev && snapLights.some((l) => l.id === prev) ? prev : snapLights[0]?.id ?? null
+    );
+    const snapMasks = s.lightroom.adjustmentMasks ?? [];
+    setSelectedAdjMaskId((prev) =>
+      prev && snapMasks.some((m) => m.id === prev) ? prev : snapMasks[0]?.id ?? null
     );
   }, []);
 
@@ -476,8 +568,16 @@ export default function App() {
         setRetouch(freshRt);
         setBackground(freshBg);
         setLayers([mainLayer]);
+        setLayerGroups([]);
+        setGuides([]);
         setSelectedLayerId(mainLayer.id);
         setSelectedLightId(null);
+        setSelectedAdjMaskId(null);
+        setAdjustmentBrush((prev) => ({ ...prev, active: false, maskId: null }));
+        setRestorationMaskSrc(null);
+        setRestorationBrushActive(false);
+        setColorPins([]);
+        setRestorationStatus(null);
         setIsDraggingRelight(false);
         setMaskBrush((prev) => ({ ...prev, active: false, layerId: null }));
         setBeforeAfter({ enabled: false, mode: 'split', position: 50 });
@@ -497,6 +597,8 @@ export default function App() {
           retouch: freshRt,
           background: freshBg,
           layers: [mainLayer],
+          layerGroups: [],
+          guides: [],
         });
         historyRef.current = [snap];
         historyIdxRef.current = 0;
@@ -514,7 +616,7 @@ export default function App() {
     initializePhotoWorkspace(SAMPLE_PHOTOS[0]);
   }, [initializePhotoWorkspace]);
 
-  // Ensure every PhotoLayer's imageSrc / cutoutSrc / maskSrc + Warstwa Tło imageSrc is loaded in cache
+  // Ensure every PhotoLayer's imageSrc / cutoutSrc / maskSrc + AdjustmentMasks + Warstwa Tło imageSrc is loaded in cache
   useEffect(() => {
     layers.forEach((layer) => {
       if (layer.type === 'photo') {
@@ -527,10 +629,21 @@ export default function App() {
         }
       }
     });
+    (lightroom.adjustmentMasks ?? []).forEach((m) => {
+      if (m.brushDataUrl && !imageCacheRef.current.has(m.brushDataUrl)) {
+        ensureImageLoaded(m.brushDataUrl).catch(() => {});
+      }
+      if (m.autoDataUrl && !imageCacheRef.current.has(m.autoDataUrl)) {
+        ensureImageLoaded(m.autoDataUrl).catch(() => {});
+      }
+    });
+    if (restorationMaskSrc && !imageCacheRef.current.has(restorationMaskSrc)) {
+      ensureImageLoaded(restorationMaskSrc).catch(() => {});
+    }
     if (background.mode === 'image' && background.imageSrc && !imageCacheRef.current.has(background.imageSrc)) {
       ensureImageLoaded(background.imageSrc).catch(() => {});
     }
-  }, [layers, background.mode, background.imageSrc, ensureImageLoaded]);
+  }, [layers, lightroom.adjustmentMasks, restorationMaskSrc, background.mode, background.imageSrc, ensureImageLoaded]);
 
   const lrBaseSig = useMemo(() => {
     const { studioLights: _sl, ...rest } = lightroom;
@@ -559,6 +672,14 @@ export default function App() {
           ? getCachedDenoise(src, activeDenoiseMode)?.canvas ?? null
           : null;
 
+      const maskImgsLoaded = (lightroom.adjustmentMasks ?? [])
+        .map(
+          (m) =>
+            (m.brushDataUrl ? (imageCacheRef.current.has(m.brushDataUrl) ? '1' : '0') : '') +
+            (m.autoDataUrl ? (imageCacheRef.current.has(m.autoDataUrl) ? '1' : '0') : '')
+        )
+        .join(',');
+
       const sig = [
         src,
         layer.applyDevelop ? '1' : '0',
@@ -567,6 +688,7 @@ export default function App() {
           ? `${layer.cropBox.x},${layer.cropBox.y},${layer.cropBox.w},${layer.cropBox.h}`
           : '',
         layer.applyDevelop ? lrBaseSig : '',
+        layer.applyDevelop ? maskImgsLoaded : '',
         layer.applyRetouch ? JSON.stringify(retouch) : '',
         layer.applyRetouch ? JSON.stringify(landmarks) : '',
         denoisedSource ? `dn:${activeDenoiseMode}:${denoiseCacheTick}` : '',
@@ -587,7 +709,8 @@ export default function App() {
           Boolean(layer.applyRetouch),
           1080,
           layer.cropBox,
-          denoisedSource
+          denoisedSource,
+          imageCacheRef.current
         );
         basePhotoCacheRef.current.set(layer.id, { sig, canvas: baseCanvas });
       }
@@ -799,8 +922,13 @@ export default function App() {
         setLandmarks({ ...project.landmarks });
         setBackground(JSON.parse(JSON.stringify(project.background)));
         const restoredLayers: EditorLayer[] = JSON.parse(JSON.stringify(project.layers));
+        const restoredGroups: LayerGroup[] = JSON.parse(JSON.stringify(project.layerGroups ?? []));
+        const restoredGuides: CanvasGuide[] = JSON.parse(JSON.stringify(project.guides ?? []));
         setLayers(restoredLayers);
+        setLayerGroups(restoredGroups);
+        setGuides(restoredGuides);
         setSelectedLayerId(restoredLayers[restoredLayers.length - 1]?.id ?? null);
+        setSelectedAdjMaskId(project.lightroom.adjustmentMasks?.[0]?.id ?? null);
         setMaskBrush((prev) => ({ ...prev, active: false, layerId: null }));
         setBeforeAfter({ enabled: false, mode: 'split', position: 50 });
 
@@ -812,6 +940,8 @@ export default function App() {
           retouch: project.retouch,
           background: project.background,
           layers: restoredLayers,
+          layerGroups: restoredGroups,
+          guides: restoredGuides,
         });
         historyRef.current = [snap];
         historyIdxRef.current = 0;
@@ -1465,49 +1595,40 @@ export default function App() {
         return;
       }
 
-      const face = res.faces[0];
-      const nb = face.normBox;
-      const lm = face.landmarks;
-      const leftEye = lm.rightEye.nx <= lm.leftEye.nx ? lm.rightEye : lm.leftEye;
-      const rightEye = lm.rightEye.nx <= lm.leftEye.nx ? lm.leftEye : lm.rightEye;
-      const leftMouth = lm.rightMouth.nx <= lm.leftMouth.nx ? lm.rightMouth : lm.leftMouth;
-      const rightMouth = lm.rightMouth.nx <= lm.leftMouth.nx ? lm.leftMouth : lm.rightMouth;
+      const aspect = targetPhoto.width / Math.max(1, targetPhoto.height);
+      const detectedPersons = res.faces.map((f, idx) =>
+        createFacePersonFromYuNet(f, idx, aspect)
+      );
+      const primary = detectedPersons[0];
 
-      const faceCenterX = Math.max(0.05, Math.min(0.95, nb.x + nb.width / 2));
-      const faceCenterY = Math.max(0.05, Math.min(0.95, nb.y + nb.height * 0.48));
-      const faceRadiusX = Math.max(0.04, nb.width * 0.52);
-      const faceRadiusY = Math.max(0.05, nb.height * 0.54);
-      const eyeDist = Math.hypot(rightEye.nx - leftEye.nx, rightEye.ny - leftEye.ny);
-      const eyeRadius = Math.max(0.015, Math.min(0.14, eyeDist * 0.24 || faceRadiusX * 0.23));
-      const mouthX = (leftMouth.nx + rightMouth.nx) / 2;
-      const mouthY = (leftMouth.ny + rightMouth.ny) / 2;
-      const mouthWidth = Math.max(0.04, Math.abs(rightMouth.nx - leftMouth.nx) * 1.15);
-      const mouthHeight = Math.max(0.02, faceRadiusY * 0.24);
-      const chinY = Math.min(0.98, nb.y + nb.height * 0.98);
-
-      setLandmarks({
+      setLandmarks((prev) => ({
         detected: true,
-        faceCenterX,
-        faceCenterY,
-        faceRadiusX,
-        faceRadiusY,
-        leftEyeX: leftEye.nx,
-        leftEyeY: leftEye.ny,
-        rightEyeX: rightEye.nx,
-        rightEyeY: rightEye.ny,
-        eyeRadius,
-        noseX: lm.noseTip.nx,
-        noseY: lm.noseTip.ny,
-        mouthX,
-        mouthY,
-        mouthWidth,
-        mouthHeight,
-        chinY,
-      });
+        faceCenterX: primary.faceCenterX,
+        faceCenterY: primary.faceCenterY,
+        faceRadiusX: primary.faceRadiusX,
+        faceRadiusY: primary.faceRadiusY,
+        leftEyeX: primary.leftEyeX,
+        leftEyeY: primary.leftEyeY,
+        rightEyeX: primary.rightEyeX,
+        rightEyeY: primary.rightEyeY,
+        eyeRadius: primary.eyeRadius,
+        noseX: primary.noseX,
+        noseY: primary.noseY,
+        mouthX: primary.mouthX,
+        mouthY: primary.mouthY,
+        mouthWidth: primary.mouthWidth,
+        mouthHeight: primary.mouthHeight,
+        chinY: primary.chinY,
+        faces: detectedPersons,
+        activeFaceId: detectedPersons.length > 1 ? 'all' : primary.id,
+        showMesh: true,
+        maskPreviewLayer: prev.maskPreviewLayer ?? 'none',
+      }));
       setShowFaceGuides(true);
-      setTimeout(() => setShowFaceGuides(false), 2600);
       showToast(
-        `Wykryto twarz lokalnie (YuNet ONNX, ${Math.round(res.inferenceMs)} ms). Suwaki retuszu działają precyzyjnie na skórze, oczach i ustach.`
+        detectedPersons.length > 1
+          ? `Wykryto ${detectedPersons.length} twarzy z gęstą siatką 76 pkt (YuNet ONNX, ${Math.round(res.inferenceMs)} ms).`
+          : `Wykryto twarz i gęstą siatkę 76 pkt (YuNet ONNX, ${Math.round(res.inferenceMs)} ms).`
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Błąd lokalnej detekcji twarzy YuNet.', 'error');
@@ -1950,7 +2071,8 @@ export default function App() {
           Boolean(layer.applyRetouch),
           exportWorkingMax,
           layer.cropBox,
-          denoisedSource
+          denoisedSource,
+          imageCacheRef.current
         );
         if (layer.applyDevelop && (lightroom.studioLights?.length ?? 0) > 0) {
           const maskSource = photoMaskMap.get(layer.id) ?? null;
@@ -2009,6 +2131,156 @@ export default function App() {
       lightroom,
       retouch,
       landmarks,
+      photoMaskMap,
+      showToast,
+    ]
+  );
+
+  // Multi-Format Social Media ZIP Export
+  const handleExportMultiFormat = useCallback(
+    async (
+      templateIds: string[],
+      format: 'png' | 'jpeg',
+      quality: number,
+      fileNamePrefix: string
+    ) => {
+      const targets = CANVAS_TEMPLATES.filter((t) => templateIds.includes(t.id));
+      if (targets.length === 0) return;
+
+      const activeDenoiseMode = lightroom.denoiseMode ?? 'standard';
+      const activeDenoiseAmt = lightroom.denoiseAmount ?? 0;
+      const exportPhotoMap = new Map<string, HTMLCanvasElement>();
+      const maxDim = Math.max(1200, ...targets.map((t) => Math.max(t.width, t.height)));
+
+      for (const layer of layers) {
+        if (layer.type !== 'photo') continue;
+        const src = layer.useCutout && layer.cutoutSrc ? layer.cutoutSrc : layer.imageSrc;
+        const img = imageCacheRef.current.get(src);
+        if (!img) continue;
+        const denoisedSource =
+          layer.applyDevelop && activeDenoiseAmt > 0
+            ? getCachedDenoise(src, activeDenoiseMode)?.canvas ?? null
+            : null;
+        let processed = buildProcessedPhotoCanvas(
+          img,
+          lightroom,
+          retouch,
+          landmarks,
+          Boolean(layer.applyDevelop),
+          Boolean(layer.applyRetouch),
+          maxDim,
+          layer.cropBox,
+          denoisedSource,
+          imageCacheRef.current
+        );
+        if (layer.applyDevelop && (lightroom.studioLights?.length ?? 0) > 0) {
+          const maskSource = photoMaskMap.get(layer.id) ?? null;
+          const hasMask = Boolean(
+            maskSource ||
+              (layer.useCutout && layer.cutoutSrc) ||
+              hasCanvasAlphaTransparency(processed)
+          );
+          processed = applyStudioRelightToCanvas(processed, lightroom.studioLights, {
+            maskSource,
+            hasSubjectMask: hasMask,
+            maxWorkingDim: maxDim,
+          });
+        }
+        exportPhotoMap.set(layer.id, processed);
+      }
+
+      const ext = format === 'jpeg' ? 'jpg' : 'png';
+      const isTransparentCanvas =
+        background.mode === 'transparent' ||
+        background.mode === 'photo' ||
+        background.visible === false;
+      const effectiveBg =
+        format === 'jpeg' && isTransparentCanvas
+          ? { ...background, mode: 'solid' as const, visible: true, solidColor: '#FFFFFF' }
+          : background;
+
+      const zipFiles: Array<{ name: string; data: Uint8Array }> = [];
+      for (const tpl of targets) {
+        const nextW = tpl.width;
+        const nextH = tpl.height;
+        const scaledLayers = layers.map((layer) => {
+          if (layer.type === 'photo' && (layer.role === 'main' || layer.role === 'extracted-bg')) {
+            const imgW = originalImageEl?.naturalWidth ?? layer.width;
+            const imgH = originalImageEl?.naturalHeight ?? layer.height;
+            const s =
+              tpl.id === 'original'
+                ? Math.min(nextW / imgW, nextH / imgH)
+                : Math.max(nextW / imgW, nextH / imgH);
+            return {
+              ...layer,
+              x: nextW / 2,
+              y: nextH / 2,
+              width: Math.round(imgW * s),
+              height: Math.round(imgH * s),
+            };
+          }
+          const rx = layer.x / Math.max(1, canvasWidth);
+          const ry = layer.y / Math.max(1, canvasHeight);
+          const scaleFactor = Math.min(nextW / Math.max(1, canvasWidth), nextH / Math.max(1, canvasHeight));
+          if (layer.type === 'text') {
+            return {
+              ...layer,
+              x: rx * nextW,
+              y: ry * nextH,
+              width: layer.width * scaleFactor,
+              height: layer.height * scaleFactor,
+              fontSize: Math.max(16, Math.round(layer.fontSize * scaleFactor)),
+            };
+          }
+          return {
+            ...layer,
+            x: rx * nextW,
+            y: ry * nextH,
+            width: layer.width * scaleFactor,
+            height: layer.height * scaleFactor,
+          };
+        });
+
+        const outCanvas = document.createElement('canvas');
+        renderCompositionToCanvas({
+          targetCanvas: outCanvas,
+          width: nextW,
+          height: nextH,
+          background: effectiveBg,
+          bgImageEl,
+          layers: scaledLayers,
+          processedPhotoMap: exportPhotoMap,
+          photoMaskMap,
+          forExport: true,
+        });
+        const data = await canvasToUint8Array(outCanvas, format, quality);
+        zipFiles.push({
+          name: `${fileNamePrefix}-${tpl.id}-${nextW}x${nextH}.${ext}`,
+          data,
+        });
+      }
+
+      const zipBlob = createZipBlob(zipFiles);
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${fileNamePrefix}-social.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      showToast(`Wyeksportowano ${zipFiles.length} formatów Social Media do paczki ZIP.`);
+    },
+    [
+      canvasWidth,
+      canvasHeight,
+      background,
+      bgImageEl,
+      layers,
+      lightroom,
+      retouch,
+      landmarks,
+      originalImageEl,
       photoMaskMap,
       showToast,
     ]
@@ -2256,6 +2528,622 @@ export default function App() {
     [landmarks, hasSubjectMask, commitHistory, showToast]
   );
 
+  // Independent Adjustment Masks Handlers
+  const handleAddAdjMask = useCallback(
+    async (source: AdjustmentMaskSource) => {
+      const targetLayer = grabCutTargetLayer;
+      if (!targetLayer) {
+        showToast('Brak warstwy zdjęcia dla maski korekcyjnej.', 'error');
+        return;
+      }
+      const nextMask = createDefaultAdjustmentMask(source, (lightroom.adjustmentMasks ?? []).length);
+
+      if (
+        source === 'auto-sky' ||
+        source === 'auto-subject' ||
+        source === 'auto-face' ||
+        source === 'auto-background'
+      ) {
+        const src = targetLayer.useCutout && targetLayer.cutoutSrc ? targetLayer.cutoutSrc : targetLayer.imageSrc;
+        const img = imageCacheRef.current.get(src) ?? (await ensureImageLoaded(src).catch(() => null));
+        if (!img) {
+          showToast('Nie udało się wczytać zdjęcia do analizy maski.', 'error');
+          return;
+        }
+        setGeneratingAdjSource(source);
+        try {
+          const autoUrl = await generateAutoAdjustmentMaskDataUrl({
+            source,
+            img,
+            landmarks,
+            imageSrc: src,
+            existingLayerMask: photoMaskMap.get(targetLayer.id) ?? null,
+          });
+          await ensureImageLoaded(autoUrl).catch(() => {});
+          nextMask.autoDataUrl = autoUrl;
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'Nie udało się wygenerować automatycznej maski.',
+            'error'
+          );
+          setGeneratingAdjSource(null);
+          return;
+        } finally {
+          setGeneratingAdjSource(null);
+        }
+      } else if (source === 'brush') {
+        const bh = Math.max(64, Math.round((512 * targetLayer.height) / Math.max(1, targetLayer.width)));
+        const brushUrl = createEmptyAdjustmentBrushDataUrl(512, bh);
+        await ensureImageLoaded(brushUrl).catch(() => {});
+        nextMask.brushDataUrl = brushUrl;
+        setMaskBrush((prev) => ({ ...prev, active: false }));
+        setBgEyedropperActive(false);
+        setAdjustmentBrush((prev) => ({ ...prev, active: true, maskId: nextMask.id }));
+      }
+
+      setLightroom((prev) => ({
+        ...prev,
+        adjustmentMasks: [...(prev.adjustmentMasks ?? []), nextMask],
+      }));
+      setSelectedAdjMaskId(nextMask.id);
+      setTimeout(() => commitHistory(), 25);
+      showToast(`Dodano maskę korekcyjną: ${nextMask.name}.`);
+    },
+    [grabCutTargetLayer, lightroom.adjustmentMasks, landmarks, photoMaskMap, ensureImageLoaded, commitHistory, showToast]
+  );
+
+  const handleUpdateAdjMask = useCallback((id: string, patch: Partial<AdjustmentMask>) => {
+    if (patch.brushDataUrl) {
+      ensureImageLoaded(patch.brushDataUrl).catch(() => {});
+    }
+    setLightroom((prev) => ({
+      ...prev,
+      adjustmentMasks: (prev.adjustmentMasks ?? []).map((m) =>
+        m.id === id ? { ...m, ...patch } : m
+      ),
+    }));
+  }, [ensureImageLoaded]);
+
+  const handleUpdateAdjMaskValues = useCallback((id: string, patch: Partial<AdjustmentMaskValues>) => {
+    setLightroom((prev) => ({
+      ...prev,
+      adjustmentMasks: (prev.adjustmentMasks ?? []).map((m) =>
+        m.id === id ? { ...m, adjustments: { ...m.adjustments, ...patch } } : m
+      ),
+    }));
+  }, []);
+
+  const handleDeleteAdjMask = useCallback(
+    (id: string) => {
+      const remaining = (lightroom.adjustmentMasks ?? []).filter((m) => m.id !== id);
+      setLightroom((prev) => ({
+        ...prev,
+        adjustmentMasks: remaining,
+      }));
+      setSelectedAdjMaskId((prev) => (prev === id ? remaining[0]?.id ?? null : prev));
+      setAdjustmentBrush((prev) =>
+        prev.maskId === id ? { ...prev, active: false, maskId: null } : prev
+      );
+      setTimeout(() => commitHistory(), 20);
+    },
+    [lightroom.adjustmentMasks, commitHistory]
+  );
+
+  const handleTogglePaintAdjMask = useCallback((id: string) => {
+    setMaskBrush((prev) => ({ ...prev, active: false }));
+    setBgEyedropperActive(false);
+    setRestorationBrushActive(false);
+    setSelectedAdjMaskId(id);
+    setAdjustmentBrush((prev) => ({
+      ...prev,
+      active: !(prev.active && prev.maskId === id),
+      maskId: id,
+    }));
+  }, []);
+
+  const handleResetAdjMaskValues = useCallback(
+    (id: string) => {
+      handleUpdateAdjMaskValues(id, { ...DEFAULT_ADJUSTMENT_MASK_VALUES });
+      setTimeout(() => commitHistory(), 20);
+    },
+    [handleUpdateAdjMaskValues, commitHistory]
+  );
+
+  // Local Photo Restoration Handlers
+  const restorationSourceImg = grabCutTargetLayer
+    ? imageCacheRef.current.get(grabCutTargetLayer.imageSrc) ?? originalImageEl
+    : originalImageEl;
+  const restorationSourceWidth = restorationSourceImg?.naturalWidth ?? canvasWidth;
+  const restorationSourceHeight = restorationSourceImg?.naturalHeight ?? canvasHeight;
+
+  const commitRestoredImageSrc = useCallback(
+    async (layerId: string, newDataUrl: string, msg: string, resizeDims?: { w: number; h: number }) => {
+      const loadedImg = await ensureImageLoaded(newDataUrl);
+      const targetLayer = layers.find((l): l is PhotoLayer => l.id === layerId && l.type === 'photo');
+      if (targetLayer?.role === 'main') {
+        setOriginalImageEl(loadedImg);
+      }
+      if (resizeDims && targetLayer?.role === 'main' && activeTemplateId === 'original') {
+        const sc = Math.min(1, 2400 / Math.max(resizeDims.w, resizeDims.h));
+        const nextCw = Math.round(resizeDims.w * sc);
+        const nextCh = Math.round(resizeDims.h * sc);
+        setCanvasWidth(nextCw);
+        setCanvasHeight(nextCh);
+        setLayers((prev) =>
+          prev.map((l) =>
+            l.id === layerId && l.type === 'photo'
+              ? {
+                  ...l,
+                  imageSrc: newDataUrl,
+                  cutoutSrc: undefined,
+                  useCutout: false,
+                  x: nextCw / 2,
+                  y: nextCh / 2,
+                  width: nextCw,
+                  height: nextCh,
+                }
+              : l
+          )
+        );
+      } else {
+        setLayers((prev) =>
+          prev.map((l) =>
+            l.id === layerId && l.type === 'photo'
+              ? { ...l, imageSrc: newDataUrl, cutoutSrc: undefined, useCutout: false }
+              : l
+          )
+        );
+      }
+      setRestorationMaskSrc(null);
+      setRestorationBrushActive(false);
+      setTimeout(() => commitHistory(), 30);
+      showToast(msg);
+    },
+    [ensureImageLoaded, layers, activeTemplateId, commitHistory, showToast]
+  );
+
+  const handleAutoDetectScratches = useCallback(
+    async (sensitivity: number) => {
+      if (!grabCutTargetLayer) return;
+      setRestorationProcessing(true);
+      setRestorationStatus('Analiza morfologiczna rys, pyłków i zagięć...');
+      try {
+        const res = await detectScratchesAndDustMask(grabCutTargetLayer.imageSrc, sensitivity);
+        await ensureImageLoaded(res.maskDataUrl).catch(() => {});
+        setRestorationMaskSrc(res.maskDataUrl);
+        setRestorationStatus(
+          res.affectedPercent > 0
+            ? `Wykryto ${res.affectedPercent}% powierzchni z rysami/plamami. Kliknij „Usuń zaznaczone”.`
+            : 'Nie wykryto wyraźnych rys — możesz zaznaczyć uszkodzenia ręcznie pędzlem.'
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Błąd wykrywania rys.', 'error');
+        setRestorationStatus(null);
+      } finally {
+        setRestorationProcessing(false);
+      }
+    },
+    [grabCutTargetLayer, ensureImageLoaded, showToast]
+  );
+
+  const handleApplyInpaint = useCallback(
+    async (radius: number) => {
+      if (!grabCutTargetLayer || !restorationMaskSrc) return;
+      setRestorationProcessing(true);
+      setRestorationStatus('Rekonstrukcja zaznaczonego obszaru (Inpainting lokalny)...');
+      try {
+        const outUrl = await inpaintImageRegion(
+          grabCutTargetLayer.imageSrc,
+          restorationMaskSrc,
+          radius
+        );
+        await commitRestoredImageSrc(
+          grabCutTargetLayer.id,
+          outUrl,
+          'Zrekonstruowano uszkodzony obszar zdjęcia (Inpainting).'
+        );
+        setRestorationStatus(null);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Błąd rekonstrukcji obrazu.', 'error');
+        setRestorationStatus(null);
+      } finally {
+        setRestorationProcessing(false);
+      }
+    },
+    [grabCutTargetLayer, restorationMaskSrc, commitRestoredImageSrc, showToast]
+  );
+
+  const handleApplySharpen = useCallback(
+    async (strength: number, suppressGrain: number) => {
+      if (!grabCutTargetLayer) return;
+      setRestorationProcessing(true);
+      setRestorationStatus('Wyostrzanie detali z tłumieniem ziarna...');
+      try {
+        const outUrl = await sharpenOldPhoto(
+          grabCutTargetLayer.imageSrc,
+          strength,
+          suppressGrain
+        );
+        await commitRestoredImageSrc(
+          grabCutTargetLayer.id,
+          outUrl,
+          'Poprawiono ostrość archiwalnej fotografii.'
+        );
+        setRestorationStatus(null);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Błąd wyostrzania.', 'error');
+        setRestorationStatus(null);
+      } finally {
+        setRestorationProcessing(false);
+      }
+    },
+    [grabCutTargetLayer, commitRestoredImageSrc, showToast]
+  );
+
+  const handleApplyColorize = useCallback(
+    async (intensity: number) => {
+      if (!grabCutTargetLayer) return;
+      setRestorationProcessing(true);
+      setRestorationStatus('Koloryzacja twarzy, nieba i wskazanych punktów...');
+      try {
+        const outUrl = await colorizeArchivalPhoto({
+          src: grabCutTargetLayer.imageSrc,
+          hints: colorPins,
+          landmarks,
+          intensity,
+        });
+        await commitRestoredImageSrc(
+          grabCutTargetLayer.id,
+          outUrl,
+          'Pokolorowano fotografię lokalnym silnikiem AI.'
+        );
+        setRestorationStatus(null);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Błąd koloryzacji.', 'error');
+        setRestorationStatus(null);
+      } finally {
+        setRestorationProcessing(false);
+      }
+    },
+    [grabCutTargetLayer, colorPins, landmarks, commitRestoredImageSrc, showToast]
+  );
+
+  const handleApplyUpscale = useCallback(
+    async (factor: 2 | 4, crispness: number) => {
+      if (!grabCutTargetLayer) return;
+      setRestorationProcessing(true);
+      setRestorationStatus(`Zwiększanie rozdzielczości ${factor}× (Super-Res)...`);
+      try {
+        const res = await upscaleImageLocal(grabCutTargetLayer.imageSrc, factor, crispness);
+        await commitRestoredImageSrc(
+          grabCutTargetLayer.id,
+          res.dataUrl,
+          `Powiększono zdjęcie ${factor}× do ${res.width}×${res.height} px.`,
+          { w: res.width, h: res.height }
+        );
+        setRestorationStatus(null);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Błąd skalowania.', 'error');
+        setRestorationStatus(null);
+      } finally {
+        setRestorationProcessing(false);
+      }
+    },
+    [grabCutTargetLayer, commitRestoredImageSrc, showToast]
+  );
+
+  // Batch Layer Update (used by Layer Group drag)
+  const handleUpdateLayersBatch = useCallback(
+    (updates: Array<{ id: string; patch: Partial<EditorLayer> }>) => {
+      const map = new Map(updates.map((u) => [u.id, u.patch]));
+      setLayers((prev) =>
+        prev.map((l) => {
+          const p = map.get(l.id);
+          return p ? ({ ...l, ...p } as EditorLayer) : l;
+        })
+      );
+    },
+    []
+  );
+
+  // Layer Grouping & Alignment Handlers
+  const handleCreateLayerGroup = useCallback(
+    (layerIds: string[]) => {
+      if (layerIds.length < 2) return;
+      const newGroup: LayerGroup = {
+        id: makeId('grp'),
+        name: `Grupa ${layerGroups.length + 1}`,
+        collapsed: false,
+        visible: true,
+        locked: false,
+      };
+      setLayerGroups((prev) => [...prev, newGroup]);
+      setLayers((prev) =>
+        prev.map((l) => (layerIds.includes(l.id) ? { ...l, groupId: newGroup.id } : l))
+      );
+      setTimeout(() => commitHistory(), 20);
+      showToast(`Utworzono grupę „${newGroup.name}” (${layerIds.length} warstwy).`);
+    },
+    [layerGroups.length, commitHistory, showToast]
+  );
+
+  const handleUngroupLayers = useCallback(
+    (groupId: string) => {
+      setLayerGroups((prev) => prev.filter((g) => g.id !== groupId));
+      setLayers((prev) =>
+        prev.map((l) => (l.groupId === groupId ? { ...l, groupId: undefined } : l))
+      );
+      setTimeout(() => commitHistory(), 20);
+      showToast('Rozgrupowano warstwy.');
+    },
+    [commitHistory, showToast]
+  );
+
+  const handleToggleGroupCollapse = useCallback((groupId: string) => {
+    setLayerGroups((prev) =>
+      prev.map((g) => (g.id === groupId ? { ...g, collapsed: !g.collapsed } : g))
+    );
+  }, []);
+
+  const handleToggleGroupVisible = useCallback(
+    (groupId: string) => {
+      const grp = layerGroups.find((g) => g.id === groupId);
+      if (!grp) return;
+      const nextVis = !grp.visible;
+      setLayerGroups((prev) =>
+        prev.map((g) => (g.id === groupId ? { ...g, visible: nextVis } : g))
+      );
+      setLayers((prev) =>
+        prev.map((l) => (l.groupId === groupId ? { ...l, visible: nextVis } : l))
+      );
+      setTimeout(() => commitHistory(), 20);
+    },
+    [layerGroups, commitHistory]
+  );
+
+  const handleToggleGroupLock = useCallback((groupId: string) => {
+    const grp = layerGroups.find((g) => g.id === groupId);
+    if (!grp) return;
+    const nextLocked = !grp.locked;
+    setLayerGroups((prev) =>
+      prev.map((g) => (g.id === groupId ? { ...g, locked: nextLocked } : g))
+    );
+    setLayers((prev) =>
+      prev.map((l) => (l.groupId === groupId ? { ...l, locked: nextLocked } : l))
+    );
+  }, [layerGroups]);
+
+  const handleAlignLayer = useCallback(
+    (alignment: 'left' | 'center-h' | 'right' | 'top' | 'center-v' | 'bottom') => {
+      if (!selectedLayerId) return;
+      const layer = layers.find((l) => l.id === selectedLayerId);
+      if (!layer || layer.locked) return;
+      const patch: Partial<EditorLayer> = {};
+      if (alignment === 'left') patch.x = layer.width / 2;
+      else if (alignment === 'center-h') patch.x = canvasWidth / 2;
+      else if (alignment === 'right') patch.x = canvasWidth - layer.width / 2;
+      else if (alignment === 'top') patch.y = layer.height / 2;
+      else if (alignment === 'center-v') patch.y = canvasHeight / 2;
+      else if (alignment === 'bottom') patch.y = canvasHeight - layer.height / 2;
+      handleUpdateLayer(layer.id, patch);
+      setTimeout(() => commitHistory(), 20);
+    },
+    [selectedLayerId, layers, canvasWidth, canvasHeight, handleUpdateLayer, commitHistory]
+  );
+
+  // Brand Kit & Guides & Reusable Composition Templates Handlers
+  const handleAddBrandLogoLayer = useCallback(
+    async (logo: BrandLogoItem) => {
+      try {
+        const img = await ensureImageLoaded(logo.src);
+        const targetW = Math.min(canvasWidth * 0.28, Math.max(120, img.naturalWidth));
+        const targetH = Math.max(
+          48,
+          Math.round((targetW * img.naturalHeight) / Math.max(1, img.naturalWidth))
+        );
+        const layer: PhotoLayer = {
+          id: makeId('logo'),
+          name: `Logo: ${logo.name}`,
+          type: 'photo',
+          role: 'overlay',
+          imageSrc: logo.src,
+          visible: true,
+          locked: false,
+          opacity: 100,
+          blendMode: 'source-over',
+          x: canvasWidth * 0.18,
+          y: canvasHeight * 0.14,
+          width: Math.round(targetW),
+          height: targetH,
+          rotation: 0,
+          applyDevelop: false,
+          applyRetouch: false,
+        };
+        setLayers((prev) => [...prev, layer]);
+        setSelectedLayerId(layer.id);
+        setRightTab('layers');
+        setTimeout(() => commitHistory(), 20);
+        showToast(`Wstawiono logo „${logo.name}” na płótno.`);
+      } catch {
+        showToast('Nie udało się wczytać pliku logo.', 'error');
+      }
+    },
+    [ensureImageLoaded, canvasWidth, canvasHeight, commitHistory, showToast]
+  );
+
+  const handleApplyBrandColor = useCallback(
+    (hex: string, target: 'auto' | 'text' | 'element' | 'background') => {
+      const sel = layers.find((l) => l.id === selectedLayerId);
+      const eff =
+        target === 'auto'
+          ? sel?.type === 'text'
+            ? 'text'
+            : sel?.type === 'element'
+            ? 'element'
+            : 'background'
+          : target;
+      if (eff === 'text' && sel?.type === 'text') {
+        handleUpdateLayer(sel.id, { color: hex, useGradient: false });
+      } else if (eff === 'element' && sel?.type === 'element') {
+        handleUpdateLayer(sel.id, { fill: hex });
+      } else {
+        setBackground((prev) => ({ ...prev, mode: 'solid', visible: true, solidColor: hex }));
+      }
+      setTimeout(() => commitHistory(), 20);
+      showToast(`Zastosowano kolor marki ${hex.toUpperCase()}.`);
+    },
+    [layers, selectedLayerId, handleUpdateLayer, commitHistory, showToast]
+  );
+
+  const handleAddBrandText = useCallback(
+    (role: 'heading' | 'body') => {
+      const baseStyle = BUILTIN_TEXT_TEMPLATES[0].style;
+      const isHeading = role === 'heading';
+      const layer: TextLayer = {
+        id: makeId('txt'),
+        name: isHeading ? `Nagłówek (${brandKit.brandName})` : `Tekst (${brandKit.brandName})`,
+        type: 'text',
+        visible: true,
+        locked: false,
+        opacity: 100,
+        blendMode: 'source-over',
+        x: canvasWidth / 2,
+        y: isHeading ? canvasHeight * 0.25 : canvasHeight * 0.72,
+        width: Math.min(canvasWidth * 0.78, 620),
+        height: isHeading ? 120 : 88,
+        rotation: 0,
+        ...baseStyle,
+        fontFamily: isHeading ? brandKit.headingFont : brandKit.bodyFont,
+        fontSize: isHeading ? 72 : 36,
+        fontWeight: isHeading ? 800 : 500,
+        uppercase: isHeading,
+        color: brandKit.colors[0] ?? '#FFFFFF',
+        useGradient: false,
+        text: isHeading ? brandKit.brandName.toUpperCase() : 'Twój opis lub hasło reklamowe',
+      };
+      setLayers((prev) => [...prev, layer]);
+      setSelectedLayerId(layer.id);
+      setTimeout(() => commitHistory(), 20);
+    },
+    [brandKit, canvasWidth, canvasHeight, commitHistory]
+  );
+
+  const handleSaveCompositionTemplate = useCallback(
+    (name: string) => {
+      const overlayLayers = layers.filter(
+        (l) => l.type !== 'photo' || (l.role !== 'main' && l.role !== 'extracted-bg')
+      );
+      const tpl: CustomCompositionTemplate = {
+        id: makeId('comptpl'),
+        name,
+        canvasWidth,
+        canvasHeight,
+        ratioLabel: activeTemplate.ratioLabel,
+        background: JSON.parse(JSON.stringify(background)),
+        overlayLayers: JSON.parse(JSON.stringify(overlayLayers)),
+        createdAt: Date.now(),
+      };
+      setCustomCompTemplates((prev) => [tpl, ...prev]);
+      showToast(`Zapisano szablon kompozycji „${name}”.`);
+    },
+    [layers, canvasWidth, canvasHeight, activeTemplate.ratioLabel, background, showToast]
+  );
+
+  const handleApplyCompositionTemplate = useCallback(
+    (tpl: CustomCompositionTemplate) => {
+      const nextW = tpl.canvasWidth;
+      const nextH = tpl.canvasHeight;
+      setCanvasWidth(nextW);
+      setCanvasHeight(nextH);
+      setBackground(JSON.parse(JSON.stringify(tpl.background)));
+      const clonedOverlays: EditorLayer[] = JSON.parse(JSON.stringify(tpl.overlayLayers)).map(
+        (l: EditorLayer) => ({ ...l, id: makeId(l.type), groupId: undefined })
+      );
+      setLayers((prev) => {
+        const basePhotos = prev
+          .filter((l) => l.type === 'photo' && (l.role === 'main' || l.role === 'extracted-bg'))
+          .map((l) => {
+            const imgW = originalImageEl?.naturalWidth ?? l.width;
+            const imgH = originalImageEl?.naturalHeight ?? l.height;
+            const s = Math.max(nextW / imgW, nextH / imgH);
+            return {
+              ...l,
+              x: nextW / 2,
+              y: nextH / 2,
+              width: Math.round(imgW * s),
+              height: Math.round(imgH * s),
+            };
+          });
+        return [...basePhotos, ...clonedOverlays];
+      });
+      setLayerGroups([]);
+      setTimeout(() => commitHistory(), 25);
+      showToast(`Zastosowano szablon kompozycji „${tpl.name}”.`);
+    },
+    [originalImageEl, commitHistory, showToast]
+  );
+
+  // Extra photo overlay layer (Restoration repair mask / Anatomical Face Mask / Adjustment Rubylith)
+  const photoOverlayLayer = useMemo<{ layerId: string; canvas: HTMLCanvasElement } | null>(() => {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const _v = imageCacheVersion;
+    if (!grabCutTargetLayer) return null;
+    const srcCanvas = processedPhotoMap.get(grabCutTargetLayer.id);
+    if (!srcCanvas) return null;
+
+    if (leftModule === 'restoration' && restorationMaskSrc) {
+      const maskImg = imageCacheRef.current.get(restorationMaskSrc);
+      if (maskImg && maskImg.naturalWidth > 0) {
+        const ov = document.createElement('canvas');
+        ov.width = srcCanvas.width;
+        ov.height = srcCanvas.height;
+        const octx = ov.getContext('2d')!;
+        octx.globalAlpha = 0.72;
+        octx.drawImage(maskImg, 0, 0, ov.width, ov.height);
+        return { layerId: grabCutTargetLayer.id, canvas: ov };
+      }
+    }
+
+    if (
+      rightTab === 'retouch' &&
+      landmarks.detected &&
+      landmarks.maskPreviewLayer &&
+      landmarks.maskPreviewLayer !== 'none'
+    ) {
+      return {
+        layerId: grabCutTargetLayer.id,
+        canvas: renderAnatomicalMaskPreviewCanvas(srcCanvas, landmarks, landmarks.maskPreviewLayer),
+      };
+    }
+
+    const overlayMask = (lightroom.adjustmentMasks ?? []).find(
+      (m) => m.showOverlay || (adjustmentBrush.active && adjustmentBrush.maskId === m.id && adjustmentBrush.showOverlay)
+    );
+    if (overlayMask) {
+      return {
+        layerId: grabCutTargetLayer.id,
+        canvas: renderAdjustmentMaskRubylithCanvas(
+          overlayMask,
+          srcCanvas.width,
+          srcCanvas.height,
+          imageCacheRef.current
+        ),
+      };
+    }
+
+    return null;
+  }, [
+    imageCacheVersion,
+    grabCutTargetLayer,
+    processedPhotoMap,
+    leftModule,
+    restorationMaskSrc,
+    rightTab,
+    landmarks,
+    lightroom.adjustmentMasks,
+    adjustmentBrush,
+  ]);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#121214] text-[#ECECEF] overflow-hidden">
       {/* Top Studio Header (Strict 3-zone contract) */}
@@ -2420,6 +3308,59 @@ export default function App() {
           onSetAiBackgroundImage={handleSetAiBackgroundImage}
           onOpenAiAsNewProject={handleOpenAiAsNewProject}
           onShowToast={showToast}
+          restorationSourceWidth={restorationSourceWidth}
+          restorationSourceHeight={restorationSourceHeight}
+          restorationToolMode={restorationToolMode}
+          restorationBrushActive={restorationBrushActive}
+          restorationBrushSize={restorationBrushSize}
+          hasRepairMask={Boolean(restorationMaskSrc)}
+          colorPins={colorPins}
+          activePinColor={activePinColor}
+          restorationProcessing={restorationProcessing}
+          restorationStatus={restorationStatus}
+          onChangeRestorationToolMode={(mode) => {
+            setRestorationToolMode(mode);
+            setRestorationBrushActive(false);
+          }}
+          onToggleRestorationBrush={(active) => {
+            setMaskBrush((prev) => ({ ...prev, active: false }));
+            setAdjustmentBrush((prev) => ({ ...prev, active: false }));
+            setBgEyedropperActive(false);
+            setRestorationBrushActive(active);
+          }}
+          onChangeRestorationBrushSize={setRestorationBrushSize}
+          onAutoDetectScratches={handleAutoDetectScratches}
+          onClearRepairMask={() => {
+            setRestorationMaskSrc(null);
+            setRestorationStatus(null);
+          }}
+          onApplyInpaint={handleApplyInpaint}
+          onApplySharpen={handleApplySharpen}
+          onChangeActivePinColor={setActivePinColor}
+          onDeleteColorPin={(id) => setColorPins((prev) => prev.filter((p) => p.id !== id))}
+          onClearColorPins={() => setColorPins([])}
+          onApplyColorize={handleApplyColorize}
+          onApplyUpscale={handleApplyUpscale}
+          activeLightroom={lightroom}
+          activeRetouch={retouch}
+          brandKit={brandKit}
+          customCompTemplates={customCompTemplates}
+          guides={guides}
+          showGuides={showGuides}
+          onUpdateBrandKit={(patch) => setBrandKit((prev) => ({ ...prev, ...patch }))}
+          onAddBrandLogoLayer={handleAddBrandLogoLayer}
+          onApplyBrandColor={handleApplyBrandColor}
+          onAddBrandText={handleAddBrandText}
+          onSaveCompositionTemplate={handleSaveCompositionTemplate}
+          onApplyCompositionTemplate={handleApplyCompositionTemplate}
+          onDeleteCompositionTemplate={(id) =>
+            setCustomCompTemplates((prev) => prev.filter((t) => t.id !== id))
+          }
+          onToggleShowGuides={() => setShowGuides((v) => !v)}
+          onAddGuide={(orientation, position) =>
+            setGuides((prev) => [...prev, { id: makeId('guide'), orientation, position }])
+          }
+          onClearGuides={() => setGuides([])}
         />
 
         {/* Center Real-time Multi-Layer Preview Viewport */}
@@ -2433,6 +3374,7 @@ export default function App() {
           selectedLayerId={selectedLayerId}
           processedPhotoMap={processedPhotoMap}
           photoMaskMap={photoMaskMap}
+          photoOverlayLayer={photoOverlayLayer}
           originalImageEl={originalImageEl}
           beforeAfter={beforeAfter}
           showSafeZones={showSafeZones}
@@ -2452,6 +3394,7 @@ export default function App() {
             else if (target?.type === 'element') setLeftModule('elements');
           }}
           onUpdateLayer={handleUpdateLayer}
+          onUpdateLayersBatch={handleUpdateLayersBatch}
           onUpdateLandmarks={(patch) => setLandmarks((prev) => ({ ...prev, ...patch }))}
           onCommitHistory={commitHistory}
           onUndo={handleUndo}
@@ -2480,6 +3423,35 @@ export default function App() {
           onSelectLight={setSelectedLightId}
           onUpdateLight={handleUpdateStudioLight}
           onLightDragStateChange={setIsDraggingRelight}
+          adjustmentMasks={lightroom.adjustmentMasks ?? []}
+          selectedAdjMaskId={selectedAdjMaskId}
+          adjustmentBrush={adjustmentBrush}
+          onUpdateAdjMask={handleUpdateAdjMask}
+          onUpdateAdjBrush={(patch) => setAdjustmentBrush((prev) => ({ ...prev, ...patch }))}
+          activeLeftModule={leftModule}
+          restorationToolMode={restorationToolMode}
+          restorationBrushActive={restorationBrushActive}
+          restorationBrushSize={restorationBrushSize}
+          restorationMaskSrc={restorationMaskSrc}
+          onCommitRepairMask={(url) => {
+            ensureImageLoaded(url).catch(() => {});
+            setRestorationMaskSrc(url);
+          }}
+          colorPins={colorPins}
+          onAddColorPin={(nx, ny) =>
+            setColorPins((prev) => [
+              ...prev,
+              { id: makeId('pin'), x: nx, y: ny, color: activePinColor, radius: 0.16 },
+            ])
+          }
+          onMoveColorPin={(id, nx, ny) =>
+            setColorPins((prev) => prev.map((p) => (p.id === id ? { ...p, x: nx, y: ny } : p)))
+          }
+          guides={guides}
+          showGuides={showGuides}
+          onUpdateGuide={(id, position) =>
+            setGuides((prev) => prev.map((g) => (g.id === id ? { ...g, position } : g)))
+          }
         />
 
         {/* Right Lightroom / CapCut Face Retouch / Layers Inspector */}
@@ -2523,6 +3495,7 @@ export default function App() {
           onResetLightroom={() => {
             setLightroom(JSON.parse(JSON.stringify(DEFAULT_LIGHTROOM)));
             setSelectedLightId(null);
+            setSelectedAdjMaskId(null);
             setTimeout(() => commitHistory(), 20);
           }}
           onApplyLightroomPreset={handleApplyLightroomPreset}
@@ -2586,6 +3559,24 @@ export default function App() {
           onUpdateLight={handleUpdateStudioLight}
           onDeleteLight={handleDeleteStudioLight}
           onApplyLightPreset={handleApplyStudioLightPreset}
+          selectedAdjMaskId={selectedAdjMaskId}
+          activeAdjBrushMaskId={adjustmentBrush.active ? adjustmentBrush.maskId : null}
+          generatingAdjSource={generatingAdjSource}
+          onSelectAdjMask={setSelectedAdjMaskId}
+          onAddAdjMask={handleAddAdjMask}
+          onUpdateAdjMask={handleUpdateAdjMask}
+          onUpdateAdjMaskValues={handleUpdateAdjMaskValues}
+          onDeleteAdjMask={handleDeleteAdjMask}
+          onTogglePaintAdjMask={handleTogglePaintAdjMask}
+          onResetAdjMaskValues={handleResetAdjMaskValues}
+          onUpdateLandmarks={(patch) => setLandmarks((prev) => ({ ...prev, ...patch }))}
+          layerGroups={layerGroups}
+          onCreateLayerGroup={handleCreateLayerGroup}
+          onUngroupLayers={handleUngroupLayers}
+          onToggleGroupCollapse={handleToggleGroupCollapse}
+          onToggleGroupVisible={handleToggleGroupVisible}
+          onToggleGroupLock={handleToggleGroupLock}
+          onAlignLayer={handleAlignLayer}
         />
       </div>
 
@@ -2607,6 +3598,7 @@ export default function App() {
         defaultFormat={preferences.defaultExportFormat}
         onClose={() => setExportOpen(false)}
         onExport={handleExport}
+        onExportMultiFormat={handleExportMultiFormat}
       />
 
       {/* Local Non-AI OpenCV.js GrabCut Background Removal Modal */}

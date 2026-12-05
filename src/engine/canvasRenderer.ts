@@ -11,6 +11,7 @@ import {
 import { getCanvasFontFamily } from '../data/presets';
 import { applyCapCutFaceRetouch, applyLightroomDevelop } from './imageProcessing';
 import { blendDenoisedImageData } from './denoiseEngine';
+import { applyAdjustmentMasksToImageData } from './adjustmentMasks';
 
 function drawRoundedRectPath(
   ctx: CanvasRenderingContext2D,
@@ -656,7 +657,7 @@ export function drawTextLayer(ctx: CanvasRenderingContext2D, layer: TextLayer) {
   ctx.restore();
 }
 
-// Process a photo image with Denoise + CapCut Retouch + Lightroom Develop
+// Process a photo image with Denoise + CapCut Retouch + Lightroom Develop + Adjustment Masks
 export function buildProcessedPhotoCanvas(
   img: HTMLImageElement,
   lr: LightroomSettings,
@@ -666,7 +667,8 @@ export function buildProcessedPhotoCanvas(
   applyRetouch: boolean,
   maxWorkingDim = 1200,
   cropBox?: { x: number; y: number; w: number; h: number },
-  denoisedSourceCanvas?: HTMLCanvasElement | null
+  denoisedSourceCanvas?: HTMLCanvasElement | null,
+  decodedImages?: Map<string, HTMLImageElement>
 ): HTMLCanvasElement {
   const sx = cropBox ? Math.round(cropBox.x * img.naturalWidth) : 0;
   const sy = cropBox ? Math.round(cropBox.y * img.naturalHeight) : 0;
@@ -685,6 +687,7 @@ export function buildProcessedPhotoCanvas(
 
   const denoiseAmount = lr.denoiseAmount ?? 0;
   const needsDenoiseBlend = Boolean(applyDevelop && denoiseAmount > 0 && denoisedSourceCanvas);
+  const hasAdjMasks = Boolean(applyDevelop && lr.adjustmentMasks && lr.adjustmentMasks.length > 0);
 
   if (needsDenoiseBlend || applyRetouch || applyDevelop) {
     let imgData = ctx.getImageData(0, 0, w, h);
@@ -696,6 +699,13 @@ export function buildProcessedPhotoCanvas(
     }
     if (applyDevelop) {
       imgData = applyLightroomDevelop(imgData, lr);
+    }
+    if (hasAdjMasks && lr.adjustmentMasks) {
+      imgData = applyAdjustmentMasksToImageData(
+        imgData,
+        lr.adjustmentMasks,
+        decodedImages ?? new Map()
+      );
     }
     ctx.putImageData(imgData, 0, 0);
   }
@@ -726,7 +736,8 @@ export function drawPhotoLayer(
   sourceCanvas: HTMLCanvasElement,
   bg: BackgroundSettings,
   maskSource?: CanvasImageSource | null,
-  showMaskOverlay = false
+  showMaskOverlay = false,
+  extraOverlayCanvas?: HTMLCanvasElement | null
 ) {
   let effectiveSource: HTMLCanvasElement = sourceCanvas;
 
@@ -803,6 +814,15 @@ export function drawPhotoLayer(
     ctx.drawImage(ov, -layer.width / 2, -layer.height / 2, layer.width, layer.height);
   }
 
+  // Optional extra preview overlay (adjustment mask Rubylith, anatomical face mask, restoration brush)
+  if (extraOverlayCanvas) {
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(extraOverlayCanvas, -layer.width / 2, -layer.height / 2, layer.width, layer.height);
+  }
+
   ctx.restore();
 }
 
@@ -817,6 +837,7 @@ export function renderCompositionToCanvas(params: {
   photoMaskMap?: Map<string, CanvasImageSource>;
   liveMaskOverride?: { layerId: string; canvas: HTMLCanvasElement } | null;
   maskOverlayLayerId?: string | null;
+  photoOverlayLayer?: { layerId: string; canvas: HTMLCanvasElement } | null;
   forExport?: boolean;
 }) {
   const {
@@ -830,6 +851,7 @@ export function renderCompositionToCanvas(params: {
     photoMaskMap,
     liveMaskOverride,
     maskOverlayLayerId,
+    photoOverlayLayer,
     forExport = false,
   } = params;
   if (targetCanvas.width !== width || targetCanvas.height !== height) {
@@ -852,7 +874,11 @@ export function renderCompositionToCanvas(params: {
             ? liveMaskOverride.canvas
             : photoMaskMap?.get(layer.id) ?? null;
         const showOverlay = !forExport && maskOverlayLayerId === layer.id;
-        drawPhotoLayer(ctx, layer, srcCanvas, background, maskSource, showOverlay);
+        const extraOverlay =
+          !forExport && photoOverlayLayer && photoOverlayLayer.layerId === layer.id
+            ? photoOverlayLayer.canvas
+            : null;
+        drawPhotoLayer(ctx, layer, srcCanvas, background, maskSource, showOverlay, extraOverlay);
       }
     } else if (layer.type === 'element') {
       drawElementLayer(ctx, layer);

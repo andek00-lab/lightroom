@@ -1,10 +1,15 @@
 import {
   FaceLandmarks,
+  FaceMeshPerson,
   FaceRetouchSettings,
   HistogramData,
   LightroomSettings,
   ToneCurvePoint,
 } from '../types/editor';
+import {
+  buildAnatomicalMasksForPerson,
+  getEffectiveFacePersons,
+} from './faceMeshEngine';
 
 function clamp(v: number, min = 0, max = 255): number {
   return v < min ? min : v > max ? max : v;
@@ -155,6 +160,7 @@ function hasAnyRetouch(rt: FaceRetouchSettings): boolean {
     rt.lipPlump > 0 ||
     rt.eyeBrighten > 0 ||
     rt.teethWhiten > 0 ||
+    (rt.hairShine ?? 0) > 0 ||
     rt.lipstick > 0 ||
     rt.blush > 0 ||
     rt.contour > 0 ||
@@ -295,36 +301,31 @@ function sampleBilinear(
   out[3] = src[i00 + 3] * w00 + src[i10 + 3] * w10 + src[i01 + 3] * w01 + src[i11 + 3] * w11;
 }
 
-// Apply CapCut-style real-time Face Retouch strictly on face & skin regions
-export function applyCapCutFaceRetouch(
+// Apply CapCut-style real-time Face Retouch strictly on anatomical face, skin, lips, eyes & hair masks across all enabled people
+function applySinglePersonRetouch(
   imageData: ImageData,
-  retouch: FaceRetouchSettings,
-  landmarks: FaceLandmarks
-): ImageData {
-  if (!hasAnyRetouch(retouch) || !landmarks.detected) {
-    return imageData;
-  }
+  person: FaceMeshPerson,
+  retouch: FaceRetouchSettings
+): void {
+  if (!hasAnyRetouch(retouch)) return;
 
-  const { width: w, height: h } = imageData;
-  let data = imageData.data;
-
-  // Convert normalized landmarks to pixel coordinates
-  const fcx = landmarks.faceCenterX * w;
-  const fcy = landmarks.faceCenterY * h;
-  const frx = Math.max(12, landmarks.faceRadiusX * w);
-  const fry = Math.max(12, landmarks.faceRadiusY * h);
-  const lex = landmarks.leftEyeX * w;
-  const ley = landmarks.leftEyeY * h;
-  const rex = landmarks.rightEyeX * w;
-  const rey = landmarks.rightEyeY * h;
-  const er = Math.max(6, landmarks.eyeRadius * w);
-  const nx = landmarks.noseX * w;
-  const ny = landmarks.noseY * h;
-  const mx = landmarks.mouthX * w;
-  const my = landmarks.mouthY * h;
-  const mw = Math.max(12, landmarks.mouthWidth * w);
-  const mh = Math.max(6, landmarks.mouthHeight * h);
-  const chinY = landmarks.chinY * h;
+  const { width: w, height: h, data } = imageData;
+  const fcx = person.faceCenterX * w;
+  const fcy = person.faceCenterY * h;
+  const frx = Math.max(12, person.faceRadiusX * w);
+  const fry = Math.max(12, person.faceRadiusY * h);
+  const lex = person.leftEyeX * w;
+  const ley = person.leftEyeY * h;
+  const rex = person.rightEyeX * w;
+  const rey = person.rightEyeY * h;
+  const er = Math.max(6, person.eyeRadius * w);
+  const nx = person.noseX * w;
+  const ny = person.noseY * h;
+  const mx = person.mouthX * w;
+  const my = person.mouthY * h;
+  const mw = Math.max(12, person.mouthWidth * w);
+  const mh = Math.max(6, person.mouthHeight * h);
+  const chinY = person.chinY * h;
 
   // STEP 1: CapCut Face Reshape (inverse-mapped smooth local displacement warps)
   const needsWarp =
@@ -344,7 +345,6 @@ export function applyCapCutFaceRetouch(
     const noseStr = (retouch.noseSlim / 100) * 0.18;
     const lipStr = (retouch.lipPlump / 100) * 0.22;
 
-    // Limit warp bounding box to around the face for blazing 60fps performance
     const minX = Math.max(0, Math.floor(fcx - frx * 1.65));
     const maxX = Math.min(w - 1, Math.ceil(fcx + frx * 1.65));
     const minY = Math.max(0, Math.floor(fcy - fry * 1.55));
@@ -360,7 +360,6 @@ export function applyCapCutFaceRetouch(
         let sx = x;
         let sy = y;
 
-        // Jawline / Cheek Slimming (pinch horizontally toward face centerline in lower 60% of face)
         if (slimStr > 0 && y > ley && y < chinY + fry * 0.25) {
           const dx = x - fcx;
           const dy = (y - (fcy + fry * 0.22)) / (fry * 0.95);
@@ -372,7 +371,6 @@ export function applyCapCutFaceRetouch(
           }
         }
 
-        // V-Line Chin taper
         if (vLineStr > 0 && y > my && y < chinY + fry * 0.3) {
           const dx = x - fcx;
           const dy = (y - chinY) / (fry * 0.55);
@@ -385,7 +383,6 @@ export function applyCapCutFaceRetouch(
           }
         }
 
-        // Eye Enlarge (left & right eyes)
         if (eyeStr > 0) {
           const dlx = x - lex;
           const dly = y - ley;
@@ -406,7 +403,6 @@ export function applyCapCutFaceRetouch(
           }
         }
 
-        // Nose Slimming
         if (noseStr > 0) {
           const dnx = x - nx;
           const dny = y - ny;
@@ -417,7 +413,6 @@ export function applyCapCutFaceRetouch(
           }
         }
 
-        // Lip Plumping
         if (lipStr > 0) {
           const dmx = (x - mx) / lipWarpRx;
           const dmy = (y - my) / lipWarpRy;
@@ -440,22 +435,26 @@ export function applyCapCutFaceRetouch(
     }
   }
 
-  // STEP 2: Surface / Frequency-Separation Smoothing Buffer (for Smooth + Blemish)
+  // STEP 2: Surface / Frequency-Separation Smoothing Buffer
   const smoothAmt = retouch.smooth / 100;
   const blemishAmt = retouch.blemish / 100;
   let blurred: Uint8ClampedArray | null = null;
   if (smoothAmt > 0 || blemishAmt > 0) {
-    const blurRadius = Math.max(2, Math.round((frx * 0.09) * (0.5 + smoothAmt * 0.8)));
+    const blurRadius = Math.max(2, Math.round(frx * 0.09 * (0.5 + smoothAmt * 0.8)));
     blurred = boxBlurRGBA(data, w, h, blurRadius);
   }
 
-  // STEP 3: Pixel-level Skin, Under-Eye, Teeth, Eye Brighten & Makeup pass
+  // STEP 3: Anatomical Masks (Skin, Lips, Eyes, Hair) derived from dense mesh
+  const { bounds, masks } = buildAnatomicalMasksForPerson(data, w, h, person);
+  const bw = bounds.maxX - bounds.minX + 1;
+
   const brightenAmt = retouch.brighten / 100;
   const evenToneAmt = retouch.evenTone / 100;
   const darkCirclesAmt = retouch.darkCircles / 100;
   const matteAmt = retouch.matte / 100;
   const eyeBrightenAmt = retouch.eyeBrighten / 100;
   const teethAmt = retouch.teethWhiten / 100;
+  const hairShineAmt = (retouch.hairShine ?? 0) / 100;
   const lipAmt = retouch.lipstick / 100;
   const blushAmt = retouch.blush / 100;
   const contourAmt = retouch.contour / 100;
@@ -464,63 +463,40 @@ export function applyCapCutFaceRetouch(
   const [lipR, lipG, lipB] = hexToRgb(retouch.lipstickColor);
   const [blushR, blushG, blushB] = hexToRgb(retouch.blushColor);
 
-  // Extended skin bounding box (face + neck)
-  const minX = Math.max(0, Math.floor(fcx - frx * 1.45));
-  const maxX = Math.min(w - 1, Math.ceil(fcx + frx * 1.45));
-  const minY = Math.max(0, Math.floor(fcy - fry * 1.35));
-  const maxY = Math.min(h - 1, Math.ceil(chinY + fry * 0.85));
-
-  for (let y = minY; y <= maxY; y++) {
-    for (let x = minX; x <= maxX; x++) {
+  for (let y = bounds.minY; y <= bounds.maxY; y++) {
+    const mRow = (y - bounds.minY) * bw;
+    for (let x = bounds.minX; x <= bounds.maxX; x++) {
       const idx = (y * w + x) * 4;
       if (data[idx + 3] < 10) continue;
+
+      const mIdx = mRow + (x - bounds.minX);
+      const skinMask = masks.skin[mIdx];
+      const lipsM = masks.lips[mIdx];
+      const eyesM = masks.eyes[mIdx];
+      const hairM = masks.hair[mIdx];
 
       let r = data[idx];
       let g = data[idx + 1];
       let b = data[idx + 2];
 
-      // Core spatial masks
-      const faceArea = Math.max(
-        ellipseMask(x, y, fcx, fcy, frx * 1.18, fry * 1.22, 0.42),
-        // Neck skin continuation below chin
-        ellipseMask(x, y, fcx, chinY + fry * 0.35, frx * 0.65, fry * 0.55, 0.5) * 0.78
-      );
-      if (faceArea <= 0.005) continue;
-
-      const leftEyeM = ellipseMask(x, y, lex, ley, er * 1.35, er * 0.85, 0.45);
-      const rightEyeM = ellipseMask(x, y, rex, rey, er * 1.35, er * 0.85, 0.45);
-      const eyesM = Math.max(leftEyeM, rightEyeM);
-      const mouthM = ellipseMask(x, y, mx, my, mw * 0.62, mh * 0.72, 0.42);
-      const leftBrowM = ellipseMask(x, y, lex, ley - er * 1.15, er * 1.55, er * 0.45, 0.5);
-      const rightBrowM = ellipseMask(x, y, rex, rey - er * 1.15, er * 1.55, er * 0.45, 0.5);
-      const browsM = Math.max(leftBrowM, rightBrowM);
-
-      const skinProb = skinProbability(r, g, b);
-      // Exclude sharp facial features (eyes, mouth, eyebrows) from skin blur
-      const featureGuard = clamp01(1 - Math.max(eyesM * 1.2, mouthM * 1.15, browsM * 0.9));
-      const skinMask = faceArea * skinProb * featureGuard;
-
-      // 1) Surface / Edge-Preserving Skin Smoothing + Blemish Softening
+      // 1) Skin Smoothing & Blemish Softening bounded by anatomical skinMask
       if (blurred && skinMask > 0.01 && (smoothAmt > 0 || blemishAmt > 0)) {
         const br = blurred[idx];
         const bg = blurred[idx + 1];
         const bb = blurred[idx + 2];
         const diff = (Math.abs(r - br) + Math.abs(g - bg) + Math.abs(b - bb)) / 3;
 
-        // Edge-preserving bilateral weight (keeps fine texture & sharp boundaries)
         const edgePreserve = Math.exp(-(diff * diff) / (2 * 26 * 26));
         const mix = clamp01(smoothAmt * 0.78 * skinMask * edgePreserve);
         if (mix > 0) {
-          // Retain 15% natural micro-texture so skin looks editorial, not plastic wax
           const naturalMix = mix * 0.85;
           r = r * (1 - naturalMix) + br * naturalMix;
           g = g * (1 - naturalMix) + bg * naturalMix;
           b = b * (1 - naturalMix) + bb * naturalMix;
         }
 
-        // Blemish & Redness Reduction (targets localized red/dark spots on skin)
         if (blemishAmt > 0) {
-          const redness = Math.max(0, (r - g) - (br - bg));
+          const redness = Math.max(0, r - g - (br - bg));
           const darkness = Math.max(0, (br + bg + bb) / 3 - (r + g + b) / 3);
           const spotScore = clamp01((redness * 0.08 + darkness * 0.05) * blemishAmt * skinMask);
           if (spotScore > 0.01) {
@@ -540,7 +516,6 @@ export function applyCapCutFaceRetouch(
           b += lift * 0.95;
         }
         if (evenToneAmt > 0) {
-          // Pull excessive red/yellow casts slightly toward balanced warm neutral skin
           const lum = 0.299 * r + 0.587 * g + 0.114 * b;
           const targetR = lum * 1.12;
           const targetG = lum * 0.96;
@@ -556,16 +531,16 @@ export function applyCapCutFaceRetouch(
       if (darkCirclesAmt > 0) {
         const leftUnder = ellipseMask(x, y, lex, ley + er * 1.08, er * 1.35, er * 0.65, 0.55);
         const rightUnder = ellipseMask(x, y, rex, rey + er * 1.08, er * 1.35, er * 0.65, 0.55);
-        const underM = Math.max(leftUnder, rightUnder) * skinProb;
+        const underM = Math.max(leftUnder, rightUnder) * skinProbability(r, g, b);
         if (underM > 0.01) {
           const lift = darkCirclesAmt * 28 * underM;
           r += lift * 1.06;
           g += lift * 1.02;
-          b += lift * 0.88; // gently cancels cool purple/blue under-eye shadow
+          b += lift * 0.88;
         }
       }
 
-      // 4) Matte T-Zone (Specular shine dampening on forehead & nose bridge)
+      // 4) Matte T-Zone
       if (matteAmt > 0 && skinMask > 0.01) {
         const foreheadM = ellipseMask(x, y, fcx, ley - er * 2.1, frx * 0.65, fry * 0.34, 0.55);
         const noseBridgeM = ellipseMask(x, y, nx, (ley + ny) * 0.52, frx * 0.22, fry * 0.32, 0.55);
@@ -579,10 +554,9 @@ export function applyCapCutFaceRetouch(
         }
       }
 
-      // 5) Eye Brightening & Crisp Catchlight
+      // 5) Eye Brightening & Crisp Catchlight (anatomical eyes mask)
       if (eyeBrightenAmt > 0 && eyesM > 0.02) {
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        // Boost whites/catchlights and slightly deepen dark iris contrast
         const contrastBoost = (lum - 110) * (eyeBrightenAmt * 0.28 * eyesM);
         const lift = eyeBrightenAmt * 16 * eyesM;
         r += lift + contrastBoost;
@@ -590,39 +564,53 @@ export function applyCapCutFaceRetouch(
         b += lift * 1.06 + contrastBoost;
       }
 
-      // 6) Teeth Whitening (strictly inside mouth zone on bright warm/yellow teeth pixels)
-      if (teethAmt > 0 && mouthM > 0.05) {
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        const warmth = (r + g) * 0.5 - b;
-        if (lum > 115 && warmth > 5 && r - g < 48) {
-          const teethW = clamp01((lum - 115) / 55) * mouthM * teethAmt;
-          const neutral = Math.min(252, lum + 24 * teethW);
-          r = r * (1 - teethW * 0.7) + neutral * (teethW * 0.7);
-          g = g * (1 - teethW * 0.72) + neutral * (teethW * 0.72);
-          b = b * (1 - teethW * 0.85) + Math.min(255, neutral + 6) * (teethW * 0.85);
+      // 6) Teeth Whitening inside mouth contour
+      if (teethAmt > 0) {
+        const mouthRegion = ellipseMask(x, y, mx, my, mw * 0.56, mh * 0.68, 0.45);
+        if (mouthRegion > 0.04) {
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          const warmth = (r + g) * 0.5 - b;
+          if (lum > 115 && warmth > 5 && r - g < 48) {
+            const teethW = clamp01((lum - 115) / 55) * mouthRegion * teethAmt;
+            const neutral = Math.min(252, lum + 24 * teethW);
+            r = r * (1 - teethW * 0.7) + neutral * (teethW * 0.7);
+            g = g * (1 - teethW * 0.72) + neutral * (teethW * 0.72);
+            b = b * (1 - teethW * 0.85) + Math.min(255, neutral + 6) * (teethW * 0.85);
+          }
         }
       }
 
-      // 7) CapCut Makeup: Lipstick (targets reddish/pinkish lip pixels, excludes white teeth)
-      if (lipAmt > 0 && mouthM > 0.04) {
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        const isLipPixel = clamp01(((r - g) - 10) / 28) * clamp01((215 - lum) / 70);
-        const lMix = mouthM * isLipPixel * lipAmt * 0.58;
-        if (lMix > 0.01) {
-          // Multiply + Soft Tint blend for natural lip texture preservation
-          const tintR = (r * lipR) / 255 * 0.45 + lipR * 0.55;
-          const tintG = (g * lipG) / 255 * 0.45 + lipG * 0.55;
-          const tintB = (b * lipB) / 255 * 0.45 + lipB * 0.55;
-          r = r * (1 - lMix) + tintR * lMix;
-          g = g * (1 - lMix) + tintG * lMix;
-          b = b * (1 - lMix) + tintB * lMix;
-        }
+      // 7) Lipstick using dense anatomical lipsMask
+      if (lipAmt > 0 && lipsM > 0.03) {
+        const lMix = lipsM * lipAmt * 0.62;
+        const tintR = ((r * lipR) / 255) * 0.45 + lipR * 0.55;
+        const tintG = ((g * lipG) / 255) * 0.45 + lipG * 0.55;
+        const tintB = ((b * lipB) / 255) * 0.45 + lipB * 0.55;
+        r = r * (1 - lMix) + tintR * lMix;
+        g = g * (1 - lMix) + tintG * lMix;
+        b = b * (1 - lMix) + tintB * lMix;
       }
 
-      // 8) CapCut Makeup: Cheek Blush
+      // 8) Cheek Blush
       if (blushAmt > 0 && skinMask > 0.02) {
-        const leftCheek = ellipseMask(x, y, fcx - frx * 0.52, (ley + ny) * 0.55 + er * 0.65, frx * 0.34, fry * 0.22, 0.7);
-        const rightCheek = ellipseMask(x, y, fcx + frx * 0.52, (rey + ny) * 0.55 + er * 0.65, frx * 0.34, fry * 0.22, 0.7);
+        const leftCheek = ellipseMask(
+          x,
+          y,
+          fcx - frx * 0.52,
+          (ley + ny) * 0.55 + er * 0.65,
+          frx * 0.34,
+          fry * 0.22,
+          0.7
+        );
+        const rightCheek = ellipseMask(
+          x,
+          y,
+          fcx + frx * 0.52,
+          (rey + ny) * 0.55 + er * 0.65,
+          frx * 0.34,
+          fry * 0.22,
+          0.7
+        );
         const blushM = Math.max(leftCheek, rightCheek) * skinMask * blushAmt * 0.34;
         if (blushM > 0.005) {
           r = r * (1 - blushM) + blushR * blushM;
@@ -631,7 +619,7 @@ export function applyCapCutFaceRetouch(
         }
       }
 
-      // 9) CapCut Makeup: Contouring (sculpts cheekbones & jawline shadow)
+      // 9) Contouring
       if (contourAmt > 0 && skinMask > 0.02) {
         const leftJaw = ellipseMask(x, y, fcx - frx * 0.78, my - mh * 0.4, frx * 0.28, fry * 0.36, 0.65);
         const rightJaw = ellipseMask(x, y, fcx + frx * 0.78, my - mh * 0.4, frx * 0.28, fry * 0.36, 0.65);
@@ -643,21 +631,57 @@ export function applyCapCutFaceRetouch(
         }
       }
 
-      // 10) CapCut Makeup: Eyebrows Enhancement
-      if (browsAmt > 0 && browsM > 0.05) {
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        if (lum < 145) {
-          const bFactor = 1 - browsAmt * 0.32 * browsM * clamp01((145 - lum) / 70);
-          r *= bFactor;
-          g *= bFactor;
-          b *= bFactor;
+      // 10) Eyebrows Enhancement
+      if (browsAmt > 0) {
+        const leftBrowM = ellipseMask(x, y, lex, ley - er * 1.15, er * 1.55, er * 0.45, 0.5);
+        const rightBrowM = ellipseMask(x, y, rex, rey - er * 1.15, er * 1.55, er * 0.45, 0.5);
+        const browsM = Math.max(leftBrowM, rightBrowM);
+        if (browsM > 0.05) {
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          if (lum < 145) {
+            const bFactor = 1 - browsAmt * 0.32 * browsM * clamp01((145 - lum) / 70);
+            r *= bFactor;
+            g *= bFactor;
+            b *= bFactor;
+          }
         }
+      }
+
+      // 11) Hair Shine & Depth Enhancement (anatomical hairMask)
+      if (hairShineAmt > 0 && hairM > 0.04) {
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        // S-curve contrast on hair strands to bring out natural shine without washing blacks
+        const contrastDelta = (lum - 92) * (0.28 * hairShineAmt * hairM);
+        const highlightLift = lum > 110 ? ((lum - 110) / 145) * 22 * hairShineAmt * hairM : 0;
+        r += contrastDelta + highlightLift;
+        g += contrastDelta + highlightLift;
+        b += contrastDelta + highlightLift;
       }
 
       data[idx] = clamp(r);
       data[idx + 1] = clamp(g);
       data[idx + 2] = clamp(b);
     }
+  }
+}
+
+export function applyCapCutFaceRetouch(
+  imageData: ImageData,
+  retouch: FaceRetouchSettings,
+  landmarks: FaceLandmarks
+): ImageData {
+  if (!landmarks.detected) {
+    return imageData;
+  }
+
+  const aspect = imageData.width / Math.max(1, imageData.height);
+  const persons = getEffectiveFacePersons(landmarks, aspect).filter((p) => p.enabled);
+
+  for (const person of persons) {
+    const personRetouch: FaceRetouchSettings = person.retouchOverrides
+      ? { ...retouch, ...person.retouchOverrides }
+      : retouch;
+    applySinglePersonRetouch(imageData, person, personRetouch);
   }
 
   return imageData;
