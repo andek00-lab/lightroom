@@ -1,6 +1,10 @@
 import {
   McpBridgeCommandRequest,
   McpBridgeCommandResponse,
+  McpClientConfigSnippet,
+  McpDiagnosticsResult,
+  McpManagedServerStatus,
+  McpTransportMode,
 } from '../shared/mcpContract';
 import { CommandExecutionError, LuminaCommandEngine } from './commandEngine';
 
@@ -10,7 +14,34 @@ export interface McpBridgeRuntimeStatus {
   boundPort: number;
   host: string;
   discoveryPath: string;
+  discoveryFileExists: boolean;
+  aclVerified: boolean;
   bridgeUrl: string;
+}
+
+export interface DesktopMcpBridgeApi {
+  getUiToken: () => Promise<string>;
+  getServerStatus: () => Promise<McpManagedServerStatus>;
+  startServer: (options?: { transport?: McpTransportMode }) => Promise<McpManagedServerStatus>;
+  stopServer: () => Promise<McpManagedServerStatus>;
+  testConnection: () => Promise<McpDiagnosticsResult>;
+  getClientConfig: (options?: { transport?: McpTransportMode }) => Promise<McpClientConfigSnippet>;
+  onStatusChanged: (callback: (status: McpManagedServerStatus) => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    photoclipDesktop?: {
+      platform: string;
+      isDesktop: boolean;
+      mcp?: DesktopMcpBridgeApi;
+    };
+  }
+}
+
+export function getDesktopMcpApi(): DesktopMcpBridgeApi | null {
+  if (typeof window === 'undefined') return null;
+  return window.photoclipDesktop?.mcp ?? null;
 }
 
 export class McpBridgeClient {
@@ -19,6 +50,8 @@ export class McpBridgeClient {
   private readonly engine: LuminaCommandEngine;
   private readonly inFlightControllers = new Map<string, AbortController>();
   private readonly onStatusChange?: (status: McpBridgeRuntimeStatus) => void;
+  private uiToken: string | null = null;
+  private uiTokenPromise: Promise<string | null> | null = null;
 
   constructor(
     engine: LuminaCommandEngine,
@@ -29,19 +62,62 @@ export class McpBridgeClient {
     this.clientId = `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   }
 
+  private async ensureUiToken(): Promise<string | null> {
+    if (this.uiToken) return this.uiToken;
+    if (this.uiTokenPromise) return this.uiTokenPromise;
+
+    this.uiTokenPromise = (async () => {
+      try {
+        const desktopApi = getDesktopMcpApi();
+        if (desktopApi) {
+          const token = await desktopApi.getUiToken();
+          if (token) {
+            this.uiToken = token;
+            return token;
+          }
+        }
+        const res = await fetch('/api/mcp/ui/session', {
+          headers: { 'X-Lumina-UI': '1' },
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { uiToken?: string };
+        if (data.uiToken) {
+          this.uiToken = data.uiToken;
+          return data.uiToken;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        this.uiTokenPromise = null;
+      }
+    })();
+
+    return this.uiTokenPromise;
+  }
+
+  private async uiFetch(url: string, init: RequestInit = {}): Promise<Response | null> {
+    const token = await this.ensureUiToken();
+    if (!token) return null;
+    const headers = new Headers(init.headers);
+    headers.set('X-Lumina-UI', '1');
+    headers.set('Authorization', `Bearer ${token}`);
+    return fetch(url, { ...init, headers });
+  }
+
   async syncEnabled(enabled: boolean): Promise<McpBridgeRuntimeStatus | null> {
     try {
-      const res = await fetch('/api/mcp/ui/config', {
+      const res = await this.uiFetch('/api/mcp/ui/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
       });
-      if (!res.ok) return null;
+      if (!res || !res.ok) return null;
       const status = (await res.json()) as McpBridgeRuntimeStatus;
       this.onStatusChange?.(status);
 
       if (enabled) {
-        this.connectStream();
+        await this.connectStream();
       } else {
         this.disconnectStream();
       }
@@ -53,8 +129,8 @@ export class McpBridgeClient {
 
   async refreshStatus(): Promise<McpBridgeRuntimeStatus | null> {
     try {
-      const res = await fetch('/api/mcp/ui/status');
-      if (!res.ok) return null;
+      const res = await this.uiFetch('/api/mcp/ui/status');
+      if (!res || !res.ok) return null;
       const status = (await res.json()) as McpBridgeRuntimeStatus;
       this.onStatusChange?.(status);
       return status;
@@ -63,9 +139,26 @@ export class McpBridgeClient {
     }
   }
 
-  connectStream(): void {
+  async runWebDiagnostics(): Promise<McpDiagnosticsResult | null> {
+    try {
+      const res = await this.uiFetch('/api/mcp/ui/diagnostics', {
+        method: 'POST',
+      });
+      if (!res) return null;
+      return (await res.json()) as McpDiagnosticsResult;
+    } catch {
+      return null;
+    }
+  }
+
+  async connectStream(): Promise<void> {
     if (this.eventSource) return;
-    const es = new EventSource(`/api/mcp/ui/stream?clientId=${encodeURIComponent(this.clientId)}`);
+    const token = await this.ensureUiToken();
+    if (!token || this.eventSource) return;
+
+    const es = new EventSource(
+      `/api/mcp/ui/stream?clientId=${encodeURIComponent(this.clientId)}&token=${encodeURIComponent(token)}`
+    );
     this.eventSource = es;
 
     es.onmessage = (evt) => {
@@ -76,7 +169,7 @@ export class McpBridgeClient {
           | { type: 'cancel'; requestId: string };
 
         if (msg.type === 'connected') {
-          this.refreshStatus();
+          void this.refreshStatus();
           return;
         }
         if (msg.type === 'cancel') {
@@ -152,7 +245,7 @@ export class McpBridgeClient {
     }
 
     try {
-      await fetch('/api/mcp/ui/result', {
+      await this.uiFetch('/api/mcp/ui/result', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(response),

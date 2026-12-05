@@ -118,8 +118,13 @@ async function main() {
   process.env.PHOTOCLIP_MCP_DISCOVERY_PATH = discoveryPath;
 
   const { startServer } = await import("../server");
-  const { port, server: httpServer } = await startServer(0);
+  const { port, server: httpServer, uiToken } = await startServer(0);
   const baseUrl = `http://127.0.0.1:${port}`;
+  const uiHeaders = {
+    "Content-Type": "application/json",
+    "X-Lumina-UI": "1",
+    Authorization: `Bearer ${uiToken}`,
+  };
 
   // Real Editor State + History Stack
   const projectId = "proj-test-real-01";
@@ -236,13 +241,33 @@ async function main() {
     computeHistogramFromCanvas: () => computeSyntheticHistogramFromExposure(lightroom.exposure),
   });
 
+  // Verify /api/mcp/ui/* rejects unauthenticated or cross-origin callers before connecting
+  const unauthUiConfig = await fetch(`${baseUrl}/api/mcp/ui/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: true }),
+  });
+  assert.ok(unauthUiConfig.status === 401 || unauthUiConfig.status === 403);
+
+  const crossOriginUiStatus = await fetch(`${baseUrl}/api/mcp/ui/status`, {
+    headers: { ...uiHeaders, Origin: "https://evil.example" },
+  });
+  assert.equal(crossOriginUiStatus.status, 403);
+
+  const unauthStream = await fetch(`${baseUrl}/api/mcp/ui/stream?clientId=bad`);
+  assert.equal(unauthStream.status, 401);
+
   // Connect a real SSE listener like McpBridgeClient in React UI
   const sseAbort = new AbortController();
   const sseReady = new Promise<void>((resolveReady) => {
     void (async () => {
-      const resp = await fetch(`${baseUrl}/api/mcp/ui/stream?clientId=test-ui`, {
-        signal: sseAbort.signal,
-      });
+      const resp = await fetch(
+        `${baseUrl}/api/mcp/ui/stream?clientId=test-ui&token=${encodeURIComponent(uiToken)}`,
+        {
+          signal: sseAbort.signal,
+        }
+      );
+      assert.equal(resp.status, 200);
       const reader = resp.body!.getReader();
       const dec = new TextDecoder();
       let buf = "";
@@ -286,7 +311,7 @@ async function main() {
               }
               await fetch(`${baseUrl}/api/mcp/ui/result`, {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: uiHeaders,
                 body: JSON.stringify(out),
               });
             }
@@ -306,11 +331,14 @@ async function main() {
     assert.equal(fs.existsSync(discoveryPath), false);
 
     // Enable MCP in Settings + pre-approve project + enable preview consent for initial flow
-    await fetch(`${baseUrl}/api/mcp/ui/config`, {
+    const enableResp = await fetch(`${baseUrl}/api/mcp/ui/config`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: uiHeaders,
       body: JSON.stringify({ enabled: true }),
     });
+    assert.equal(enableResp.status, 200);
+    const enableJson = (await enableResp.json()) as { aclVerified?: boolean };
+    assert.equal(enableJson.aclVerified, true);
     mcpSettings = {
       ...mcpSettings,
       enabled: true,
@@ -320,11 +348,12 @@ async function main() {
     };
     assert.equal(fs.existsSync(discoveryPath), true);
 
-    // TEST 1: Połączenie klienta MCP z Luminą (real stdio transport spawning dist-electron/lumina-mcp-server.mjs)
+    // TEST 1: Połączenie klienta MCP z Luminą (real standalone stdio server executed from isolated tmpDir without node_modules)
     const connectClient = async () => {
       const transport = new StdioClientTransport({
         command: process.execPath,
         args: [path.resolve("dist-electron/lumina-mcp-server.mjs")],
+        cwd: tmpDir,
         env: {
           ...process.env,
           PHOTOCLIP_MCP_DISCOVERY_PATH: discoveryPath,
@@ -502,11 +531,12 @@ async function main() {
 
     // TEST 9: Działanie edytora przy wyłączonym MCP
     mcpSettings = { ...mcpSettings, enabled: false };
-    await fetch(`${baseUrl}/api/mcp/ui/config`, {
+    const disableResp = await fetch(`${baseUrl}/api/mcp/ui/config`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: uiHeaders,
       body: JSON.stringify({ enabled: false }),
     });
+    assert.equal(disableResp.status, 200);
     assert.equal(fs.existsSync(discoveryPath), false);
 
     // Local UI commands still work normally while MCP is disabled
@@ -530,23 +560,26 @@ async function main() {
     await client.close();
     await transport.close();
 
-    // TEST 10 (bonus transport verification): Streamable HTTP on 127.0.0.1
+    // TEST 10 (bonus transport + auth verification): Streamable HTTP on 127.0.0.1 with Bearer auth
     await fetch(`${baseUrl}/api/mcp/ui/config`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: uiHeaders,
       body: JSON.stringify({ enabled: true }),
     });
     mcpSettings = { ...mcpSettings, enabled: true };
 
     const httpPort = port + 10;
+    const httpAuthToken = "test-lumina-http-token-1234567890abcdef";
     const mcpHttpProc = spawn(
       process.execPath,
       [path.resolve("dist-electron/lumina-mcp-server.mjs"), "--http"],
       {
+        cwd: tmpDir,
         env: {
           ...process.env,
           PHOTOCLIP_MCP_DISCOVERY_PATH: discoveryPath,
           LUMINA_MCP_HTTP_PORT: String(httpPort),
+          LUMINA_MCP_HTTP_TOKEN: httpAuthToken,
         },
         stdio: ["ignore", "pipe", "pipe"],
       }
@@ -562,8 +595,24 @@ async function main() {
           }
         });
       });
+
+      // Verify unauthenticated request to external MCP HTTP endpoint is rejected (401)
+      const unauthHttpResp = await fetch(`http://127.0.0.1:${httpPort}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      assert.equal(unauthHttpResp.status, 401);
+
       const httpTransport = new StreamableHTTPClientTransport(
-        new URL(`http://127.0.0.1:${httpPort}/mcp`)
+        new URL(`http://127.0.0.1:${httpPort}/mcp`),
+        {
+          requestInit: {
+            headers: {
+              Authorization: `Bearer ${httpAuthToken}`,
+            },
+          },
+        }
       );
       const httpClient = new Client({ name: "lumina-http-test", version: "1.0.0" });
       await httpClient.connect(httpTransport);
@@ -575,7 +624,7 @@ async function main() {
         id: 10,
         name: "Lokalny transport Streamable HTTP (127.0.0.1)",
         status: "PASS",
-        detail: `Serwer Streamable HTTP na 127.0.0.1:${httpPort}/mcp obsłużył klienta MCP SDK.`,
+        detail: `Serwer Streamable HTTP na 127.0.0.1:${httpPort}/mcp odrzucił żądanie bez tokenu (401) i obsłużył uwierzytelnionego klienta MCP SDK.`,
       });
     } finally {
       mcpHttpProc.kill("SIGTERM");
@@ -587,7 +636,11 @@ async function main() {
   } finally {
     sseAbort.abort();
     await new Promise<void>((resolveClose) => httpServer.close(() => resolveClose()));
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore Windows EBUSY temp cleanup race
+    }
   }
   process.exit(0);
 }

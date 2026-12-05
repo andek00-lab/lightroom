@@ -236,9 +236,17 @@ app.post("/api/ai/create-image", async (req, res) => {
 
 export async function startServer(
   portOverride?: number
-): Promise<{ port: number; server: Server }> {
+): Promise<{
+  port: number;
+  server: Server;
+  uiToken: string;
+  setMcpEnabled: (enabled: boolean) => void;
+}> {
   let activeBoundPort = portOverride !== undefined ? portOverride : REQUESTED_PORT;
-  const mcpHub = attachMcpBridgeHub(app, { getPort: () => activeBoundPort });
+  const mcpHub = attachMcpBridgeHub(app, {
+    getPort: () => activeBoundPort,
+    getAppRoot: () => APP_ROOT,
+  });
   // Serve ONNX Runtime Web WASM/MJS assets locally for YuNet without external CDNs
   const distOrtDir = path.resolve(APP_ROOT, "dist/ort");
   const nodeOrtDir = path.resolve(APP_ROOT, "node_modules/onnxruntime-web/dist");
@@ -700,13 +708,23 @@ export async function startServer(
   }
 
   const targetPort = portOverride !== undefined ? portOverride : REQUESTED_PORT;
-  return await new Promise<{ port: number; server: Server }>((resolve, reject) => {
+  return await new Promise<{
+    port: number;
+    server: Server;
+    uiToken: string;
+    setMcpEnabled: (enabled: boolean) => void;
+  }>((resolve, reject) => {
     const srv = app.listen(targetPort, BIND_HOST, () => {
       const addr = srv.address();
       const boundPort = typeof addr === "object" && addr ? addr.port : targetPort;
       activeBoundPort = boundPort;
       console.log(`PhotoClip Pro running on http://${BIND_HOST === "0.0.0.0" ? "localhost" : BIND_HOST}:${boundPort}`);
-      resolve({ port: boundPort, server: srv });
+      resolve({
+        port: boundPort,
+        server: srv,
+        uiToken: mcpHub.getUiToken(),
+        setMcpEnabled: mcpHub.setEnabled,
+      });
     });
     srv.on("close", () => {
       mcpHub.cleanup();

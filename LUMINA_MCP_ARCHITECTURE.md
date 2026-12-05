@@ -6,9 +6,9 @@
 
 Kluczowe założenia:
 - **Brak przebudowy silnika graficznego**: istniejący silnik Canvas 2D, maski, warstwy, oświetlenie studyjne i narzędzia retuszu pozostają nietknięte.
-- **Wspólny Command Engine**: zarówno wywołania z zewnętrznego klienta MCP, jak i operacje sterowane przez polecenia przechodzą przez wspólną warstwę `LuminaCommandEngine`.
-- **Rzeczywisty stan uruchomionej aplikacji**: serwer MCP nie używa żadnych zaślepek projektu ani fałszywej historii — każde zapytanie trafia do aktywnego okna Electron/React i zwraca bieżący projekt, aktualne suwaki, histogram oraz wyrenderowane płótno.
-- **Bezpieczeństwo domyślne**: integracja jest domyślnie wyłączona, nie otwiera portów na sieć zewnętrzną (wyłącznie `127.0.0.1`), chroni pliki źródłowe i rejestruje każdą operację w lokalnym rejestrze audytu.
+- **Samodzielne uruchamianie w Windows bez zewnętrznego Node.js**: lokalny serwer MCP (`lumina-mcp-server.mjs`) jest w pełni samowystarczalnym pakietem zawierającym wszystkie zależności npm i umieszczonym **poza archiwum `app.asar`** (`resources/mcp/lumina-mcp-server.mjs` oraz `resources/app.asar.unpacked/dist-electron/lumina-mcp-server.mjs`). Uruchamia się przy użyciu środowiska wykonawczego dostarczanego z `PhotoClip Pro.exe` (`ELECTRON_RUN_AS_NODE=1`).
+- **Zarządzanie z poziomu głównego procesu Electron**: dedykowane kanały IPC w `electron/main.mjs` i `electron/preload.cjs` uruchamiają, zatrzymują, testują (diagnostyka wszystkich 8 narzędzi) i czysto zamykają proces MCP przy wyjściu z aplikacji.
+- **Rzeczywisty stan uruchomionej aplikacji**: serwer MCP komunikuje się z aktywnym oknem Electron/React i zwraca bieżący projekt, aktualne suwaki, histogram oraz wyrenderowane płótno.
 
 ---
 
@@ -17,24 +17,26 @@ Kluczowe założenia:
 ```text
 +-----------------------------------+
 | Klient MCP (np. ChatGPT Desktop)  |
+| lub Diagnostyka / Supervisor IPC  |
 +-----------------+-----------------+
-                  |  stdio (JSON-RPC)
-                  |  lub opcjonalnie Streamable HTTP (127.0.0.1:41741/mcp)
+                  |  stdio (JSON-RPC) przez PhotoClip Pro.exe (ELECTRON_RUN_AS_NODE=1)
+                  |  lub opcjonalnie Streamable HTTP (127.0.0.1:41741/mcp + Bearer)
                   v
 +-----------------------------------+
-| Lokalny serwer MCP                |
-| mcp/lumina-mcp-server.ts          |
-| (dist-electron/lumina-mcp-server) |
+| Samodzielny serwer MCP            |
+| resources/mcp/lumina-mcp-server.mjs
+| (poza app.asar, 100% zależności)  |
 +-----------------+-----------------+
                   |  HTTP POST 127.0.0.1:<port>/api/mcp/bridge/invoke
-                  |  Nagłówek: Authorization: Bearer <losowy-sekret-sesji>
+                  |  Nagłówek: Authorization: Bearer <sekret z mcp-bridge.json>
                   v
 +-----------------------------------+
 | Wbudowany Bridge Hub              |
 | server/mcpBridgeHub.ts            |
-| (weryfikacja loopback + tokenu)   |
+| - /api/mcp/bridge/* (loopback+JWT)|
+| - /api/mcp/ui/* (Origin+UI Token) |
 +-----------------+-----------------+
-                  |  SSE (/api/mcp/ui/stream) -> polecenie
+                  |  SSE (/api/mcp/ui/stream?token=...) -> polecenie
                   |  HTTP POST (/api/mcp/ui/result) <- wynik / błąd
                   v
 +-----------------------------------+
@@ -64,48 +66,27 @@ Kluczowe założenia:
 ## 3. Warstwy systemu
 
 ### A. Kontrakt i schematy (`src/shared/mcpContract.ts`)
-- Definiuje dokładnie 8 dozwolonych narzędzi MCP (`MCP_TOOL_NAMES`).
-- Zawiera ścisłe schematy walidacji Zod (`.strict()`) z granicami parametrów (`ADJUSTMENT_BOUNDS`) zgodnymi z edytorem PhotoClip Pro.
-- Określa ujednolicone kody błędów (`MCP_DISABLED`, `PROJECT_NOT_APPROVED`, `PREVIEW_CONSENT_REQUIRED`, `USER_REJECTED`, `VALIDATION_ERROR`, `NO_ACTIVE_PROJECT`, `NO_UNDO_AVAILABLE`, `NO_REDO_AVAILABLE`, `CANCELLED`, `BRIDGE_UNAVAILABLE`, `EXECUTION_ERROR`).
-- Definiuje bezpieczne ustawienia domyślne (`DEFAULT_MCP_BRIDGE_SETTINGS`):
-  - `enabled: false`
-  - `approvedProjectIds: []`
-  - `allowImagePreview: false`
-  - `requireWriteApproval: true`
-  - `httpTransportEnabled: false`
+- Definiuje dokładnie 8 dozwolonych narzędzi MCP (`MCP_TOOL_NAMES`) oraz typy statusów procesu zarządzanego (`McpManagedServerStatus`), diagnostyki (`McpDiagnosticsResult`) i konfiguracji klienta (`McpClientConfigSnippet`).
+- Zawiera ścisłe schematy walidacji Zod (`.strict()`) z granicami parametrów (`ADJUSTMENT_BOUNDS`).
 
 ### B. Lumina Command Engine (`src/engine/commandEngine.ts`)
-- Niezależna klasa `LuminaCommandEngine` przyjmująca interfejs `EditorCommandHost`.
-- Obsługuje:
-  - **Walidację typowanych danych wejściowych** przed dotknięciem stanu edytora.
-  - **Atomowe wykonywanie mutacji** (`applyLightroomAtomic`) — wszystkie suwaki w pojedynczym wywołaniu `apply_adjustments` są stosowane naraz.
-  - **Integrację 1:1 z Undo/Redo** — jedna zaakceptowana mutacja tworzy dokładnie jeden wpis na stosie historii (`undoStepCreated: true`), a `undo` / `redo` korzystają z tego samego stosu co skróty Ctrl+Z / Ctrl+Y i przyciski w interfejsie.
-  - **Anulowanie (`AbortSignal`) i raportowanie postępu (`onProgress`)** — jeśli klient rozłączy się lub upłynie limit czasu, oczekująca prośba o zatwierdzenie zostaje anulowana bez zmian w projekcie.
-  - **Przepływ zatwierdzania przez użytkownika (`requestUserApproval`)** — przed dostępem do nowego projektu, wysłaniem podglądu obrazu lub zapisem zmian (gdy opcje wymagają zgody).
-  - **Rejestr operacji AI (`appendAuditEntry`)** — zapisuje czas wykonania, narzędzie, aktora, status (`success`, `rejected`, `error`, `cancelled`) oraz informację o utworzeniu kroku Undo.
+- Niezależna klasa `LuminaCommandEngine` przyjmująca `EditorCommandHost`.
+- Zapewnia walidację parametrów, atomowe mutacje tworzące dokładnie 1 krok Undo, anulowanie (`AbortSignal`), raportowanie postępu, ręczne zatwierdzanie przez użytkownika i rejestr audytu operacji AI.
 
-### C. Bridge Hub w serwerze lokalnym (`server/mcpBridgeHub.ts`)
-- Podpięty do `server.ts` zarówno w trybie deweloperskim, jak i w spakowanej aplikacji desktopowej Electron (`electron/main.mjs`).
-- Plik odkrywania połączenia (`mcp-bridge.json`) jest zapisywany z uprawnieniami `0600` (w katalogu `userData` w Electronie lub `~/.photoclip-pro/mcp-bridge.json`) **wyłącznie wtedy**, gdy użytkownik włączy MCP w Ustawieniach.
-- Po wyłączeniu MCP, zamknięciu serwera lub restarcie poprzednie pliki odkrywania są automatycznie usuwane, a sesyjny token wygasa.
-- Endpointy `/api/mcp/bridge/*` weryfikują jednocześnie adres źródłowy (`127.0.0.1` / `::1`) oraz nagłówek `Authorization: Bearer <token>` z użyciem porównania stałoczasowego.
+### C. Bridge Hub i ochrona plików (`server/mcpBridgeHub.ts`)
+- Plik odkrywania połączenia jest zapisywany w rzeczywistym katalogu `app.getPath('userData')`:
+  - **Windows:** `%APPDATA%\photoclip-pro\mcp-bridge.json`
+  - **Tryb deweloperski / Node:** `~/.photoclip-pro/mcp-bridge.json`
+- Uprawnienia pliku na Windows są wymuszane za pomocą `icacls` (`/inheritance:r /grant:r *<SID>:F` tylko dla bieżącego użytkownika), a na systemach POSIX przez `0600`.
+- Wszystkie endpointy `/api/mcp/ui/*` wymagają nagłówka `X-Lumina-UI: 1`, weryfikacji `Origin`/`Host`, pętli zwrotnej w trybie wbudowanym oraz tokenu sesyjnego UI przechowywanego wyłącznie w pamięci (w trybie Electron przekazywanego wyłącznie przez `ipcMain` / `contextBridge`, bez endpointu HTTP `/api/mcp/ui/session`).
+- Wyłączenie MCP usuwa plik odkrywania, rotuje sekret, anuluje oczekujące polecenia i zatrzymuje zarządzany proces serwera MCP.
 
-### D. Niezależny serwer MCP (`mcp/lumina-mcp-server.ts`)
-- Zbudowany na oficjalnym SDK `@modelcontextprotocol/sdk` (`McpServer`).
-- Domyślnie działa w transporcie **stdio** (`StdioServerTransport`), kierując logi diagnostyczne wyłącznie na `stderr`, aby nie zakłócać strumienia JSON-RPC na `stdout`.
-- Opcjonalnie obsługuje tryb **Streamable HTTP** (`--http`) przez `StreamableHTTPServerTransport` i `createMcpExpressApp({ host: '127.0.0.1' })` z ochroną przed nadużyciami nagłówka `Host`.
-- Kompilowany jest równolegle z serwerem aplikacji do `dist-electron/lumina-mcp-server.mjs`.
+### D. Niezależny serwer MCP i pakowanie (`mcp/lumina-mcp-server.ts`, `electron-builder.yml`)
+- `esbuild` pakuje `mcp/lumina-mcp-server.ts` wraz ze wszystkimi zależnościami npm do samowystarczalnego pliku `dist-electron/lumina-mcp-server.mjs`.
+- `electron-builder.yml` umieszcza plik poza `app.asar` zarówno w `extraResources` (`resources/mcp/lumina-mcp-server.mjs`), jak i w `asarUnpack` (`resources/app.asar.unpacked/dist-electron/lumina-mcp-server.mjs`).
+- Opcjonalny transport `--http` (`127.0.0.1:41741/mcp`) wymusza ruch wyłącznie z `127.0.0.1`, lokalny nagłówek `Origin` oraz uwierzytelnianie `Authorization: Bearer`.
 
-### E. Integracja z React UI (`src/App.tsx`, `src/components/LeftSidebar.tsx`, `src/engine/mcpBridgeClient.ts`)
-- W `App.tsx` utrzymywana jest synchroniczna migawka stanu (`runtimeSnapshotRef`), dzięki czemu kolejne wywołania narzędzi (np. `apply_adjustments`, `undo`, `redo`, `get_histogram`) odczytują natychmiastowy stan bez opóźnień kolejkowania renderów Reacta.
-- W zakładce **Ustawienia** znajduje się panel **Lumina AI Bridge (MCP)** z przełącznikiem głównym (domyślnie OFF), autoryzacją bieżącego projektu, zgodą na podgląd zdjęcia, wymogiem potwierdzania modyfikacji i podglądem rejestru operacji AI.
-- Gdy klient MCP żąda zgody (na projekt, podgląd lub korekcję), w prawym dolnym rogu pojawia się dyskretny komunikat z listą proponowanych zmian oraz przyciskami **Zatwierdź** i **Odrzuć**.
-
----
-
-## 4. Model bezpieczeństwa i ochrony plików
-
-1. **Domyślna blokada**: po uruchomieniu aplikacji MCP jest wyłączone i żadne narzędzie nie działa do momentu ręcznej aktywacji w Ustawieniach.
-2. **Brak dostępu do systemu plików i powłoki**: serwer MCP nie udostępnia żadnych narzędzi zapisu plików, odczytu dysku ani wykonywania poleceń systemowych.
-3. **Ochrona plików źródłowych**: operacje MCP modyfikują wyłącznie nieinwazyjne parametry korekcji w aktywnej sesji projektu (w pamięci i historii Undo/Redo), bez nadpisywania plików źródłowych zdjęć na dysku.
-4. **Wyłącznie lokalny ruch**: zarówno bridge aplikacji, jak i opcjonalny transport Streamable HTTP wiążą się wyłącznie do interfejsu pętli zwrotnej (`127.0.0.1`).
+### E. Nadzór IPC w Electron (`electron/main.mjs`, `electron/preload.cjs`)
+- Udostępnia bezpieczne kanały IPC z weryfikacją nadawcy (`senderFrame.url`): `mcp:get-ui-token`, `mcp:get-server-status`, `mcp:start-server`, `mcp:stop-server`, `mcp:test-connection`, `mcp:get-client-config` oraz zdarzenie `mcp:status-changed`.
+- Uruchamia serwer MCP przy pomocy `process.execPath` z flagą `ELECTRON_RUN_AS_NODE=1` i przekazuje dokładną ścieżkę `PHOTOCLIP_MCP_DISCOVERY_PATH` z `app.getPath('userData')`.
+- Przy zamykaniu okna lub aplikacji (`before-quit`, `window-all-closed`, `will-quit`) zamyka proces potomny MCP bez pozostawiania procesów w tle.

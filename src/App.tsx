@@ -111,10 +111,17 @@ import {
   DEFAULT_MCP_BRIDGE_SETTINGS,
   McpAuditEntry,
   McpBridgeSettings,
+  McpDiagnosticsResult,
+  McpManagedServerStatus,
   McpPendingApproval,
+  McpTransportMode,
 } from './shared/mcpContract';
 import { LuminaCommandEngine } from './engine/commandEngine';
-import { McpBridgeClient, McpBridgeRuntimeStatus } from './engine/mcpBridgeClient';
+import {
+  getDesktopMcpApi,
+  McpBridgeClient,
+  McpBridgeRuntimeStatus,
+} from './engine/mcpBridgeClient';
 
 const STORAGE_KEYS = {
   colors: 'lumina_custom_colors_v1',
@@ -316,6 +323,10 @@ export default function App() {
     enabled: false,
   }));
   const [mcpRuntimeStatus, setMcpRuntimeStatus] = useState<McpBridgeRuntimeStatus | null>(null);
+  const [mcpManagedStatus, setMcpManagedStatus] = useState<McpManagedServerStatus | null>(null);
+  const [mcpDiagnostics, setMcpDiagnostics] = useState<McpDiagnosticsResult | null>(null);
+  const [mcpTransportMode, setMcpTransportMode] = useState<McpTransportMode>('stdio');
+  const [mcpServerBusy, setMcpServerBusy] = useState(false);
   const [mcpAuditLog, setMcpAuditLog] = useState<McpAuditEntry[]>([]);
   const [pendingMcpApproval, setPendingMcpApproval] = useState<McpPendingApproval | null>(null);
   const pendingApprovalResolveRef = useRef<((approved: boolean) => void) | null>(null);
@@ -3368,6 +3379,34 @@ export default function App() {
     };
   }, []);
 
+  // Subscribe to Electron main process managed MCP server status (if desktop)
+  useEffect(() => {
+    const desktopApi = getDesktopMcpApi();
+    if (!desktopApi) {
+      setMcpManagedStatus({
+        supported: false,
+        running: false,
+        transport: 'none',
+        pid: null,
+        serverScriptPath: '',
+        serverScriptExists: false,
+        discoveryPath: '',
+        discoveryFileExists: false,
+        aclVerified: false,
+        httpUrl: null,
+        lastError: null,
+        startedAt: null,
+        recentLogs: [],
+      });
+      return;
+    }
+    void desktopApi.getServerStatus().then((st) => setMcpManagedStatus(st)).catch(() => {});
+    const unsub = desktopApi.onStatusChanged((st) => setMcpManagedStatus(st));
+    return () => {
+      unsub();
+    };
+  }, []);
+
   const handleToggleMcpEnabled = useCallback(
     async (enabled: boolean) => {
       setMcpSettings((prev) => {
@@ -3385,14 +3424,149 @@ export default function App() {
           showToast('Włączono integrację MCP.', 'info');
         }
       } else {
+        const desktopApi = getDesktopMcpApi();
+        if (desktopApi) {
+          void desktopApi.stopServer().then((st) => setMcpManagedStatus(st)).catch(() => {});
+        }
         if (pendingApprovalResolveRef.current) {
           resolvePendingMcpApproval(false);
         }
-        showToast('Integracja MCP została wyłączona.');
+        showToast('Integracja MCP została wyłączona — dostęp natychmiast odcięto.');
       }
     },
     [resolvePendingMcpApproval, showToast]
   );
+
+  const handleChangeMcpTransportMode = useCallback((mode: McpTransportMode) => {
+    setMcpTransportMode(mode);
+    setMcpSettings((prev) => {
+      const next = { ...prev, httpTransportEnabled: mode === 'streamable-http' };
+      runtimeSnapshotRef.current.mcpSettings = next;
+      return next;
+    });
+  }, []);
+
+  const handleStartMcpServer = useCallback(async () => {
+    const desktopApi = getDesktopMcpApi();
+    if (!desktopApi) {
+      showToast(
+        'Automatyczne uruchamianie serwera działa w aplikacji desktopowej Windows (Electron). W przeglądarce uruchom: npm run mcp',
+        'info'
+      );
+      return;
+    }
+    setMcpServerBusy(true);
+    try {
+      if (!runtimeSnapshotRef.current.mcpSettings.enabled) {
+        await handleToggleMcpEnabled(true);
+      }
+      const st = await desktopApi.startServer({ transport: mcpTransportMode });
+      setMcpManagedStatus(st);
+      await mcpBridgeClientRef.current?.refreshStatus();
+      showToast(
+        `Uruchomiono serwer MCP (${st.transport}) przy użyciu wbudowanego środowiska Electron.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Nie udało się uruchomić serwera MCP.';
+      showToast(msg, 'error');
+    } finally {
+      setMcpServerBusy(false);
+    }
+  }, [handleToggleMcpEnabled, mcpTransportMode, showToast]);
+
+  const handleStopMcpServer = useCallback(async () => {
+    const desktopApi = getDesktopMcpApi();
+    if (!desktopApi) return;
+    setMcpServerBusy(true);
+    try {
+      const st = await desktopApi.stopServer();
+      setMcpManagedStatus(st);
+      showToast('Zatrzymano proces serwera MCP.');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Nie udało się zatrzymać serwera MCP.',
+        'error'
+      );
+    } finally {
+      setMcpServerBusy(false);
+    }
+  }, [showToast]);
+
+  const handleTestMcpConnection = useCallback(async () => {
+    setMcpServerBusy(true);
+    try {
+      const desktopApi = getDesktopMcpApi();
+      const diag = desktopApi
+        ? await desktopApi.testConnection()
+        : await mcpBridgeClientRef.current?.runWebDiagnostics();
+      if (!diag) {
+        showToast('Nie udało się uruchomić diagnostyki MCP.', 'error');
+        return;
+      }
+      setMcpDiagnostics(diag);
+      await mcpBridgeClientRef.current?.refreshStatus();
+      showToast(diag.summary, diag.ok ? 'info' : 'error');
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Błąd podczas testowania połączenia MCP.',
+        'error'
+      );
+    } finally {
+      setMcpServerBusy(false);
+    }
+  }, [showToast]);
+
+  const handleCopyMcpClientConfig = useCallback(async () => {
+    try {
+      const desktopApi = getDesktopMcpApi();
+      let configJson = '';
+      if (desktopApi) {
+        const snippet = await desktopApi.getClientConfig({ transport: mcpTransportMode });
+        configJson = snippet.json;
+      } else {
+        const discoveryPath =
+          mcpRuntimeStatus?.discoveryPath || '~/.photoclip-pro/mcp-bridge.json';
+        configJson = JSON.stringify(
+          mcpTransportMode === 'streamable-http'
+            ? {
+                mcpServers: {
+                  'lumina-studio-pro': {
+                    url: 'http://127.0.0.1:41741/mcp',
+                    headers: {
+                      Authorization: 'Bearer <USTAW_LUMINA_MCP_HTTP_TOKEN>',
+                    },
+                  },
+                },
+              }
+            : {
+                mcpServers: {
+                  'lumina-studio-pro': {
+                    command: 'node',
+                    args: ['dist-electron/lumina-mcp-server.mjs'],
+                    env: {
+                      PHOTOCLIP_MCP_DISCOVERY_PATH: discoveryPath,
+                    },
+                  },
+                },
+              },
+          null,
+          2
+        );
+      }
+
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(configJson);
+        showToast('Skopiowano konfigurację klienta MCP do schowka (bez tokenu sesyjnego).');
+      } else {
+        showToast('Schowek jest niedostępny w tym oknie.', 'error');
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Nie udało się skopiować konfiguracji MCP.',
+        'error'
+      );
+    }
+  }, [mcpRuntimeStatus?.discoveryPath, mcpTransportMode, showToast]);
 
   const handleToggleApproveCurrentProject = useCallback(() => {
     setMcpSettings((prev) => {
@@ -3632,6 +3806,10 @@ export default function App() {
           activeProjectName={activePhoto?.name ?? 'Projekt Lumina'}
           mcpSettings={mcpSettings}
           mcpRuntimeStatus={mcpRuntimeStatus}
+          mcpManagedStatus={mcpManagedStatus}
+          mcpDiagnostics={mcpDiagnostics}
+          mcpTransportMode={mcpTransportMode}
+          mcpServerBusy={mcpServerBusy}
           mcpAuditLog={mcpAuditLog}
           onToggleMcpEnabled={handleToggleMcpEnabled}
           onUpdateMcpSettings={(patch) =>
@@ -3641,6 +3819,11 @@ export default function App() {
               return next;
             })
           }
+          onChangeMcpTransportMode={handleChangeMcpTransportMode}
+          onStartMcpServer={handleStartMcpServer}
+          onStopMcpServer={handleStopMcpServer}
+          onTestMcpConnection={handleTestMcpConnection}
+          onCopyMcpClientConfig={handleCopyMcpClientConfig}
           onToggleApproveCurrentProject={handleToggleApproveCurrentProject}
           onClearMcpAuditLog={() => setMcpAuditLog([])}
         />

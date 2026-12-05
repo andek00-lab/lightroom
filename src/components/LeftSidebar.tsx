@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   AlignCenter,
   AlignLeft,
   AlignRight,
@@ -19,6 +20,7 @@ import {
   LayoutTemplate,
   Loader2,
   Pipette,
+  Play,
   Plug,
   Plus,
   RefreshCw,
@@ -26,6 +28,7 @@ import {
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Square,
   Star,
   Trash2,
   Type as TypeIcon,
@@ -55,7 +58,14 @@ import {
   TextLayer,
   TextTemplate,
 } from '../types/editor';
-import { McpAuditEntry, McpBridgeSettings } from '../shared/mcpContract';
+import {
+  MCP_TOOL_NAMES,
+  McpAuditEntry,
+  McpBridgeSettings,
+  McpDiagnosticsResult,
+  McpManagedServerStatus,
+  McpTransportMode,
+} from '../shared/mcpContract';
 import type { McpBridgeRuntimeStatus } from '../engine/mcpBridgeClient';
 import { CharacterReferenceImage, CreateAiPanel } from './CreateAiPanel';
 import { RestorationPanel } from './RestorationPanel';
@@ -188,9 +198,18 @@ interface LeftSidebarProps {
   activeProjectName: string;
   mcpSettings: McpBridgeSettings;
   mcpRuntimeStatus: McpBridgeRuntimeStatus | null;
+  mcpManagedStatus: McpManagedServerStatus | null;
+  mcpDiagnostics: McpDiagnosticsResult | null;
+  mcpTransportMode: McpTransportMode;
+  mcpServerBusy: boolean;
   mcpAuditLog: McpAuditEntry[];
   onToggleMcpEnabled: (enabled: boolean) => void;
   onUpdateMcpSettings: (patch: Partial<McpBridgeSettings>) => void;
+  onChangeMcpTransportMode: (mode: McpTransportMode) => void;
+  onStartMcpServer: () => void;
+  onStopMcpServer: () => void;
+  onTestMcpConnection: () => void;
+  onCopyMcpClientConfig: () => void;
   onToggleApproveCurrentProject: () => void;
   onClearMcpAuditLog: () => void;
 }
@@ -437,9 +456,18 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   activeProjectName,
   mcpSettings,
   mcpRuntimeStatus,
+  mcpManagedStatus,
+  mcpDiagnostics,
+  mcpTransportMode,
+  mcpServerBusy,
   mcpAuditLog,
   onToggleMcpEnabled,
   onUpdateMcpSettings,
+  onChangeMcpTransportMode,
+  onStartMcpServer,
+  onStopMcpServer,
+  onTestMcpConnection,
+  onCopyMcpClientConfig,
   onToggleApproveCurrentProject,
   onClearMcpAuditLog,
 }) => {
@@ -2915,28 +2943,200 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   />
                 </label>
 
-                {mcpSettings.enabled && mcpRuntimeStatus && (
-                  <div className="p-2 rounded bg-[#0E1117] border border-[#242B3A] space-y-1 text-[10px]">
+                <div className="pt-2 border-t border-[#22222A] space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                    <span className="text-[#8E8E98]">Transport MCP:</span>
+                    <div className="inline-flex rounded bg-[#18181F] border border-[#2D2D38] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => onChangeMcpTransportMode('stdio')}
+                        className={`px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer transition-colors ${
+                          mcpTransportMode === 'stdio'
+                            ? 'bg-[#2563EB] text-white'
+                            : 'text-[#A1A1AA] hover:text-white'
+                        }`}
+                      >
+                        stdio (zalecany)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangeMcpTransportMode('streamable-http')}
+                        className={`px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer transition-colors ${
+                          mcpTransportMode === 'streamable-http'
+                            ? 'bg-[#2563EB] text-white'
+                            : 'text-[#A1A1AA] hover:text-white'
+                        }`}
+                      >
+                        HTTP lokalny
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={mcpServerBusy || Boolean(mcpManagedStatus?.running)}
+                      onClick={onStartMcpServer}
+                      className="py-1.5 px-2 rounded text-[10.5px] font-medium bg-[#052E16]/70 hover:bg-[#064E3B] border border-[#166534] text-[#86EFAC] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Play className="w-3 h-3" />
+                      Uruchom serwer MCP
+                    </button>
+                    <button
+                      type="button"
+                      disabled={mcpServerBusy || !mcpManagedStatus?.running}
+                      onClick={onStopMcpServer}
+                      className="py-1.5 px-2 rounded text-[10.5px] font-medium bg-[#2B1418] hover:bg-[#3F1D22] border border-[#7F1D1D] text-[#FCA5A5] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Square className="w-3 h-3" />
+                      Zatrzymaj serwer MCP
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={mcpServerBusy}
+                      onClick={onTestMcpConnection}
+                      className="py-1.5 px-2 rounded text-[10.5px] font-medium bg-[#182235] hover:bg-[#1E2E4A] border border-[#2D4A78] text-[#93C5FD] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+                    >
+                      {mcpServerBusy ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Activity className="w-3 h-3" />
+                      )}
+                      Testuj połączenie MCP
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onCopyMcpClientConfig}
+                      className="py-1.5 px-2 rounded text-[10.5px] font-medium bg-[#1D1D25] hover:bg-[#252532] border border-[#323240] text-[#E4E4E7] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      Kopiuj konfigurację klienta MCP
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-2 rounded bg-[#0E1117] border border-[#242B3A] space-y-1 text-[10px]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#8E8E98]">Serwer MCP:</span>
+                    <span
+                      className={`font-mono-num font-semibold ${
+                        mcpManagedStatus?.running ? 'text-[#4ADE80]' : 'text-[#A1A1AA]'
+                      }`}
+                    >
+                      {mcpManagedStatus?.supported === false
+                        ? 'Tryb przeglądarki (zewnętrzny)'
+                        : mcpManagedStatus?.running
+                          ? `Uruchomiony (PID ${mcpManagedStatus.pid ?? '?'})`
+                          : 'Zatrzymany'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#8E8E98]">Aktualny transport:</span>
+                    <span className="font-mono-num text-[#7DD3FC]">
+                      {mcpManagedStatus?.running
+                        ? mcpManagedStatus.transport
+                        : `${mcpTransportMode} (gotowy)`}
+                    </span>
+                  </div>
+                  {mcpManagedStatus?.httpUrl && (
                     <div className="flex items-center justify-between">
-                      <span className="text-[#8E8E98]">Bridge lokalny:</span>
-                      <span className="font-mono-num text-[#7DD3FC]">
-                        {mcpRuntimeStatus.bridgeUrl}
+                      <span className="text-[#8E8E98]">Endpoint HTTP:</span>
+                      <span className="font-mono-num text-[#93C5FD]">
+                        {mcpManagedStatus.httpUrl}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[#8E8E98]">Połączenie okna:</span>
-                      <span className="font-mono-num text-[#4ADE80]">
-                        {mcpRuntimeStatus.connectedClients > 0 ? 'Aktywne (SSE)' : 'Łączenie...'}
-                      </span>
-                    </div>
+                  )}
+                  {mcpSettings.enabled && mcpRuntimeStatus && (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#8E8E98]">Bridge lokalny:</span>
+                        <span className="font-mono-num text-[#7DD3FC]">
+                          {mcpRuntimeStatus.bridgeUrl}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#8E8E98]">Połączenie okna:</span>
+                        <span className="font-mono-num text-[#4ADE80]">
+                          {mcpRuntimeStatus.connectedClients > 0 ? 'Aktywne (SSE)' : 'Łączenie...'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#8E8E98]">Ochrona pliku (ACL):</span>
+                        <span
+                          className={`font-mono-num ${
+                            mcpRuntimeStatus.aclVerified ? 'text-[#4ADE80]' : 'text-[#FBBF24]'
+                          }`}
+                        >
+                          {mcpRuntimeStatus.aclVerified ? 'Zweryfikowana' : 'Standardowa'}
+                        </span>
+                      </div>
+                    </>
+                  )}
+                  {(mcpRuntimeStatus?.discoveryPath || mcpManagedStatus?.discoveryPath) && (
                     <div className="text-[#71717A] break-all pt-1">
-                      Plik odkrywania: <span className="font-mono-num text-[#A1A1AA]">{mcpRuntimeStatus.discoveryPath}</span>
+                      Plik odkrywania:{' '}
+                      <span className="font-mono-num text-[#A1A1AA]">
+                        {mcpRuntimeStatus?.discoveryPath || mcpManagedStatus?.discoveryPath}
+                      </span>
+                    </div>
+                  )}
+                  {mcpManagedStatus?.serverScriptPath && (
+                    <div className="text-[#71717A] break-all">
+                      Serwer poza app.asar:{' '}
+                      <span
+                        className={`font-mono-num ${
+                          mcpManagedStatus.serverScriptExists ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'
+                        }`}
+                      >
+                        {mcpManagedStatus.serverScriptPath}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {mcpDiagnostics && (
+                  <div
+                    className={`p-2 rounded border space-y-1.5 text-[10px] ${
+                      mcpDiagnostics.ok
+                        ? 'bg-[#052E16]/30 border-[#166534]'
+                        : 'bg-[#2B1418]/50 border-[#7F1D1D]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#F4F4F5]">
+                        Diagnostyka narzędzi ({mcpDiagnostics.toolsCount}/{mcpDiagnostics.expectedToolsCount})
+                      </span>
+                      <span className="font-mono-num text-[#A1A1AA]">
+                        {mcpDiagnostics.durationMs} ms
+                      </span>
+                    </div>
+                    <p className="text-[#D4D4D8] leading-snug">{mcpDiagnostics.summary}</p>
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {MCP_TOOL_NAMES.map((toolName) => {
+                        const present = mcpDiagnostics.toolsFound.includes(toolName);
+                        return (
+                          <span
+                            key={toolName}
+                            className={`px-1.5 py-0.5 rounded font-mono-num text-[9px] border ${
+                              present
+                                ? 'bg-[#052E16]/70 border-[#166534] text-[#86EFAC]'
+                                : 'bg-[#450A0A]/70 border-[#7F1D1D] text-[#FCA5A5]'
+                            }`}
+                          >
+                            {present ? '✓ ' : '✗ '}
+                            {toolName}
+                          </span>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
 
                 <p className="text-[10px] leading-relaxed text-[#7E7E8A]">
-                  Pliki źródłowe są chronione przed nadpisaniem. Każda zaakceptowana zmiana AI tworzy dokładnie jeden krok Undo.
+                  Pliki źródłowe są chronione przed nadpisaniem. Token sesyjny nie jest ujawniany w logach ani kopiowanej konfiguracji. Każda zaakceptowana zmiana AI tworzy dokładnie 1 krok Undo.
                 </p>
               </div>
 

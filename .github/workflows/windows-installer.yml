@@ -25,8 +25,20 @@ jobs:
       - name: Zweryfikuj natywne bindingi (Rolldown, esbuild, Oxide, Lightning CSS, TypeScript)
         run: node scripts/verify-native-bindings.mjs
 
-      - name: Zbuduj aplikacje i instalator Windows (.exe)
+      - name: Kontrola typow TypeScript (npm run lint)
+        run: npm run lint
+
+      - name: Zbuduj pakiet desktopowy (Vite + serwer + samodzielny serwer MCP)
+        run: npm run build:desktop
+
+      - name: Testy integracyjne MCP Bridge i bezpieczenstwa (npm run test:mcp)
+        run: npm run test:mcp
+
+      - name: Zbuduj instalator Windows Setup.exe i Portable.exe
         run: npm run dist:win
+
+      - name: Zweryfikuj spakowany serwer MCP poza app.asar w aplikacji Electron (8 narzedzi)
+        run: node scripts/verify-packaged-mcp.mjs --packaged
 
       - name: Udostepnij gotowe pliki .exe jako artefakty
         uses: actions/upload-artifact@v4

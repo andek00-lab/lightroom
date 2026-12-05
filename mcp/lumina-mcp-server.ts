@@ -46,8 +46,13 @@ export function findBridgeConnection(): BridgeConnectionConfig {
   const candidatePaths = [
     process.env.PHOTOCLIP_MCP_DISCOVERY_PATH,
     process.env.APPDATA
+      ? path.join(process.env.APPDATA, "photoclip-pro", "mcp-bridge.json")
+      : undefined,
+    process.env.APPDATA
       ? path.join(process.env.APPDATA, "PhotoClip Pro", "mcp-bridge.json")
       : undefined,
+    path.join(os.homedir(), ".config", "photoclip-pro", "mcp-bridge.json"),
+    path.join(os.homedir(), "Library", "Application Support", "photoclip-pro", "mcp-bridge.json"),
     path.join(os.homedir(), ".photoclip-pro", "mcp-bridge.json"),
   ].filter((p): p is string => Boolean(p));
 
@@ -328,7 +333,56 @@ async function main() {
   }
 
   const httpPort = Number(process.env.LUMINA_MCP_HTTP_PORT || "41741");
+  const httpAuthToken =
+    process.env.LUMINA_MCP_HTTP_TOKEN?.trim() || crypto.randomBytes(24).toString("hex");
   const expressApp = createMcpExpressApp({ host: "127.0.0.1" });
+
+  const isLoopbackRemote = (addr?: string | null): boolean =>
+    addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+
+  const isLoopbackOrigin = (originHeader?: string): boolean => {
+    if (!originHeader) return true;
+    try {
+      const u = new URL(originHeader);
+      return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1";
+    } catch {
+      return false;
+    }
+  };
+
+  const constantTimeMatch = (provided: string, expected: string): boolean => {
+    const a = Buffer.from(provided, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length === 0 || a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  };
+
+  expressApp.use("/mcp", (req, res, next) => {
+    if (!isLoopbackRemote(req.socket.remoteAddress)) {
+      return res.status(403).json({
+        jsonrpc: "2.0",
+        error: { code: -32003, message: "Lumina MCP HTTP akceptuje wyłącznie połączenia z 127.0.0.1." },
+        id: null,
+      });
+    }
+    if (!isLoopbackOrigin(req.headers.origin)) {
+      return res.status(403).json({
+        jsonrpc: "2.0",
+        error: { code: -32003, message: "Odrzucono nagłówek Origin spoza localhost." },
+        id: null,
+      });
+    }
+    const authHeader = req.headers.authorization || "";
+    const providedToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!constantTimeMatch(providedToken, httpAuthToken)) {
+      return res.status(401).json({
+        jsonrpc: "2.0",
+        error: { code: -32001, message: "Wymagana autoryzacja Bearer token dla endpointu Lumina MCP HTTP." },
+        id: null,
+      });
+    }
+    return next();
+  });
 
   expressApp.post("/mcp", async (req, res) => {
     const server = createLuminaMcpServer();
@@ -360,7 +414,7 @@ async function main() {
 
   expressApp.listen(httpPort, "127.0.0.1", () => {
     console.error(
-      `[Lumina MCP] Lokalny serwer Streamable HTTP działa wyłącznie pod http://127.0.0.1:${httpPort}/mcp`
+      `[Lumina MCP] Lokalny serwer Streamable HTTP działa wyłącznie pod http://127.0.0.1:${httpPort}/mcp (uwierzytelnianie Bearer aktywne)`
     );
   });
 }

@@ -18,6 +18,10 @@ asar: true
 asarUnpack:
   - dist/models/**/*
   - dist/ort/**/*
+  - dist-electron/lumina-mcp-server.mjs
+extraResources:
+  - from: dist-electron/lumina-mcp-server.mjs
+    to: mcp/lumina-mcp-server.mjs
 win:
   icon: build/icon.ico
   target:

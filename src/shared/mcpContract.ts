@@ -285,3 +285,54 @@ export interface McpBridgeCommandResponse<T = unknown> {
   };
   durationMs: number;
 }
+
+export type McpTransportMode = 'stdio' | 'streamable-http';
+
+export interface McpManagedServerStatus {
+  supported: boolean;
+  running: boolean;
+  transport: McpTransportMode | 'none';
+  pid: number | null;
+  serverScriptPath: string;
+  serverScriptExists: boolean;
+  discoveryPath: string;
+  discoveryFileExists: boolean;
+  aclVerified: boolean;
+  httpUrl: string | null;
+  lastError: string | null;
+  startedAt: number | null;
+  recentLogs: string[];
+}
+
+export interface McpDiagnosticsResult {
+  ok: boolean;
+  checkedAt: string;
+  durationMs: number;
+  transport: McpTransportMode;
+  runtimeExecutable: string;
+  usingBundledElectronNode: boolean;
+  serverScriptPath: string;
+  serverScriptExists: boolean;
+  discoveryPath: string;
+  discoveryFileExists: boolean;
+  aclVerified: boolean;
+  bridgeEnabled: boolean;
+  uiConnected: boolean;
+  toolsCount: number;
+  expectedToolsCount: number;
+  toolsFound: McpToolName[];
+  missingTools: McpToolName[];
+  capabilitiesOk: boolean;
+  summary: string;
+  error?: string;
+}
+
+export interface McpClientConfigSnippet {
+  transport: McpTransportMode;
+  json: string;
+  command: string;
+  args: string[];
+  discoveryPath: string;
+  note: string;
+}
+
