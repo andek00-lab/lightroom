@@ -12,30 +12,18 @@
 
 ## 2. Rejestracja klienta RBAC `lumina` w Andy AI Engine
 
-Skrypt `scripts/configure-andy-rbac.ps1` jest zgodny z rzeczywistym schematem klientów Andy AI Engine 0.7.0 (`[[clients]]`, `client_id = "lumina"`, bez `[clients.lumina]` i bez jawnego pola `token` lub `raw_token`).
-
-### Wariant preferowany: oficjalne Admin API Engine
-Skrypt łączy się z `/api/v1/admin/clients` przy użyciu jednorazowego tokenu administratora podanego interaktywnie z ukrytym wejściem (`Read-Host -AsSecureString`, token nie jest nigdzie zapisywany ani przekazywany do Luminy):
-1. Sprawdza istniejących klientów (`GET /api/v1/admin/clients`). Jeśli `lumina` już istnieje i ma zgodne uprawnienia, **nie tworzy duplikatu** ani **nie rotuje działającego tokenu** (rotacja przez `/rotate` wyłącznie z jawnie podaną flagą `-RotateExisting`).
-2. Jeśli klient nie istnieje, tworzy go (`POST /api/v1/admin/clients`) z dokładnym profilem:
-   - `client_id = "lumina"`, `role = "client_app"`, `allowed_capabilities = ["text.interpret_command"]`
-   - `max_active_jobs = 1`, `rate_limit_requests = 60`, `rate_limit_window_seconds = 60`, `mcp_allowed = false`
-   - `permissions = ["models:read", "capabilities:read", "routing:resolve", "jobs:submit", "jobs:read", "jobs:cancel", "inference:execute"]`
-3. Nowo utworzony token trafia wyłącznie do schowka systemowego (`Set-Clipboard`) — **nie jest wypisywany w konsoli**.
+Skrypt `scripts/configure-andy-rbac.ps1` jest zgodny z rzeczywistym schematem klientów Andy AI Engine 0.7.0 (`LUMINA-ANDY-01-FIX-02`) i używa **wyłącznie oficjalnego Admin API Engine** pod `127.0.0.1` (z blokadą przekierowań HTTP):
+1. Pobiera jednorazowy token administratora z ukrytym wejściem (`Read-Host -AsSecureString`, token nie jest nigdzie zapisywany ani przekazywany do Luminy).
+2. Sprawdza istniejących klientów (`GET /api/v1/admin/clients`). Jeśli `lumina` już istnieje:
+   - Weryfikuje **dokładną zgodność** zestawu `permissions` (brak braków i nadmiarów), `allowed_capabilities = ["text.interpret_command"]`, `role = "client_app"`, `enabled = true`, `revoked = false`, `max_active_jobs = 1`, `rate_limit_requests = 60`, `rate_limit_window_seconds = 60`, `mcp_allowed = false`.
+   - Nie tworzy duplikatu ani nie rotuje działającego tokenu (rotacja przez `/api/v1/admin/clients/lumina/rotate` wyłącznie z flagą `-RotateExisting`, odczyt pola `new_token`).
+3. Jeśli klient nie istnieje, tworzy go (`POST /api/v1/admin/clients`) i kopiuje token wyłącznie do schowka systemowego (`Set-Clipboard`).
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\configure-andy-rbac.ps1
 ```
 
-### Wariant plikowy (`-UseTomlFallback`) dla konfiguracji offline
-Jeśli Admin API jest niedostępne i wymagana jest modyfikacja `D:\AndyAI\Config\clients.toml`:
-- Skrypt tworzy kopię zapasową `D:\AndyAI\Config\clients.toml.bak.<timestamp>`, parsuje plik wyłącznie przez Python `tomllib`, zachowuje wpis `kadra` i innych klientów bez zmian, odrzuca nieprawidłowe formaty (`[clients.lumina]`, jawny `token`/`raw_token`) oraz zapisuje plik atomowo (`os.replace`) po ponownej weryfikacji parserem TOML.
-- Haszowanie tokenu odbywa się mechanizmem `andy_engine.security.manager` (`token_hash` + `token_salt`, sekret przekazywany przez `stdin`, nigdy jako argument procesu) albo przez referencję zmiennej środowiskowej `token_env` (`-UseTokenEnv`).
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\configure-andy-rbac.ps1 -UseTomlFallback
-```
-Jeśli zmodyfikowano `clients.toml`, uruchom ponownie samą usługę Andy AI Engine zgodnie z jej procedurą (nigdy nie restartuj Ollama ani nie zmieniaj wpisu `kadra`).
+> **Bezpieczeństwo `clients.toml` i klienta `kadra`**: automatyczna edycja pliku `clients.toml` (`-UseTomlFallback`) jest wyłączona, ponieważ standardowy parser Python `tomllib` działa tylko w trybie odczytu i nie gwarantuje zachowania całej struktury pliku. Dostępna jest wyłącznie inspekcja tylko-do-odczytu `-VerifyTomlReadOnly` z użyciem `D:\AndyAI\Environments\engine\Scripts\python.exe`.
 
 ---
 
@@ -53,13 +41,13 @@ Jeśli zmodyfikowano `clients.toml`, uruchom ponownie samą usługę Andy AI Eng
 
 ## 4. Weryfikacja na laptopie (skrypt read-only)
 
-Skrypt `scripts/verify-andy-laptop.ps1` weryfikuje `/health`, `/ready`, zewnętrzną Ollamę, `/api/v1/info`, `/api/v1/capabilities`, `POST /api/v1/routing/resolve` (bez `client_app`, `allow_fallback: false`), pełny cykl `POST /api/v1/jobs` (`app_context` jako JSON string, walidacja `result_available=true`, `result.success=true`, `executed=false`, anulowanie własnego zadania przy przekroczeniu czasu):
+Skrypt `scripts/verify-andy-laptop.ps1` weryfikuje `/health`, `/ready`, zewnętrzną Ollamę, `/api/v1/info`, `/api/v1/capabilities`, `POST /api/v1/routing/resolve` (bez `client_app`, `allow_fallback: false`), pełny cykl asynchroniczny (`JobDescriptorResponse` bez `result_available`, w tym obsługa `TIMED_OUT` oraz walidacja zagnieżdżonego `JobResultResponse.result` z potwierdzeniem rzeczywistego `model_id` i `device_used`, a także anulowanie własnych aktywnych zadań przy przekroczeniu czasu):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\verify-andy-laptop.ps1
 ```
 
-Aby uruchomić również rzeczywisty test **3 cykli naprzemiennych** (`Lumina/Qwen text.interpret_command` -> `Kadra/SigLIP 2 vision.classify` -> `Lumina/Qwen text.interpret_command`), przekaż token `kadra` (np. w zmiennej środowiskowej sesji lub interaktywnie w pamięci) oraz ścieżkę do istniejącego obrazu testowego (`-TestImagePath`). Bez tych dwóch parametrów test przełączania modeli zostaje jawnie oznaczony jako `[NOT TESTED]`:
+Aby uruchomić również rzeczywisty test **3 cykli naprzemiennych** (`Lumina/Qwen text.interpret_command` -> `Kadra/SigLIP 2 (siglip2-base-patch16-224) vision.classify` z `image_base64` ALBO `image_path` + `labels` -> `Lumina/Qwen text.interpret_command`), przekaż token `kadra` oraz ścieżkę do istniejącego obrazu testowego (`-TestImagePath`). Bez tych dwóch parametrów test przełączania modeli zostaje jawnie oznaczony jako `[NOT TESTED]`:
 
 ```powershell
 $sec = Read-Host -AsSecureString "Token kadra"

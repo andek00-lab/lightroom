@@ -20,10 +20,10 @@
 | `GET /api/v1/capabilities` | Weryfikacja dostępności `text.interpret_command` | Wymaga `capabilities:read` |
 | `POST /api/v1/routing/resolve` | Weryfikacja gotowości konkretnego modelu (`qwen3.5-9b-heretic`) | Wymaga `routing:resolve`; ciało: `{ contract_version, capability_id, requested_model_id, correlation_id, allow_fallback: false }` (bez `client_app`); gotowe tylko dla `decision_status="RESOLVED_EXECUTABLE"`, `inference_ready=true`, `selected_model_id===requested_model_id`, `fallback_used=false`, brak `error_code` |
 | `POST /api/v1/jobs` | Wysłanie zadania asynchronicznego (przepływ produkcyjny) | Wymaga `jobs:submit` |
-| `GET /api/v1/jobs/{job_id}` | Odpytywanie stanu (`queued`, `running`, `completed`, `cancelled`, `failed`, `expired`) + `result_available` | Wymaga `jobs:read`, tylko własne `job_id`; `/result` pobierany tylko przy `result_available === true` |
-| `GET /api/v1/jobs/{job_id}/result` | Pobranie wyniku zakończonego zadania | Wymaga `jobs:read`; weryfikuje `result.success === true` |
+| `GET /api/v1/jobs/{job_id}` | Odpytywanie stanu `JobDescriptorResponse` (`queued`, `running`, `completed`, `cancelled`, `failed`, `expired`, `TIMED_OUT`) | Wymaga `jobs:read`, tylko własne `job_id`; **nie zawiera** `result_available` |
+| `GET /api/v1/jobs/{job_id}/result` | Pobranie `JobResultResponse` (`{ contract_version, job, result_available, result }`) | Wymaga `jobs:read`; wymaga `result_available === true`, `result !== null` (`InferenceExecuteResponse`) oraz zgodności `success`, `request_id`, `job_id`, `capability_id`, `model_id` |
 | `POST /api/v1/jobs/{job_id}/cancel` | Realne anulowanie zadania po stronie Engine | Wymaga `jobs:cancel`, tylko własne `job_id` |
-| `POST /api/v1/inference` | Test diagnostyczny synchroniczny (bez zmian na zdjęciu) | Wymaga `inference:execute` |
+| `POST /api/v1/inference` | Test diagnostyczny synchroniczny (bez zmian na zdjęciu) | Wymaga `inference:execute`; zwraca bezpośrednio `InferenceExecuteResponse` |
 
 ---
 
@@ -78,8 +78,10 @@ Model może zwrócić wyłącznie zwalidowany JSON zgodny z:
 ```
 
 ### Twarde reguły odrzucania po stronie Luminy
+- Brak zewnętrznego kontraktu `JobResultResponse` (np. płaska odpowiedź w `/result`) lub `result === null` przy `result_available === true` -> HTTP 502 (`INVALID_JOB_RESULT_CONTRACT` / `EMPTY_JOB_RESULT`).
+- `result_available !== true` w `JobResultResponse` -> brak wykonania (`status: "expired"`, `RESULT_UNAVAILABLE`), `inferenceConfirmed` pozostaje `false`.
 - `executed !== false` -> błąd kontraktu (`INVALID_OUTPUT_SCHEMA`, HTTP 502).
-- `contract_version !== "1.0.0"` lub niezgodne `request_id` / `capability_id` -> błąd kontraktu.
+- `contract_version !== "1.0.0"` lub niezgodne `request_id` / `job_id` / `capability_id` / `model_id` -> błąd kontraktu (HTTP 502).
 - Nieznana akcja w `proposed_actions` lub obecność `reset` -> odrzucone przez `AndyProposedActionSchema`.
 - Wartości `NaN`, `Infinity`, poza zakresem `ADJUSTMENT_BOUNDS`, lub niepoprawny typ -> odrzucone.
 - Mieszanie `undo`/`redo` z `apply_adjustments` lub sprzeczne tryby/kierunki na tym samym parametrze -> zamieniane na bezpieczne `clarification` bez mutacji zdjęcia.

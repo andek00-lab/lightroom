@@ -13,6 +13,8 @@ import {
   AndyInterpretAppContext,
   AndyInterpretOutput,
   AndyInterpretOutputSchema,
+  AndyJobDescriptorResponseSchema,
+  AndyJobResultResponseSchema,
   AndyRoutingResolveRequest,
   AndyServerJobPollResponse,
   AndyServerJobStartResponse,
@@ -125,7 +127,10 @@ export class AndyEngineClient {
   private storageMode: AndyTokenStorageMode = "none";
   private readonly authFilePath: string | null;
   private readonly fetchImpl: typeof fetch;
-  private readonly ownedJobs = new Map<string, { requestId: string; createdAt: number }>();
+  private readonly ownedJobs = new Map<
+    string,
+    { requestId: string; modelId: string; createdAt: number }
+  >();
   private inferenceConfirmed = false;
 
   constructor(options: AndyEngineClientOptions = {}) {
@@ -609,7 +614,11 @@ export class AndyEngineClient {
 
   private validateAndParseEnvelopeOutput(
     container: Record<string, unknown>,
-    expectedRequestId: string,
+    expected: {
+      requestId: string;
+      modelId: string;
+      jobId?: string;
+    },
     modeLabel: string
   ): AndyInterpretOutput {
     if (container.success !== true) {
@@ -630,11 +639,19 @@ export class AndyEngineClient {
       );
     }
 
-    if (container.request_id !== expectedRequestId) {
+    if (container.request_id !== expected.requestId) {
       throw new AndyEngineClientError(
         502,
         "REQUEST_ID_MISMATCH",
         "Odpowiedź Engine zawiera niezgodny identyfikator request_id."
+      );
+    }
+
+    if (expected.jobId !== undefined && container.job_id !== expected.jobId) {
+      throw new AndyEngineClientError(
+        502,
+        "JOB_ID_MISMATCH",
+        `Odpowiedź Engine zawiera niezgodny identyfikator job_id (${String(container.job_id ?? "brak")} zamiast ${expected.jobId}).`
       );
     }
 
@@ -643,6 +660,14 @@ export class AndyEngineClient {
         502,
         "CAPABILITY_MISMATCH",
         `Niezgodne capability_id w odpowiedzi Engine (${String(container.capability_id ?? "brak")}).`
+      );
+    }
+
+    if (container.model_id !== expected.modelId) {
+      throw new AndyEngineClientError(
+        502,
+        "MODEL_ID_MISMATCH",
+        `Niezgodny model_id w odpowiedzi Engine (${String(container.model_id ?? "brak")} zamiast ${expected.modelId}).`
       );
     }
 
@@ -721,6 +746,7 @@ export class AndyEngineClient {
 
     this.ownedJobs.set(jobId, {
       requestId: envelope.request_id,
+      modelId: envelope.requested_model_id,
       createdAt: Date.now(),
     });
     if (this.ownedJobs.size > 200) {
@@ -761,9 +787,33 @@ export class AndyEngineClient {
       throw this.mapHttpFailure(statusRes.status, statusRes.data, "odczytu statusu zadania");
     }
 
-    const rawState = String(statusRes.data.status ?? "queued").toLowerCase();
-    const queuePosition =
-      typeof statusRes.data.queue_position === "number" ? statusRes.data.queue_position : null;
+    const statusParsed = AndyJobDescriptorResponseSchema.safeParse(statusRes.data);
+    if (!statusParsed.success) {
+      throw new AndyEngineClientError(
+        502,
+        "INVALID_JOB_STATUS_CONTRACT",
+        "Odpowiedź GET /api/v1/jobs/{job_id} nie spełnia kontraktu JobDescriptorResponse."
+      );
+    }
+
+    const desc = statusParsed.data;
+    if (desc.job_id !== jobId) {
+      throw new AndyEngineClientError(
+        502,
+        "JOB_ID_MISMATCH",
+        `Niezgodny job_id w statusie zadania (${desc.job_id} zamiast ${jobId}).`
+      );
+    }
+    if (desc.request_id && desc.request_id !== owned.requestId) {
+      throw new AndyEngineClientError(
+        502,
+        "REQUEST_ID_MISMATCH",
+        "Niezgodny request_id w statusie zadania."
+      );
+    }
+
+    const rawState = desc.status.toLowerCase();
+    const queuePosition = typeof desc.queue_position === "number" ? desc.queue_position : null;
 
     if (rawState === "queued" || rawState === "pending") {
       return {
@@ -805,35 +855,43 @@ export class AndyEngineClient {
       };
     }
 
+    if (rawState === "timed_out" || rawState === "timeout") {
+      return {
+        ok: true,
+        jobId,
+        requestId: owned.requestId,
+        status: "timed_out",
+        errorCode: "JOB_TIMED_OUT",
+        errorMessage:
+          desc.error_message || "Zadanie w Andy AI Engine przekroczyło limit czasu (TIMED_OUT).",
+      };
+    }
+
     if (rawState === "failed" || rawState === "error") {
       const msg =
-        typeof statusRes.data.error_message === "string"
-          ? statusRes.data.error_message
-          : typeof statusRes.data.error === "string"
-            ? statusRes.data.error
-            : "Zadanie w Andy AI Engine zakończyło się błędem.";
+        desc.error_message ||
+        (typeof statusRes.data.error === "string"
+          ? statusRes.data.error
+          : "Zadanie w Andy AI Engine zakończyło się błędem.");
       return {
         ok: true,
         jobId,
         requestId: owned.requestId,
         status: "failed",
-        errorCode: "JOB_FAILED",
+        errorCode: desc.error_code || "JOB_FAILED",
         errorMessage: redactSecrets(msg, this.token),
       };
     }
 
-    // Completed / succeeded — verify result_available and fetch /api/v1/jobs/{job_id}/result
-    if (statusRes.data.result_available === false) {
-      return {
-        ok: true,
-        jobId,
-        requestId: owned.requestId,
-        status: "expired",
-        errorCode: "RESULT_UNAVAILABLE",
-        errorMessage: "Zadanie zakończyło się, ale wynik nie jest dostępny (result_available=false).",
-      };
+    if (rawState !== "completed" && rawState !== "succeeded") {
+      throw new AndyEngineClientError(
+        502,
+        "UNKNOWN_JOB_STATUS",
+        `Nieznany status zadania JobStatus z Engine: ${desc.status}.`
+      );
     }
 
+    // 2. Fetch GET /api/v1/jobs/{job_id}/result -> JobResultResponse
     const resultRes = await this.requestJson(`/api/v1/jobs/${encodeURIComponent(jobId)}/result`, {
       method: "GET",
       timeoutMs: 10000,
@@ -842,11 +900,73 @@ export class AndyEngineClient {
       throw this.mapHttpFailure(resultRes.status, resultRes.data, "pobierania wyniku zadania");
     }
 
+    // 3. Validate external JobResultResponse contract
+    const jobResultParsed = AndyJobResultResponseSchema.safeParse(resultRes.data);
+    if (!jobResultParsed.success) {
+      throw new AndyEngineClientError(
+        502,
+        "INVALID_JOB_RESULT_CONTRACT",
+        "Odpowiedź /api/v1/jobs/{job_id}/result nie spełnia kontraktu JobResultResponse (brak job, result_available lub result)."
+      );
+    }
+
+    const jobResult = jobResultParsed.data;
+    if (jobResult.contract_version !== ANDY_CONTRACT_VERSION) {
+      throw new AndyEngineClientError(
+        502,
+        "CONTRACT_MISMATCH",
+        `Niezgodna wersja kontraktu JobResultResponse (${jobResult.contract_version} zamiast ${ANDY_CONTRACT_VERSION}).`
+      );
+    }
+    if (jobResult.job.job_id !== jobId) {
+      throw new AndyEngineClientError(
+        502,
+        "JOB_ID_MISMATCH",
+        `Niezgodny job.job_id w JobResultResponse (${jobResult.job.job_id} zamiast ${jobId}).`
+      );
+    }
+    if (jobResult.job.request_id && jobResult.job.request_id !== owned.requestId) {
+      throw new AndyEngineClientError(
+        502,
+        "REQUEST_ID_MISMATCH",
+        "Niezgodny job.request_id w JobResultResponse."
+      );
+    }
+
+    // 4. Require result_available === true
+    if (jobResult.result_available !== true) {
+      return {
+        ok: true,
+        jobId,
+        requestId: owned.requestId,
+        status: "expired",
+        errorCode: "RESULT_UNAVAILABLE",
+        errorMessage:
+          "Zadanie zakończyło się, ale wynik nie jest dostępny (result_available=false).",
+      };
+    }
+
+    // 5. Require non-null result
+    if (jobResult.result === null) {
+      throw new AndyEngineClientError(
+        502,
+        "EMPTY_JOB_RESULT",
+        "Engine zgłosił result_available=true, ale pole result ma wartość null."
+      );
+    }
+
+    // 6-7. Validate nested InferenceExecuteResponse (success, contract_version, request_id, job_id, capability_id, model_id)
     const parsedOutput = this.validateAndParseEnvelopeOutput(
-      resultRes.data,
-      owned.requestId,
+      jobResult.result as Record<string, unknown>,
+      {
+        requestId: owned.requestId,
+        jobId,
+        modelId: owned.modelId,
+      },
       "async-job"
     );
+
+    // 8. Mark inferenceConfirmed ONLY after complete validation success
     this.inferenceConfirmed = true;
 
     return {
@@ -854,6 +974,8 @@ export class AndyEngineClient {
       jobId,
       requestId: owned.requestId,
       status: "completed",
+      modelId: jobResult.result.model_id,
+      deviceUsed: jobResult.result.device_used ?? null,
       output: parsedOutput,
     };
   }
@@ -912,7 +1034,10 @@ export class AndyEngineClient {
 
     const output = this.validateAndParseEnvelopeOutput(
       res.data,
-      envelope.request_id,
+      {
+        requestId: envelope.request_id,
+        modelId: envelope.requested_model_id,
+      },
       "sync-inference"
     );
     this.inferenceConfirmed = true;

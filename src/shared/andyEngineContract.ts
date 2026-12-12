@@ -231,6 +231,50 @@ export interface AndyRoutingResolveRequest {
   allow_fallback: false;
 }
 
+export const AndyJobDescriptorResponseSchema = z
+  .object({
+    contract_version: z.string().trim().optional(),
+    job_id: z.string().trim().min(1),
+    request_id: z.string().trim().nullable().optional(),
+    client_app: z.string().trim().nullable().optional(),
+    capability_id: z.string().trim().nullable().optional(),
+    requested_model_id: z.string().trim().nullable().optional(),
+    status: z.string().trim().min(1),
+    queue_position: z.number().nullable().optional(),
+    error_code: z.string().trim().nullable().optional(),
+    error_message: z.string().trim().nullable().optional(),
+  })
+  .passthrough();
+
+export const AndyInferenceExecuteResponseSchema = z
+  .object({
+    contract_version: z.string().trim().min(1),
+    request_id: z.string().trim().min(1),
+    job_id: z.string().trim().nullable().optional(),
+    capability_id: z.string().trim().min(1),
+    model_id: z.string().trim().min(1),
+    device_used: z.string().trim().nullable().optional(),
+    success: z.boolean(),
+    output: z.unknown().optional(),
+    error: z.unknown().optional(),
+    duration_ms: z.number().nullable().optional(),
+    warnings: z.array(z.unknown()).nullable().optional(),
+  })
+  .passthrough();
+
+export const AndyJobResultResponseSchema = z
+  .object({
+    contract_version: z.string().trim().min(1),
+    job: AndyJobDescriptorResponseSchema,
+    result_available: z.boolean(),
+    result: AndyInferenceExecuteResponseSchema.nullable(),
+  })
+  .passthrough();
+
+export type AndyJobDescriptorResponse = z.infer<typeof AndyJobDescriptorResponseSchema>;
+export type AndyInferenceExecuteResponse = z.infer<typeof AndyInferenceExecuteResponseSchema>;
+export type AndyJobResultResponse = z.infer<typeof AndyJobResultResponseSchema>;
+
 export const AndyRoutingResolveResponseSchema = z.object({
   decision_status: z.string().trim().min(1),
   reason_code: z.string().trim().nullable().optional(),
@@ -748,8 +792,10 @@ export interface AndyServerJobPollResponse {
   ok: true;
   jobId: string;
   requestId: string;
-  status: 'queued' | 'running' | 'completed' | 'cancelled' | 'failed' | 'expired';
+  status: 'queued' | 'running' | 'completed' | 'cancelled' | 'failed' | 'expired' | 'timed_out';
   queuePosition?: number | null;
+  modelId?: string;
+  deviceUsed?: string | null;
   output?: AndyInterpretOutput;
   errorCode?: string;
   errorMessage?: string;

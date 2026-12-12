@@ -3926,7 +3926,11 @@ export default function App() {
             setAndyPhase(nextP);
             return;
           }
-          if (poll.status === 'failed' || poll.status === 'expired') {
+          if (
+            poll.status === 'failed' ||
+            poll.status === 'expired' ||
+            poll.status === 'timed_out'
+          ) {
             throw new Error(
               poll.errorMessage ||
                 'Zadanie interpretacji zakończyło się błędem po stronie Andy AI Engine.'

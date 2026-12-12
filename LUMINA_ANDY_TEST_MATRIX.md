@@ -1,4 +1,4 @@
-# LUMINA-ANDY-01-FIX-01 — Macierz scenariuszy testowych (20 regresji + 12 negatywnych FIX-08)
+# LUMINA-ANDY-01-FIX-02 — Macierz scenariuszy testowych (20 regresji + 12 FIX-08 + 9 FIX-02)
 
 Legenda statusów:
 - **IMPLEMENTED** — zaimplementowane w kodzie i zweryfikowane statycznie.
@@ -42,3 +42,12 @@ Legenda statusów:
 | N10 | Jawne pole `token` lub `raw_token` w `clients.toml` wykryte i odrzucone | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | N11 | Brak naruszenia sekcji `kadra` przy walidacji schematu TOML `[[clients]]` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | N12 | Przekierowanie HTTP 302 do zewnętrznego hosta odrzucone przez `AndyEngineClient` (`REDIRECT_BLOCKED`) oraz usunięty bypass nieloopbackowy | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F2-1 | Prawidłowy zagnieżdżony wynik `JobResultResponse { contract_version, job, result_available: true, result }` (`JobDescriptorResponse` bez `result_available`) -> `PASS` i ustawienie `inferenceConfirmed=true` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F2-2 | Płaski wynik zamiast `JobResultResponse` w `/result` -> `FAIL` (502 `INVALID_JOB_RESULT_CONTRACT`), `inferenceConfirmed=false` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F2-3 | `JobResultResponse.result_available = false` -> brak wykonania (`expired`, `RESULT_UNAVAILABLE`), `inferenceConfirmed=false` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F2-4 | `JobResultResponse.result = null` przy `result_available = true` -> brak wykonania (502 `EMPTY_JOB_RESULT`), `inferenceConfirmed=false` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F2-5 | `result.success = false` w zagnieżdżonym `InferenceExecuteResponse` -> `FAIL` (502 `ENGINE_INFERENCE_FAILED`), `inferenceConfirmed=false` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F2-6 | Niezgodny `request_id` w zagnieżdżonym `result` -> `FAIL` (502 `REQUEST_ID_MISMATCH`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F2-7 | Niezgodny `job_id` w zagnieżdżonym `result` -> `FAIL` (502 `JOB_ID_MISMATCH`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F2-8 | Niezgodny `model_id` lub `capability_id` w zagnieżdżonym `result` -> `FAIL` (502 `MODEL_ID_MISMATCH` / `CAPABILITY_MISMATCH`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F2-9 | Status `TIMED_OUT` z `GET /api/v1/jobs/{job_id}` -> obsłużony jako `timed_out` (`JOB_TIMED_OUT`) bez próby pobrania `/result` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |

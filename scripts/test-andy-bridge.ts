@@ -127,16 +127,26 @@ interface MockJobRecord {
   job_id: string;
   request_id: string;
   client_app: string;
-  status: "queued" | "running" | "completed" | "cancelled" | "failed";
+  model_id: string;
+  status: "queued" | "running" | "completed" | "cancelled" | "failed" | "timed_out";
   polls: number;
   envelope: Record<string, unknown>;
   output?: unknown;
   result_success: boolean;
   result_available: boolean;
+  result_null: boolean;
+  flat_result: boolean;
+  override_request_id?: string;
+  override_job_id?: string;
+  override_model_id?: string;
+  override_capability_id?: string;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
 }
 
 async function main() {
-  console.log("=== LUMINA-ANDY-01-FIX-01 Test Suite [MOCK ENGINE / PYDANTIC CONTRACT — NO LIVE GPU] ===");
+  console.log("=== LUMINA-ANDY-01-FIX-02 Test Suite [MOCK ENGINE / PYDANTIC CONTRACT — NO LIVE GPU] ===");
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lumina-andy-fix-test-"));
   const discoveryPath = path.join(tmpDir, "mcp-bridge.json");
@@ -160,11 +170,17 @@ async function main() {
     job_id: "job-kadra-foreign-001",
     request_id: "kadra-req-001",
     client_app: "kadra",
+    model_id: "siglip2-base-patch16-224",
     status: "running",
     polls: 0,
     envelope: {},
     result_success: true,
     result_available: true,
+    result_null: false,
+    flat_result: false,
+    created_at: new Date().toISOString(),
+    started_at: new Date().toISOString(),
+    finished_at: null,
   });
 
   type MockRoutingVariant =
@@ -180,6 +196,13 @@ async function main() {
     | "hold_queued"
     | "result_success_false"
     | "result_unavailable"
+    | "result_null"
+    | "flat_result"
+    | "mismatch_request_id"
+    | "mismatch_job_id"
+    | "mismatch_model_id"
+    | "mismatch_capability_id"
+    | "job_timed_out"
     | "redirect_external";
 
   let routingVariant: MockRoutingVariant = "normal_unloaded";
@@ -403,15 +426,30 @@ async function main() {
       }
       jobCounter += 1;
       const jobId = `job-lumina-${jobCounter}`;
-      jobs.set(jobId, {
+      const nowIso = new Date().toISOString();
+      const jobRecord: MockJobRecord = {
         job_id: jobId,
         request_id: String(env.request_id),
         client_app: ANDY_CLIENT_APP,
+        model_id: String(env.requested_model_id || ANDY_DEFAULT_MODEL_ID),
         status: "queued",
         polls: 0,
         envelope: env,
         result_success: execVariant !== "result_success_false",
         result_available: execVariant !== "result_unavailable",
+        result_null: execVariant === "result_null",
+        flat_result: execVariant === "flat_result",
+        override_request_id:
+          execVariant === "mismatch_request_id" ? "wrong-request-id-999" : undefined,
+        override_job_id:
+          execVariant === "mismatch_job_id" ? "wrong-job-id-999" : undefined,
+        override_model_id:
+          execVariant === "mismatch_model_id" ? "other-model-v1" : undefined,
+        override_capability_id:
+          execVariant === "mismatch_capability_id" ? "vision.classify" : undefined,
+        created_at: nowIso,
+        started_at: null,
+        finished_at: null,
         output:
           execVariant === "malformed_json"
             ? "{not valid json"
@@ -442,12 +480,18 @@ async function main() {
                   ],
                   executed: false,
                 },
-      });
+      };
+      jobs.set(jobId, jobRecord);
       return json(202, {
+        contract_version: ANDY_CONTRACT_VERSION,
         job_id: jobId,
         request_id: env.request_id,
+        client_app: ANDY_CLIENT_APP,
+        capability_id: ANDY_CAPABILITY_ID,
+        requested_model_id: jobRecord.model_id,
         status: "queued",
         queue_position: 1,
+        created_at: nowIso,
       });
     }
 
@@ -460,7 +504,13 @@ async function main() {
         return json(403, { detail: "Cannot cancel foreign job" });
       }
       job.status = "cancelled";
-      return json(200, { job_id: jid, status: "cancelled" });
+      job.finished_at = new Date().toISOString();
+      return json(200, {
+        contract_version: ANDY_CONTRACT_VERSION,
+        job_id: jid,
+        request_id: job.request_id,
+        status: "cancelled",
+      });
     }
 
     const resultMatch = url.match(/^\/api\/v1\/jobs\/([^/]+)\/result$/);
@@ -468,14 +518,48 @@ async function main() {
       const jid = decodeURIComponent(resultMatch[1]);
       const job = jobs.get(jid);
       if (!job) return json(404, { detail: "Result not found" });
-      return json(200, {
-        success: job.result_success,
+
+      const execResponse = {
         contract_version: ANDY_CONTRACT_VERSION,
-        request_id: job.request_id,
-        capability_id: ANDY_CAPABILITY_ID,
-        model_id: ANDY_DEFAULT_MODEL_ID,
-        error: job.result_success ? null : { code: "INFERENCE_FAILED", message: "Adapter Ollama zwrócił błąd." },
-        output: job.output,
+        request_id: job.override_request_id ?? job.request_id,
+        job_id: job.override_job_id ?? jid,
+        capability_id: job.override_capability_id ?? ANDY_CAPABILITY_ID,
+        model_id: job.override_model_id ?? job.model_id,
+        device_used: "cuda:0",
+        success: job.result_success,
+        output: job.result_success ? job.output : null,
+        error: job.result_success
+          ? null
+          : { code: "INFERENCE_FAILED", message: "Adapter Ollama zwrócił błąd." },
+        duration_ms: 4960,
+        warnings: [],
+      };
+
+      // Negative test: flat InferenceExecuteResponse instead of JobResultResponse
+      if (job.flat_result) {
+        return json(200, execResponse);
+      }
+
+      // Real JobResultResponse contract from Andy AI Engine schemas.py
+      return json(200, {
+        contract_version: ANDY_CONTRACT_VERSION,
+        job: {
+          contract_version: ANDY_CONTRACT_VERSION,
+          job_id: jid,
+          request_id: job.request_id,
+          client_app: job.client_app,
+          capability_id: ANDY_CAPABILITY_ID,
+          requested_model_id: job.model_id,
+          status: job.status,
+          queue_position: 0,
+          created_at: job.created_at,
+          started_at: job.started_at,
+          finished_at: job.finished_at,
+          error_code: null,
+          error_message: null,
+        },
+        result_available: job.result_available,
+        result: job.result_available && !job.result_null ? execResponse : null,
       });
     }
 
@@ -484,20 +568,45 @@ async function main() {
       const jid = decodeURIComponent(statusMatch[1]);
       const job = jobs.get(jid);
       if (!job) return json(404, { detail: "Job not found" });
+
+      const buildDescriptor = (queuePos: number | null, errCode: string | null = null, errMsg: string | null = null) => ({
+        contract_version: ANDY_CONTRACT_VERSION,
+        job_id: jid,
+        request_id: job.request_id,
+        client_app: job.client_app,
+        capability_id: ANDY_CAPABILITY_ID,
+        requested_model_id: job.model_id,
+        status: job.status === "timed_out" ? "TIMED_OUT" : job.status,
+        queue_position: queuePos,
+        created_at: job.created_at,
+        started_at: job.started_at,
+        finished_at: job.finished_at,
+        error_code: errCode,
+        error_message: errMsg,
+      });
+
       if (job.status === "cancelled") {
-        return json(200, { job_id: jid, status: "cancelled" });
+        return json(200, buildDescriptor(0));
       }
       job.polls += 1;
       if (execVariant === "hold_queued") {
         job.status = "queued";
-        return json(200, { job_id: jid, status: "queued", queue_position: 1 });
+        return json(200, buildDescriptor(1));
       }
       if (job.polls === 1) {
         job.status = "running";
-        return json(200, { job_id: jid, status: "running", queue_position: 0 });
+        job.started_at = new Date().toISOString();
+        return json(200, buildDescriptor(0));
+      }
+      if (execVariant === "job_timed_out") {
+        job.status = "timed_out";
+        job.finished_at = new Date().toISOString();
+        return json(200, buildDescriptor(0, "JOB_TIMED_OUT", "Engine przekroczył limit czasu zadania."));
       }
       job.status = "completed";
-      return json(200, { job_id: jid, status: "completed", result_available: job.result_available });
+      job.finished_at = new Date().toISOString();
+      // IMPORTANT: JobDescriptorResponse NEVER contains result_available!
+      return json(200, buildDescriptor(0));
     }
 
     return json(404, { detail: "Not found" });
@@ -653,7 +762,83 @@ async function main() {
     assert.equal(typeof routingReqBody.correlation_id, "string");
     console.log("[MOCK PASS] 1 & 17. Autoryzacja Bearer, RoutingResolve (RESOLVED_EXECUTABLE, model_load_state=unloaded), safeStorage i brak wycieku tokenu");
 
-    // 2 & 3: Async job + app_context as JSON string (no project_id/photo_name) + sync diagnostic
+    // Verify FIX-02-STEP-8: Before any valid inference completes, run ALL negative JobResultResponse & JobStatus checks
+    // and confirm inferenceConfirmed stays false on every failure!
+    const runPollToCompletion = async (variant: MockExecVariant) => {
+      execVariant = variant;
+      const startRes = await (
+        await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
+          method: "POST",
+          headers: uiHeaders,
+          body: JSON.stringify({ command: "Test kontraktu", appContext: makeContext() }),
+        })
+      ).json();
+      await fetch(`${luminaBaseUrl}/api/andy/jobs/${startRes.jobId}`, { headers: uiHeaders });
+      const finalResp = await fetch(`${luminaBaseUrl}/api/andy/jobs/${startRes.jobId}`, {
+        headers: uiHeaders,
+      });
+      execVariant = "normal";
+      const stCheck = await (await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })).json();
+      assert.equal(
+        stCheck.inferenceConfirmed,
+        false,
+        `inferenceConfirmed MUST remain false after negative variant ${variant}`
+      );
+      return finalResp;
+    };
+
+    // Płaski wynik zamiast JobResultResponse -> FAIL (502 INVALID_JOB_RESULT_CONTRACT)
+    const flatRes = await runPollToCompletion("flat_result");
+    assert.equal(flatRes.status, 502);
+    assert.equal((await flatRes.json()).error?.code, "INVALID_JOB_RESULT_CONTRACT");
+
+    // result_available=false -> brak wykonania (status=expired, RESULT_UNAVAILABLE)
+    const unavailRes = await runPollToCompletion("result_unavailable");
+    assert.equal(unavailRes.status, 200);
+    const unavailBody = await unavailRes.json();
+    assert.equal(unavailBody.status, "expired");
+    assert.equal(unavailBody.errorCode, "RESULT_UNAVAILABLE");
+
+    // result=null -> brak wykonania (502 EMPTY_JOB_RESULT)
+    const nullRes = await runPollToCompletion("result_null");
+    assert.equal(nullRes.status, 502);
+    assert.equal((await nullRes.json()).error?.code, "EMPTY_JOB_RESULT");
+
+    // result.success=false -> FAIL (502 ENGINE_INFERENCE_FAILED)
+    const failSuccessRes = await runPollToCompletion("result_success_false");
+    assert.equal(failSuccessRes.status, 502);
+    assert.equal((await failSuccessRes.json()).error?.code, "ENGINE_INFERENCE_FAILED");
+
+    // Niezgodny request_id -> FAIL (502 REQUEST_ID_MISMATCH)
+    const mismatchReqRes = await runPollToCompletion("mismatch_request_id");
+    assert.equal(mismatchReqRes.status, 502);
+    assert.equal((await mismatchReqRes.json()).error?.code, "REQUEST_ID_MISMATCH");
+
+    // Niezgodny job_id -> FAIL (502 JOB_ID_MISMATCH)
+    const mismatchJobRes = await runPollToCompletion("mismatch_job_id");
+    assert.equal(mismatchJobRes.status, 502);
+    assert.equal((await mismatchJobRes.json()).error?.code, "JOB_ID_MISMATCH");
+
+    // Niezgodny model_id -> FAIL (502 MODEL_ID_MISMATCH)
+    const mismatchModelRes = await runPollToCompletion("mismatch_model_id");
+    assert.equal(mismatchModelRes.status, 502);
+    assert.equal((await mismatchModelRes.json()).error?.code, "MODEL_ID_MISMATCH");
+
+    // Niezgodny capability_id -> FAIL (502 CAPABILITY_MISMATCH)
+    const mismatchCapRes = await runPollToCompletion("mismatch_capability_id");
+    assert.equal(mismatchCapRes.status, 502);
+    assert.equal((await mismatchCapRes.json()).error?.code, "CAPABILITY_MISMATCH");
+
+    // JobStatus TIMED_OUT -> status="timed_out", errorCode="JOB_TIMED_OUT", inferenceConfirmed=false
+    const timedOutRes = await runPollToCompletion("job_timed_out");
+    assert.equal(timedOutRes.status, 200);
+    const timedOutBody = await timedOutRes.json();
+    assert.equal(timedOutBody.status, "timed_out");
+    assert.equal(timedOutBody.errorCode, "JOB_TIMED_OUT");
+    assert.equal(lightroom.shadows, 0);
+    console.log("[MOCK PASS] Kontrakt JobDescriptorResponse/JobResultResponse (płaski wynik, result_available=false, result=null, success=false, niezgodne request_id/job_id/model_id/capability_id, TIMED_OUT)");
+
+    // 2 & 3: Prawidłowy zagnieżdżony wynik JobResultResponse -> PASS & ustawia inferenceConfirmed=true
     const startJobRes = await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
       method: "POST",
       headers: uiHeaders,
@@ -680,6 +865,8 @@ async function main() {
     await fetch(`${luminaBaseUrl}/api/andy/jobs/${startedJob.jobId}`, { headers: uiHeaders });
     const poll2 = await (await fetch(`${luminaBaseUrl}/api/andy/jobs/${startedJob.jobId}`, { headers: uiHeaders })).json();
     assert.equal(poll2.status, "completed");
+    assert.equal(poll2.modelId, ANDY_DEFAULT_MODEL_ID);
+    assert.equal(poll2.deviceUsed, "cuda:0");
 
     // After confirmed inference, status reports inferenceConfirmed=true
     const statusAfterInf = await (await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })).json();
@@ -691,7 +878,7 @@ async function main() {
       body: JSON.stringify({ command: "Rozjaśnij cienie", appContext: makeContext(), timeoutSeconds: 30 }),
     });
     assert.equal(syncRes.status, 200);
-    console.log("[MOCK PASS] 2 & 3. app_context jako JSON string bez PII, async jobs, inferenceConfirmed i /api/v1/inference");
+    console.log("[MOCK PASS] 2 & 3. Prawidłowy zagnieżdżony JobResultResponse, app_context JSON string, inferenceConfirmed=true i /api/v1/inference");
 
     // === FIX-08 NEGATIVE TESTS (12/12) ===
     // Neg 1: app_context as object directly to Engine -> 422 FAIL

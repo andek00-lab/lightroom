@@ -22,7 +22,7 @@ Integracja łączy aplikację **Lumina / PhotoClip Pro** (`andek00-lab/lightroom
 5. **Główny przepływ asynchroniczny**:
    - `App.tsx` zapisuje `expectedState = { projectId, stateRevision, historyIndex }`.
    - `POST /api/andy/jobs` -> `POST /api/v1/jobs` w Andy AI Engine (`payload.app_context` jako JSON string, `think: false`).
-   - Odpytywanie `GET /api/andy/jobs/:jobId` -> `GET /api/v1/jobs/{job_id}` (oraz `/result` dopiero po `result_available === true` i z weryfikacją `result.success === true`) z weryfikacją własności zadania (`ownedJobs`) i bieżącej świeżości stanu edytora.
+   - Odpytywanie `GET /api/andy/jobs/:jobId` -> `GET /api/v1/jobs/{job_id}` (`JobDescriptorResponse` bez `result_available`, z obsługą statusów m.in. `TIMED_OUT`), a po `completed` pobranie `GET /api/v1/jobs/{job_id}/result` (`JobResultResponse { contract_version, job, result_available, result }`), walidacja `result_available === true`, `result !== null`, zgodności `request_id`, `job_id`, `capability_id` i `model_id` oraz ustawienie `inferenceConfirmed = true` dopiero po sukcesie.
    - `Anuluj` lub zmiana zakładki/projektu wywołuje `POST /api/andy/jobs/:jobId/cancel` -> `POST /api/v1/jobs/{job_id}/cancel` (wyłącznie dla zadań utworzonych przez `lumina`).
 6. **Walidacja i kompilacja propozycji** (`compileAndyProposal` w `src/shared/andyEngineContract.ts`):
    - Ścisła walidacja schematem Zod (`AndyInterpretOutputSchema`: `executed: false`, brak `reset`, skończone liczby w granicach `ADJUSTMENT_BOUNDS`).
