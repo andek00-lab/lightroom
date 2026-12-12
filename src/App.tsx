@@ -360,6 +360,7 @@ export default function App() {
   const [andyActiveJobId, setAndyActiveJobId] = useState<string | null>(null);
   const andyActiveJobIdRef = useRef<string | null>(null);
   andyActiveJobIdRef.current = andyActiveJobId;
+  const [andyCancelPending, setAndyCancelPending] = useState(false);
   const [andyQueuePosition, setAndyQueuePosition] = useState<number | null>(null);
   const [andyProposal, setAndyProposal] = useState<AndyCompiledProposal | null>(null);
   const [andyClarificationQuestion, setAndyClarificationQuestion] = useState<string | null>(null);
@@ -3684,23 +3685,29 @@ export default function App() {
     });
   }, [activeProjectId, showToast]);
 
-  const handleRefreshAndyStatus = useCallback(async () => {
+  const handleRefreshAndyStatus = useCallback(async (forceRefresh = false) => {
     const client = andyClientRef.current;
     if (!client) return;
     setAndyStatusLoading(true);
     try {
-      const st = await client.getStatus();
+      const st = await client.getStatus(undefined, forceRefresh);
       setAndyStatus(st);
       setAndyDiagnosticsEnabled(Boolean(st.diagnosticsEnabled));
       if (!st.diagnosticsEnabled) {
         setAndyDiagnosticReport(null);
       }
-      setAndyDiagnosticMessage(null);
+      if (st.activeJob) {
+        setAndyActiveJobId(st.activeJob.jobId);
+        andyActiveJobIdRef.current = st.activeJob.jobId;
+        setAndyCancelPending(st.activeJob.cancelPending);
+      }
+      setAndyDiagnosticMessage(st.rateLimited ? st.diagnosticMessage : null);
       const curPhase = andyPhaseRef.current;
       if (
         curPhase === 'engine-unavailable' ||
         curPhase === 'unauthorized' ||
         curPhase === 'engine-reachable' ||
+        curPhase === 'rate-limited' ||
         curPhase === 'ready' ||
         curPhase === 'error'
       ) {
@@ -3718,8 +3725,10 @@ export default function App() {
         andyPhaseRef.current !== 'processing' &&
         andyPhaseRef.current !== 'awaiting-approval'
       ) {
-        andyPhaseRef.current = 'engine-unavailable';
-        setAndyPhase('engine-unavailable');
+        const is429 = err instanceof AndyAssistantRequestError && err.httpStatus === 429;
+        const nextPhase: AndyWorkflowPhase = is429 ? 'rate-limited' : 'engine-unavailable';
+        andyPhaseRef.current = nextPhase;
+        setAndyPhase(nextPhase);
       }
     } finally {
       setAndyStatusLoading(false);
@@ -3802,6 +3811,52 @@ export default function App() {
     [showToast]
   );
 
+  const confirmCancelActiveAndyJob = useCallback(
+    async (
+      jobId: string,
+      targetPhase: 'cancelled' | 'stale' | 'error',
+      messageOnConfirm?: string
+    ): Promise<boolean> => {
+      const client = andyClientRef.current;
+      if (!client) return false;
+      setAndyCancelPending(true);
+      try {
+        const res = await client.cancelInterpretJob(jobId);
+        if (res.confirmed) {
+          if (andyActiveJobIdRef.current === jobId) {
+            setAndyActiveJobId(null);
+            andyActiveJobIdRef.current = null;
+          }
+          setAndyCancelPending(false);
+          setAndyQueuePosition(null);
+          setAndyProposal(null);
+          andyPhaseRef.current = targetPhase;
+          setAndyPhase(targetPhase);
+          if (messageOnConfirm) {
+            setAndyDiagnosticMessage(messageOnConfirm);
+          }
+          return true;
+        }
+        return false;
+      } catch (err) {
+        setAndyCancelPending(true);
+        const is429 = err instanceof AndyAssistantRequestError && err.httpStatus === 429;
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Nie udało się potwierdzić anulowania zadania w Andy AI Engine.';
+        const nextPhase: AndyWorkflowPhase = is429 ? 'rate-limited' : 'error';
+        andyPhaseRef.current = nextPhase;
+        setAndyPhase(nextPhase);
+        setAndyDiagnosticMessage(
+          `${msg} Zadanie ${jobId} pozostaje aktywne — możesz bezpiecznie ponowić anulowanie.`
+        );
+        return false;
+      }
+    },
+    []
+  );
+
   const handleCancelAndy = useCallback(() => {
     andyStaleCancelRef.current = false;
     const jobId = andyActiveJobIdRef.current;
@@ -3814,14 +3869,17 @@ export default function App() {
       res(false);
     }
     if (jobId) {
-      void andyClientRef.current?.cancelInterpretJob(jobId).catch(() => {});
+      // Do NOT clear job_id or declare 'cancelled' before Engine confirms cancellation
+      void confirmCancelActiveAndyJob(jobId, 'cancelled');
+      return;
     }
     setAndyActiveJobId(null);
+    setAndyCancelPending(false);
     setAndyQueuePosition(null);
     setAndyProposal(null);
     andyPhaseRef.current = 'cancelled';
     setAndyPhase('cancelled');
-  }, []);
+  }, [confirmCancelActiveAndyJob]);
 
   const handleApproveAndyProposal = useCallback(() => {
     const resolver = andyApprovalResolveRef.current;
@@ -3843,6 +3901,14 @@ export default function App() {
       const engine = commandEngineRef.current;
       if (!client || !engine) return;
 
+      if (andyActiveJobIdRef.current) {
+        showToast(
+          'Poprzednie zadanie Andy AI nie zostało jeszcze zakończone ani potwierdzone jako anulowane.',
+          'error'
+        );
+        return;
+      }
+
       const text = (commandOverride ?? andyCommandText).trim();
       if (!text) return;
 
@@ -3852,7 +3918,7 @@ export default function App() {
         return;
       }
 
-      // Cancel any previous unfinished run cleanly
+      // Cancel any previous unfinished approval prompt cleanly
       andyJobAbortRef.current?.abort();
       if (andyApprovalResolveRef.current) {
         const oldRes = andyApprovalResolveRef.current;
@@ -3875,8 +3941,12 @@ export default function App() {
       setAndyClarificationQuestion(null);
       setAndyDiagnosticMessage(null);
       setAndyQueuePosition(null);
+      setAndyCancelPending(false);
       andyPhaseRef.current = 'queued';
       setAndyPhase('queued');
+
+      let startedJobId: string | null = null;
+      let jobFinishedOnEngine = false;
 
       try {
         const appContext = buildAndyInterpretAppContext({
@@ -3891,13 +3961,22 @@ export default function App() {
           {
             command: text,
             appContext,
-            timeoutSeconds: 45,
+            timeoutSeconds: 90,
           },
           ac.signal
         );
 
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted) {
+          // If aborted immediately after submit returned jobId, run controlled cancel
+          if (started.jobId) {
+            setAndyActiveJobId(started.jobId);
+            andyActiveJobIdRef.current = started.jobId;
+            void confirmCancelActiveAndyJob(started.jobId, 'cancelled');
+          }
+          return;
+        }
 
+        startedJobId = started.jobId;
         setAndyActiveJobId(started.jobId);
         andyActiveJobIdRef.current = started.jobId;
         setAndyQueuePosition(started.queuePosition ?? null);
@@ -3906,16 +3985,36 @@ export default function App() {
         andyPhaseRef.current = startPhase;
         setAndyPhase(startPhase);
 
-        const deadline = Date.now() + 90_000;
+        const startedAtMs = Date.now();
+        const deadline = startedAtMs + 120_000;
         let finalPoll: Awaited<ReturnType<AndyAssistantClient['pollInterpretJob']>> | null =
           null;
+        let pollIndex = 0;
+        let consecutive429s = 0;
+        let pendingRateLimitWaitMs: number | null = null;
 
         while (!ac.signal.aborted && Date.now() < deadline) {
+          const elapsedMs = Date.now() - startedAtMs;
+          const waitMs =
+            pendingRateLimitWaitMs !== null
+              ? pendingRateLimitWaitMs
+              : pollIndex === 0
+                ? 1500
+                : elapsedMs < 15_000
+                  ? 2000
+                  : elapsedMs < 30_000
+                    ? 3500
+                    : 5000;
+          pendingRateLimitWaitMs = null;
+
+          const boundedWaitMs = Math.min(waitMs, Math.max(0, deadline - Date.now()));
+          if (boundedWaitMs <= 0) break;
+
           await new Promise<void>((resolve) => {
             const timer = window.setTimeout(() => {
               ac.signal.removeEventListener('abort', onAbortWait);
               resolve();
-            }, 350);
+            }, boundedWaitMs);
             const onAbortWait = () => {
               window.clearTimeout(timer);
               resolve();
@@ -3932,17 +4031,38 @@ export default function App() {
             live.historyIndex !== expectedState.historyIndex
           ) {
             andyStaleCancelRef.current = true;
-            void client.cancelInterpretJob(started.jobId).catch(() => {});
             andyExpectedStateRef.current = null;
-            setAndyActiveJobId(null);
-            setAndyQueuePosition(null);
-            setAndyProposal(null);
-            andyPhaseRef.current = 'stale';
-            setAndyPhase('stale');
+            await confirmCancelActiveAndyJob(started.jobId, 'stale');
             return;
           }
 
-          const poll = await client.pollInterpretJob(started.jobId, ac.signal);
+          pollIndex += 1;
+          let poll: Awaited<ReturnType<AndyAssistantClient['pollInterpretJob']>>;
+          try {
+            poll = await client.pollInterpretJob(started.jobId, ac.signal);
+            consecutive429s = 0;
+            setAndyDiagnosticMessage(null);
+          } catch (pollErr) {
+            if (ac.signal.aborted) return;
+            if (pollErr instanceof AndyAssistantRequestError && pollErr.httpStatus === 429) {
+              consecutive429s += 1;
+              const backoffMs =
+                typeof pollErr.retryAfterSeconds === 'number' && pollErr.retryAfterSeconds > 0
+                  ? Math.min(60_000, Math.max(1500, pollErr.retryAfterSeconds * 1000))
+                  : Math.min(30_000, 5000 * Math.pow(2, consecutive429s - 1));
+              if (consecutive429s <= 4 && Date.now() + backoffMs < deadline) {
+                pendingRateLimitWaitMs = backoffMs;
+                andyPhaseRef.current = 'rate-limited';
+                setAndyPhase('rate-limited');
+                setAndyDiagnosticMessage(
+                  `${pollErr.message} Kolejne sprawdzenie statusu za ${Math.ceil(backoffMs / 1000)} s.`
+                );
+                continue;
+              }
+            }
+            throw pollErr;
+          }
+
           if (ac.signal.aborted) return;
 
           setAndyQueuePosition(poll.queuePosition ?? null);
@@ -3957,8 +4077,11 @@ export default function App() {
             continue;
           }
           if (poll.status === 'cancelled') {
+            jobFinishedOnEngine = true;
             andyExpectedStateRef.current = null;
             setAndyActiveJobId(null);
+            andyActiveJobIdRef.current = null;
+            setAndyCancelPending(false);
             setAndyQueuePosition(null);
             const nextP: AndyWorkflowPhase = andyStaleCancelRef.current
               ? 'stale'
@@ -3972,12 +4095,14 @@ export default function App() {
             poll.status === 'expired' ||
             poll.status === 'timed_out'
           ) {
+            jobFinishedOnEngine = true;
             throw new Error(
               poll.errorMessage ||
                 'Zadanie interpretacji zakończyło się błędem po stronie Andy AI Engine.'
             );
           }
           if (poll.status === 'completed') {
+            jobFinishedOnEngine = true;
             finalPoll = poll;
             break;
           }
@@ -3986,9 +4111,14 @@ export default function App() {
         if (ac.signal.aborted) return;
 
         if (!finalPoll || !finalPoll.output) {
-          throw new Error(
-            'Przekroczono czas oczekiwania na wynik zadania w Andy AI Engine.'
+          // Timeout during polling -> controlled cancellation of our active job
+          andyExpectedStateRef.current = null;
+          await confirmCancelActiveAndyJob(
+            started.jobId,
+            'error',
+            'Przekroczono czas oczekiwania na wynik zadania w Andy AI Engine. Wysłano anulowanie zadania.'
           );
+          return;
         }
 
         if (finalPoll.diagnosticReport !== undefined) {
@@ -3997,6 +4127,7 @@ export default function App() {
 
         setAndyActiveJobId(null);
         andyActiveJobIdRef.current = null;
+        setAndyCancelPending(false);
         setAndyQueuePosition(null);
 
         const latestBeforeCompile = engine.getState();
@@ -4053,8 +4184,25 @@ export default function App() {
             : 'Zastosowano korekcję Andy AI (+1 krok Undo).'
         );
       } catch (err) {
-        setAndyActiveJobId(null);
-        andyActiveJobIdRef.current = null;
+        const resultStageTerminalErrors = new Set([
+          'INVALID_OUTPUT_SCHEMA',
+          'INVALID_MODEL_JSON',
+          'INVALID_JOB_RESULT_CONTRACT',
+          'EMPTY_JOB_RESULT',
+          'ENGINE_INFERENCE_FAILED',
+          'CONTRACT_MISMATCH',
+          'REQUEST_ID_MISMATCH',
+          'JOB_ID_MISMATCH',
+          'MODEL_ID_MISMATCH',
+          'CAPABILITY_MISMATCH',
+        ]);
+        const isTerminalResultFailure =
+          err instanceof AndyAssistantRequestError && resultStageTerminalErrors.has(err.code);
+        if (jobFinishedOnEngine || isTerminalResultFailure) {
+          setAndyActiveJobId(null);
+          andyActiveJobIdRef.current = null;
+          setAndyCancelPending(false);
+        }
         setAndyQueuePosition(null);
 
         if (
@@ -4072,9 +4220,12 @@ export default function App() {
           ac.signal.aborted ||
           (err instanceof CommandExecutionError && err.code === 'CANCELLED')
         ) {
-          andyExpectedStateRef.current = null;
-          andyPhaseRef.current = 'cancelled';
-          setAndyPhase('cancelled');
+          // If handleCancelAndy aborted the run with an active job, keep job until confirmed cancelled
+          if (!andyActiveJobIdRef.current) {
+            andyExpectedStateRef.current = null;
+            andyPhaseRef.current = 'cancelled';
+            setAndyPhase('cancelled');
+          }
           return;
         }
 
@@ -4091,9 +4242,22 @@ export default function App() {
           return;
         }
 
+        // If polling failed unexpectedly while Engine job is still unconfirmed, attempt controlled cancel
+        if (startedJobId && !jobFinishedOnEngine && !isTerminalResultFailure) {
+          const errMsg =
+            err instanceof Error
+              ? err.message
+              : 'Nie udało się odczytać wyniku zadania z Andy AI Engine.';
+          andyExpectedStateRef.current = null;
+          await confirmCancelActiveAndyJob(startedJobId, 'error', errMsg);
+          return;
+        }
+
         andyExpectedStateRef.current = null;
-        andyPhaseRef.current = 'error';
-        setAndyPhase('error');
+        const is429 = err instanceof AndyAssistantRequestError && err.httpStatus === 429;
+        const nextPhase: AndyWorkflowPhase = is429 ? 'rate-limited' : 'error';
+        andyPhaseRef.current = nextPhase;
+        setAndyPhase(nextPhase);
         const msg =
           err instanceof Error
             ? err.message
@@ -4118,7 +4282,7 @@ export default function App() {
             err.code === 'UNAUTHORIZED' ||
             err.code === 'FORBIDDEN')
         ) {
-          void handleRefreshAndyStatus();
+          void handleRefreshAndyStatus(false);
         }
       } finally {
         if (andyJobAbortRef.current === ac) {
@@ -4126,7 +4290,13 @@ export default function App() {
         }
       }
     },
-    [andyCommandText, andyStatus?.connectionState, handleRefreshAndyStatus, showToast]
+    [
+      andyCommandText,
+      andyStatus?.connectionState,
+      confirmCancelActiveAndyJob,
+      handleRefreshAndyStatus,
+      showToast,
+    ]
   );
 
   const handleRunAndySyncDiagnostic = useCallback(async () => {
@@ -4181,10 +4351,10 @@ export default function App() {
     }
   }, [showToast]);
 
-  // Refresh Andy Engine status when opening the Andy AI module
+  // Refresh Andy Engine status when opening the Andy AI module (uses server cache)
   useEffect(() => {
     if (leftModule === 'andy-ai') {
-      void handleRefreshAndyStatus();
+      void handleRefreshAndyStatus(false);
     } else if (
       andyPhaseRef.current === 'queued' ||
       andyPhaseRef.current === 'processing' ||
@@ -4222,15 +4392,17 @@ export default function App() {
         res(false);
       }
       if (activeJob) {
-        void andyClientRef.current?.cancelInterpretJob(activeJob).catch(() => {});
+        void confirmCancelActiveAndyJob(activeJob, 'stale');
+        return;
       }
       setAndyActiveJobId(null);
+      setAndyCancelPending(false);
       setAndyQueuePosition(null);
       setAndyProposal(null);
       andyPhaseRef.current = 'stale';
       setAndyPhase('stale');
     }
-  }, [activeProjectId, currentStateRevision]);
+  }, [activeProjectId, currentStateRevision, confirmCancelActiveAndyJob]);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#121214] text-[#ECECEF] overflow-hidden">
@@ -4479,6 +4651,7 @@ export default function App() {
             phase: andyPhase,
             commandText: andyCommandText,
             activeJobId: andyActiveJobId,
+            cancelPending: andyCancelPending,
             queuePosition: andyQueuePosition,
             proposal: andyProposal,
             clarificationQuestion: andyClarificationQuestion,
@@ -4488,7 +4661,7 @@ export default function App() {
             activeProjectName: activePhoto?.name ?? 'Projekt Lumina',
             hasActivePhoto: Boolean(activePhoto),
             onChangeCommandText: setAndyCommandText,
-            onRefreshStatus: handleRefreshAndyStatus,
+            onRefreshStatus: () => void handleRefreshAndyStatus(true),
             onSaveConfig: handleSaveAndyConfig,
             onToggleDiagnostics: handleToggleAndyDiagnostics,
             onInterpret: handleInterpretAndy,

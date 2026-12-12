@@ -1,4 +1,4 @@
-# LUMINA-ANDY-01-FIX-02 + FIX-03 — Macierz scenariuszy testowych (20 regresji + 12 FIX-08 + 9 FIX-02 + 9 FIX-03)
+# LUMINA-ANDY-01 — Macierz scenariuszy testowych (20 regresji + 12 FIX-08 + 9 FIX-02 + 9 FIX-03 + 9 FIX-04)
 
 Legenda statusów:
 - **IMPLEMENTED** — zaimplementowane w kodzie i zweryfikowane statycznie.
@@ -60,3 +60,12 @@ Legenda statusów:
 | F3-7 | Wartość poza zakresem (`exposure: 99`) -> odrzucone | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | F3-8 | Diagnostyka pre-Zod: domyślnie wyłączona (`false`), włączona tylko w RAM (brak zapisu na dysk), raport z 12 polami i wszystkimi `zodErrors` bez tokenów, nagłówków, PII, nazw plików/ścieżek i obrazów | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | F3-9 | Zero mutacji `lightroom`, historii Undo/Redo oraz `stateRevision` po odrzuceniu nieprawidłowej odpowiedzi | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F4-1 | Buforowanie statusu 20 s, deduplikacja single-flight (5 równoległych `?force=1` -> 1 sonda Engine) oraz przełącznik diagnostyki RAM (0 zapytań do Engine) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F4-2 | Unieważnienie cache przy zmianie URL/tokenu/modelu | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F4-3 | Pominięcie `/api/v1/info`, `/capabilities`, `/routing/resolve` podczas aktywnego zadania (`activeJob`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F4-4 | HTTP 429 dla `/api/v1/info` -> stan `rate-limited` z polskim komunikatem, oknem cooldown, `statusStale=true` oraz zachowaniem ostatniego potwierdzonego `modelReady=true` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F4-5 | Rozróżnianie HTTP 429 (`RATE_LIMITED`, `RATE_LIMIT_MAX_ACTIVE_JOBS`, `RATE_LIMIT_QUEUE_OVERLOADED`) z `Retry-After` oraz brak auto-retry `POST /api/v1/jobs` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F4-6 | Budżet adaptacyjnego pollingu (1500/2000/3500/5000 ms): inferencja 10 s (<=8), 30 s (<=15), 45 s (<=18) oraz 3 kolejne polecenia w oknie 60 req/60s bez HTTP 429 | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (żywy Qwen 45 s) |
+| F4-7 | HTTP 429 w trakcie pollingu (`Retry-After: 1`) -> bezpieczne wznowienie po oknie czasu bez duplikatu `POST /jobs`, z 1 krokiem Undo | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F4-8 | HTTP 429 podczas anulowania -> zachowanie `jobId` (`cancelPending=true`), ponowienie anulowania zwraca `confirmed=true` i `activeJob=null` (zero osieroconych zadań) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F4-9 | Zachowanie pełnego raportu diagnostycznego FIX-03 po przejściu przez obsługę HTTP 429 (FIX-04) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |

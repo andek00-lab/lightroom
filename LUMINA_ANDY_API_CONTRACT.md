@@ -101,11 +101,26 @@ Adapter `ollama/adapter.py` po stronie Engine może dołączać do `output` obie
 
 Wszystkie trasy wymagają `mcpHub.uiAuthMiddlewares` (`127.0.0.1`, Same-Origin, `X-Lumina-UI: 1`, `Authorization: Bearer <uiToken>`). Brak generycznego proxy HTTP.
 
-- `GET /api/andy/status` — zwraca `AndyStatusResponse` (zawiera `diagnosticsEnabled`, nigdy nie zwraca tokenu Bearer).
-- `POST /api/andy/config` — aktualizuje `engineUrl`, `modelId`, `token`, `clearToken` lub `diagnosticsEnabled`; szyfruje token przez `safeStorage`, gdy jest dostępne. Flaga `diagnosticsEnabled` działa **wyłącznie w pamięci RAM** (domyślnie `false`, nigdy nie jest zapisywana na dysk).
+- `GET /api/andy/status` (oraz `?force=1`) — zwraca `AndyStatusResponse` z 20-sekundowym buforem cache i deduplikacją single-flight (nigdy nie zwraca tokenu Bearer). Podczas aktywnego zadania (`queued`/`running`/`cancel-pending`) pomija odpytywanie `/info`, `/capabilities` i `/routing/resolve`. W odpowiedzi uwzględnia m.in. `diagnosticsEnabled`, `rateLimited`, `rateLimitKind`, `retryAfterSeconds`, `rateLimitedUntil`, `statusStale`, `lastConfirmedAt` oraz `activeJob`.
+- `POST /api/andy/config` — aktualizuje `engineUrl`, `modelId`, `token`, `clearToken` lub `diagnosticsEnabled`; szyfruje token przez `safeStorage`, gdy jest dostępne. Zmiana wyłącznie `diagnosticsEnabled` działa w pamięci RAM i zwraca lokalną migawkę statusu **bez żadnego zapytania do Engine**. Zmiana `engineUrl`, `modelId` lub tokenu unieważnia cache statusu.
 - `GET /api/andy/diagnostic` — zwraca ostatni raport diagnostyczny z pamięci RAM (`{ ok: true, report }`) wyłącznie wtedy, gdy `diagnosticsEnabled === true`. Raport obejmuje `request_id`, `job_id`, `capability_id`, `model_id`, `device_used`, `duration_ms`, `payload.command`, `payload.app_context`, `payload.available_actions`, surowe `output` przed walidacją Zod, `metrics` oraz wszystkie `zodErrors`. Tokeny Bearer, nagłówki autoryzacji, dane osobowe, nazwy plików/ścieżki oraz dane obrazów (`data:image/...`) są wycinane przed zwróceniem raportu.
-- `POST /api/andy/jobs` — wysyła zadanie do `/api/v1/jobs` i rejestruje `jobId` w `ownedJobs`.
-- `GET /api/andy/jobs/:jobId` — sprawdza `ownedJobs`, odpytuje Engine i przy `completed` pobiera i waliduje `/result`.
-- `POST /api/andy/jobs/:jobId/cancel` — sprawdza `ownedJobs` (403 `JOB_NOT_OWNED` dla cudzych zadań) i wywołuje `/api/v1/jobs/{id}/cancel`.
+- `POST /api/andy/jobs` — wysyła zadanie do `/api/v1/jobs` (`timeout_seconds: 90`) i rejestruje `jobId` w `ownedJobs`. Nigdy nie wykonuje automatycznego ponowienia (`auto-retry`) przy HTTP 429 ani po niepewnej odpowiedzi, aby nie wywołać podwójnej inferencji ani podwójnej mutacji.
+- `GET /api/andy/jobs/:jobId` — sprawdza `ownedJobs`, stosuje deduplikację równoległych zapytań o to samo `jobId`, odpytuje Engine i przy `completed` pobiera i waliduje `/result`.
+- `POST /api/andy/jobs/:jobId/cancel` — sprawdza `ownedJobs` (403 `JOB_NOT_OWNED` dla cudzych zadań) i wywołuje `/api/v1/jobs/{id}/cancel` (single-flight). Przy HTTP 429 lub błędzie sieci zachowuje `jobId` jako `cancel-pending` (`confirmed: false`), bez fałszywego ogłoszenia anulowania.
 - `POST /api/andy/test-sync` — wywołuje diagnostycznie `/api/v1/inference` bez modyfikacji stanu edytora.
+
+---
+
+## 5. Limity RBAC (60/60s, `max_active_jobs=1`), adaptacyjny polling i HTTP 429 (FIX-04)
+
+- **Adaptacyjny harmonogram odpytywania (`src/App.tsx`)**:
+  - Pierwsze zapytanie o status zadania: **1500 ms** po utworzeniu zadania.
+  - Kolejne zapytania (do 15 s): **2000 ms**.
+  - Zadania dłuższe (15–30 s): **3500 ms**; powyżej 30 s: **5000 ms** (deadline po stronie UI: 120 s, `timeout_seconds: 90`).
+  - Brak równoległych odpytań o to samo `job_id`; aktywne `AbortController` natychmiast przerywa odczekiwanie po kliknięciu **Anuluj**.
+  - Szacowany koszt zapytań do Engine: ~8 (10 s), ~15 (30 s), ~18 (45 s) — poniżej limitu `60 / 60s` nawet dla 3 kolejnych poleceń.
+- **Rozróżnianie HTTP 429 (`RATE_LIMITED`, `RATE_LIMIT_MAX_ACTIVE_JOBS`, `RATE_LIMIT_QUEUE_OVERLOADED`)**:
+  - Klient odczytuje nagłówek HTTP `Retry-After` (lub pole `retry_after_seconds`/`retry_after` w JSON) i przekazuje go w odpowiedzi `/api/andy/*` (zarówno w nagłówku `Retry-After`, jak i w obiekcie błędu).
+  - Status `rate-limited` w UI zachowuje ostatni potwierdzony stan modelu (`routingReady`, `modelReady`, `resolvedModelId`, `lastConfirmedAt`) ze znacznikiem nieaktualności (`statusStale=true`) oraz wyświetla komunikat: *„Przekroczono limit zapytań do Andy AI Engine. Ponowne sprawdzenie będzie możliwe po odnowieniu limitu.”* — HTTP 429 nigdy nie oznacza, że model przestał być gotowy.
+
 

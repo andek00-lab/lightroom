@@ -116,12 +116,21 @@ export interface AndyEngineRoutesOptions {
 
 function sendAndyError(res: Response, err: unknown) {
   if (err instanceof AndyEngineClientError) {
+    if (err.httpStatus === 429 && err.retryAfterSeconds) {
+      res.setHeader("Retry-After", String(err.retryAfterSeconds));
+    }
     return res.status(err.httpStatus).json({
       ok: false,
       error: {
         code: err.code,
         message: err.message,
         ...(err.zodErrors ? { zodErrors: err.zodErrors } : {}),
+        ...(err.retryAfterSeconds !== undefined
+          ? { retryAfterSeconds: err.retryAfterSeconds }
+          : {}),
+        ...(err.rateLimitKind !== undefined
+          ? { rateLimitKind: err.rateLimitKind }
+          : {}),
         ...(err.diagnosticReport !== undefined
           ? { diagnosticReport: err.diagnosticReport }
           : {}),
@@ -146,17 +155,18 @@ export function attachAndyEngineRoutes(
   const client = opts.client ?? new AndyEngineClient();
   const guard = opts.uiAuthMiddlewares;
 
-  // 1. Live Engine / RBAC / Routing readiness status (never returns Bearer token)
-  app.get("/api/andy/status", ...guard, async (_req, res) => {
+  // 1. Live Engine / RBAC / Routing readiness status (cached 20s + single-flight; never returns Bearer token)
+  app.get("/api/andy/status", ...guard, async (req, res) => {
     try {
-      const status = await client.getStatus();
+      const forceRefresh = req.query.force === "1" || req.query.force === "true";
+      const status = await client.getStatus({ forceRefresh });
       return res.json(status);
     } catch (err) {
       return sendAndyError(res, err);
     }
   });
 
-  // 2. Configure Engine URL / Bearer token / model (persisted via Electron safeStorage if available)
+  // 2. Configure Engine URL / Bearer token / model / RAM diagnostics toggle
   app.post("/api/andy/config", ...guard, async (req, res) => {
     const parsed = ConfigUpdateSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -170,8 +180,19 @@ export function attachAndyEngineRoutes(
     }
 
     try {
-      client.updateConfig(parsed.data);
-      const status = await client.getStatus();
+      const d = parsed.data;
+      const isDiagnosticsOnly =
+        d.diagnosticsEnabled !== undefined &&
+        d.engineUrl === undefined &&
+        d.token === undefined &&
+        d.clearToken === undefined &&
+        d.modelId === undefined;
+
+      client.updateConfig(d);
+      if (isDiagnosticsOnly) {
+        return res.json(client.getStatusSnapshotWithoutEngineProbe());
+      }
+      const status = await client.getStatus({ forceRefresh: true });
       return res.json(status);
     } catch (err) {
       return sendAndyError(res, err);

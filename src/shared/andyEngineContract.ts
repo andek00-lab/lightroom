@@ -892,16 +892,26 @@ export function compileAndyProposal(
   };
 }
 
+export type AndyRateLimitKind =
+  | 'client-rate-limit'
+  | 'max-active-jobs'
+  | 'queue-overloaded';
+
+export const ANDY_RATE_LIMITED_STATUS_MESSAGE =
+  'Przekroczono limit zapytań do Andy AI Engine. Ponowne sprawdzenie będzie możliwe po odnowieniu limitu.';
+
 export type AndyUiConnectionState =
   | 'engine-unavailable'
   | 'unauthorized'
   | 'engine-reachable'
+  | 'rate-limited'
   | 'ready';
 
 export type AndyWorkflowPhase =
   | 'engine-unavailable'
   | 'unauthorized'
   | 'engine-reachable'
+  | 'rate-limited'
   | 'ready'
   | 'queued'
   | 'processing'
@@ -936,6 +946,12 @@ export interface AndyDiagnosticReport {
   errorMessage: string | null;
 }
 
+export interface AndyActiveJobSummary {
+  jobId: string;
+  status: string;
+  cancelPending: boolean;
+}
+
 export interface AndyStatusResponse {
   engineUrl: string;
   clientApp: typeof ANDY_CLIENT_APP;
@@ -959,6 +975,13 @@ export interface AndyStatusResponse {
   inferenceConfirmed: boolean;
   modelReady: boolean;
   resolvedModelId: string | null;
+  rateLimited: boolean;
+  rateLimitKind: AndyRateLimitKind | null;
+  retryAfterSeconds: number | null;
+  rateLimitedUntil: string | null;
+  statusStale: boolean;
+  lastConfirmedAt: string | null;
+  activeJob: AndyActiveJobSummary | null;
   diagnosticMessage: string;
   lastCheckedAt: string;
 }

@@ -164,7 +164,9 @@ async function main() {
     },
   };
 
-  const seenRequests: Array<{ method: string; url: string; headers: http.IncomingHttpHeaders; body: unknown }> = [];
+  const seenRequests: Array<{ method: string; url: string; headers: http.IncomingHttpHeaders; body: unknown; timestampMs: number }> = [];
+  const apiV1Timestamps: number[] = [];
+  let enforce60Per60Limiter = false;
   const jobs = new Map<string, MockJobRecord>();
   jobs.set("job-kadra-foreign-001", {
     job_id: "job-kadra-foreign-001",
@@ -204,9 +206,17 @@ async function main() {
     | "mismatch_capability_id"
     | "job_timed_out"
     | "redirect_external";
+  type MockRateLimitVariant =
+    | "none"
+    | "info_429"
+    | "poll_once_429"
+    | "max_active_jobs_429"
+    | "queue_overloaded_429"
+    | "cancel_429_once";
 
   let routingVariant: MockRoutingVariant = "normal_unloaded";
   let execVariant: MockExecVariant = "normal";
+  let rateLimitVariant: MockRateLimitVariant = "none";
   let nextMockOutput: unknown = null;
   let jobCounter = 0;
 
@@ -225,15 +235,17 @@ async function main() {
     }
 
     const url = req.url || "/";
+    const nowMs = Date.now();
     seenRequests.push({
       method: req.method || "GET",
       url,
       headers: req.headers,
       body: parsedBody,
+      timestampMs: nowMs,
     });
 
-    const json = (code: number, payload: unknown) => {
-      res.writeHead(code, { "Content-Type": "application/json" });
+    const json = (code: number, payload: unknown, extraHeaders: Record<string, string> = {}) => {
+      res.writeHead(code, { "Content-Type": "application/json", ...extraHeaders });
       res.end(JSON.stringify(payload));
     };
 
@@ -255,7 +267,34 @@ async function main() {
       return json(401, { detail: "Invalid or missing Bearer token" });
     }
 
+    if (enforce60Per60Limiter && url.startsWith("/api/v1/")) {
+      while (apiV1Timestamps.length > 0 && nowMs - apiV1Timestamps[0] >= 60_000) {
+        apiV1Timestamps.shift();
+      }
+      apiV1Timestamps.push(nowMs);
+      if (apiV1Timestamps.length > 60) {
+        return json(
+          429,
+          {
+            error_code: "RATE_LIMIT_EXCEEDED",
+            detail: "Rate limit 60 requests per 60 seconds exceeded for client lumina",
+          },
+          { "Retry-After": "15" }
+        );
+      }
+    }
+
     if (url === "/api/v1/info" && req.method === "GET") {
+      if (rateLimitVariant === "info_429") {
+        return json(
+          429,
+          {
+            error_code: "RATE_LIMIT_EXCEEDED",
+            detail: "Client lumina exceeded 60 requests / 60s window",
+          },
+          { "Retry-After": "12" }
+        );
+      }
       return json(200, { version: "0.7.0", client_app: "lumina" });
     }
 
@@ -419,6 +458,27 @@ async function main() {
     }
 
     if (url === "/api/v1/jobs" && req.method === "POST") {
+      if (rateLimitVariant === "max_active_jobs_429") {
+        return json(
+          429,
+          {
+            error_code: "MAX_ACTIVE_JOBS_EXCEEDED",
+            detail: "Client lumina exceeded max_active_jobs=1",
+          },
+          { "Retry-After": "4" }
+        );
+      }
+      if (rateLimitVariant === "queue_overloaded_429") {
+        return json(
+          429,
+          {
+            error_code: "QUEUE_OVERLOADED",
+            detail: "Engine job queue capacity exceeded",
+            retry_after_seconds: 7,
+          },
+          { "Retry-After": "7" }
+        );
+      }
       const env = parsedBody as Record<string, unknown>;
       const payloadErr = validateEnvelopePayload(env);
       if (payloadErr) {
@@ -497,6 +557,17 @@ async function main() {
 
     const cancelMatch = url.match(/^\/api\/v1\/jobs\/([^/]+)\/cancel$/);
     if (cancelMatch && req.method === "POST") {
+      if (rateLimitVariant === "cancel_429_once") {
+        rateLimitVariant = "none";
+        return json(
+          429,
+          {
+            error_code: "RATE_LIMIT_EXCEEDED",
+            detail: "Rate limit during job cancellation",
+          },
+          { "Retry-After": "2" }
+        );
+      }
       const jid = decodeURIComponent(cancelMatch[1]);
       const job = jobs.get(jid);
       if (!job) return json(404, { detail: "Job not found" });
@@ -565,6 +636,17 @@ async function main() {
 
     const statusMatch = url.match(/^\/api\/v1\/jobs\/([^/]+)$/);
     if (statusMatch && req.method === "GET") {
+      if (rateLimitVariant === "poll_once_429") {
+        rateLimitVariant = "none";
+        return json(
+          429,
+          {
+            error_code: "RATE_LIMIT_EXCEEDED",
+            detail: "Rate limit during job status polling",
+          },
+          { "Retry-After": "1" }
+        );
+      }
       const jid = decodeURIComponent(statusMatch[1]);
       const job = jobs.get(jid);
       if (!job) return json(404, { detail: "Job not found" });
@@ -911,30 +993,30 @@ async function main() {
     });
     assert.equal(neg2Res.status, 422, "Mock Engine must reject client_app in RoutingResolveRequest with 422");
 
-    // Neg 3: Missing decision_status -> not ready
+    // Neg 3: Missing decision_status -> not ready (force=1 bypasses 20s cache)
     routingVariant = "missing_decision_status";
-    const neg3Status = await (await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })).json();
+    const neg3Status = await (await fetch(`${luminaBaseUrl}/api/andy/status?force=1`, { headers: uiHeaders })).json();
     assert.equal(neg3Status.routingReady, false);
     assert.equal(neg3Status.modelReady, false);
     assert.notEqual(neg3Status.connectionState, "ready");
 
     // Neg 4: inference_ready=false -> not ready
     routingVariant = "inference_not_ready";
-    const neg4Status = await (await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })).json();
+    const neg4Status = await (await fetch(`${luminaBaseUrl}/api/andy/status?force=1`, { headers: uiHeaders })).json();
     assert.equal(neg4Status.routingReady, false);
     assert.equal(neg4Status.modelReady, false);
     assert.notEqual(neg4Status.connectionState, "ready");
 
     // Neg 5: selected_model_id != Qwen -> not ready
     routingVariant = "wrong_selected_model";
-    const neg5Status = await (await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })).json();
+    const neg5Status = await (await fetch(`${luminaBaseUrl}/api/andy/status?force=1`, { headers: uiHeaders })).json();
     assert.equal(neg5Status.routingReady, false);
     assert.equal(neg5Status.modelReady, false);
     assert.notEqual(neg5Status.connectionState, "ready");
 
     // Neg 6: fallback_used=true -> not ready (also verify pure evaluator directly)
     routingVariant = "fallback_used";
-    const neg6Status = await (await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })).json();
+    const neg6Status = await (await fetch(`${luminaBaseUrl}/api/andy/status?force=1`, { headers: uiHeaders })).json();
     assert.equal(neg6Status.routingReady, false);
     assert.equal(neg6Status.modelReady, false);
     assert.notEqual(neg6Status.connectionState, "ready");
@@ -1420,6 +1502,338 @@ mcp_allowed = false
     assert.equal(historyIdx, historyIdxBefore, "Rejected outputs must NEVER move history index");
     assert.equal(stateRevision, revBefore, "Rejected outputs must NEVER bump stateRevision");
     console.log("[MOCK PASS] FIX-03 (1..9): separacja metrics, przykłady Qwen A/B/C, pełne błędy Zod, diagnostyka RAM bez sekretów/PII/plików, zero mutacji po odrzuceniu");
+
+    // === LUMINA-ANDY-01-FIX-04 TESTS (Rate limiting 60/60s, adaptive polling, status cache, 429 handling, cancel-pending lifecycle) ===
+    // F4-1: 20s status cache + RAM diagnostics toggle with ZERO Engine calls + single-flight deduplication
+    routingVariant = "normal_unloaded";
+    execVariant = "normal";
+    rateLimitVariant = "none";
+    const warmStatus = await (await fetch(`${luminaBaseUrl}/api/andy/status?force=1`, { headers: uiHeaders })).json();
+    assert.equal(warmStatus.connectionState, "ready");
+    assert.equal(warmStatus.routingReady, true);
+    assert.equal(warmStatus.modelReady, true);
+    assert.equal(warmStatus.statusStale, false);
+    assert.equal(typeof warmStatus.lastConfirmedAt, "string");
+
+    const engineCountBeforeCache = seenRequests.length;
+    for (let i = 0; i < 3; i += 1) {
+      const cachedRes = await (await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })).json();
+      assert.equal(cachedRes.connectionState, "ready");
+    }
+    await fetch(`${luminaBaseUrl}/api/andy/config`, {
+      method: "POST",
+      headers: uiHeaders,
+      body: JSON.stringify({ diagnosticsEnabled: true }),
+    });
+    await fetch(`${luminaBaseUrl}/api/andy/config`, {
+      method: "POST",
+      headers: uiHeaders,
+      body: JSON.stringify({ diagnosticsEnabled: false }),
+    });
+    assert.equal(
+      seenRequests.length,
+      engineCountBeforeCache,
+      "Unforced status checks (20s cache) and RAM diagnostics toggle must issue ZERO Engine requests"
+    );
+
+    // Single-flight deduplication across 5 concurrent ?force=1 status checks
+    const infoCountBeforeConcurrent = seenRequests.filter((r) => r.url === "/api/v1/info").length;
+    const concurrentStatuses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        fetch(`${luminaBaseUrl}/api/andy/status?force=1`, { headers: uiHeaders }).then((r) => r.json())
+      )
+    );
+    const infoCountAfterConcurrent = seenRequests.filter((r) => r.url === "/api/v1/info").length;
+    assert.equal(
+      infoCountAfterConcurrent - infoCountBeforeConcurrent,
+      1,
+      "5 concurrent forced status requests must share 1 single-flight Engine probe"
+    );
+    for (const st of concurrentStatuses) {
+      assert.equal(st.connectionState, "ready");
+    }
+
+    // F4-2: Cache invalidation on token/model change + active job skips /info, /capabilities, /routing/resolve
+    const modelSwitchRes = await (
+      await fetch(`${luminaBaseUrl}/api/andy/config`, {
+        method: "POST",
+        headers: uiHeaders,
+        body: JSON.stringify({ modelId: ANDY_DEFAULT_MODEL_ID }),
+      })
+    ).json();
+    assert.equal(modelSwitchRes.connectionState, "ready");
+
+    execVariant = "hold_queued";
+    const activeQueuedJob = await (
+      await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
+        method: "POST",
+        headers: uiHeaders,
+        body: JSON.stringify({ command: "Kontrast", appContext: makeContext() }),
+      })
+    ).json();
+    const infoBeforeActiveStatus = seenRequests.filter((r) => r.url === "/api/v1/info").length;
+    const capsBeforeActiveStatus = seenRequests.filter((r) => r.url === "/api/v1/capabilities").length;
+    const routeBeforeActiveStatus = seenRequests.filter((r) => r.url === "/api/v1/routing/resolve").length;
+
+    const statusDuringActiveJob = await (
+      await fetch(`${luminaBaseUrl}/api/andy/status?force=1`, { headers: uiHeaders })
+    ).json();
+    assert.equal(
+      seenRequests.filter((r) => r.url === "/api/v1/info").length,
+      infoBeforeActiveStatus,
+      "Status check during active job must NOT probe /api/v1/info"
+    );
+    assert.equal(
+      seenRequests.filter((r) => r.url === "/api/v1/capabilities").length,
+      capsBeforeActiveStatus,
+      "Status check during active job must NOT probe /api/v1/capabilities"
+    );
+    assert.equal(
+      seenRequests.filter((r) => r.url === "/api/v1/routing/resolve").length,
+      routeBeforeActiveStatus,
+      "Status check during active job must NOT probe /api/v1/routing/resolve"
+    );
+    assert.equal(statusDuringActiveJob.activeJob?.jobId, activeQueuedJob.jobId);
+    assert.equal(statusDuringActiveJob.modelReady, true);
+
+    // F4-8: HTTP 429 on cancel -> preserves jobId (cancelPending=true), retry cancel succeeds with zero orphaned jobs
+    rateLimitVariant = "cancel_429_once";
+    const cancel429Res = await fetch(`${luminaBaseUrl}/api/andy/jobs/${activeQueuedJob.jobId}/cancel`, {
+      method: "POST",
+      headers: uiHeaders,
+      body: "{}",
+    });
+    assert.equal(cancel429Res.status, 429);
+    assert.equal(cancel429Res.headers.get("retry-after"), "2");
+    const cancel429Body = await cancel429Res.json();
+    assert.equal(cancel429Body.error?.code, "RATE_LIMITED");
+    assert.equal(cancel429Body.error?.retryAfterSeconds, 2);
+
+    const statusCancelPending = await (
+      await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })
+    ).json();
+    assert.equal(
+      statusCancelPending.activeJob?.jobId,
+      activeQueuedJob.jobId,
+      "Failed/429 cancel must NEVER erase active job_id"
+    );
+    assert.equal(statusCancelPending.activeJob?.cancelPending, true);
+
+    const retryCancelRes = await fetch(`${luminaBaseUrl}/api/andy/jobs/${activeQueuedJob.jobId}/cancel`, {
+      method: "POST",
+      headers: uiHeaders,
+      body: "{}",
+    });
+    assert.equal(retryCancelRes.status, 200);
+    const retryCancelBody = await retryCancelRes.json();
+    assert.equal(retryCancelBody.confirmed, true);
+    assert.equal(retryCancelBody.status, "cancelled");
+
+    const statusAfterCancelConfirmed = await (
+      await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })
+    ).json();
+    assert.equal(statusAfterCancelConfirmed.activeJob, null, "Zero orphaned active jobs after confirmed cancel");
+    execVariant = "normal";
+
+    // F4-4: HTTP 429 on /api/v1/info -> RATE_LIMITED status & preserved last confirmed model
+    // Refresh confirmed status first, then inject 429 on /api/v1/info
+    await fetch(`${luminaBaseUrl}/api/andy/config`, {
+      method: "POST",
+      headers: uiHeaders,
+      body: JSON.stringify({ token: VALID_TOKEN }),
+    });
+    rateLimitVariant = "info_429";
+    const rlInfoStatus = await (
+      await fetch(`${luminaBaseUrl}/api/andy/status?force=1`, { headers: uiHeaders })
+    ).json();
+    assert.equal(rlInfoStatus.connectionState, "rate-limited");
+    assert.equal(rlInfoStatus.rateLimited, true);
+    assert.equal(rlInfoStatus.rateLimitKind, "client-rate-limit");
+    assert.equal(rlInfoStatus.retryAfterSeconds, 12);
+    assert.equal(typeof rlInfoStatus.rateLimitedUntil, "string");
+    assert.equal(rlInfoStatus.statusStale, true);
+    assert.equal(rlInfoStatus.routingReady, true, "429 must preserve last confirmed routingReady=true");
+    assert.equal(rlInfoStatus.modelReady, true, "429 must NOT claim model is unready");
+    assert.equal(rlInfoStatus.resolvedModelId, ANDY_DEFAULT_MODEL_ID);
+    assert.equal(typeof rlInfoStatus.lastConfirmedAt, "string");
+    assert.equal(
+      rlInfoStatus.diagnosticMessage,
+      "Przekroczono limit zapytań do Andy AI Engine. Ponowne sprawdzenie będzie możliwe po odnowieniu limitu."
+    );
+
+    // Subsequent status checks during rate-limit cooldown must NOT spam Engine /api/v1/info
+    const infoCallsDuringCooldown = seenRequests.filter((r) => r.url === "/api/v1/info").length;
+    const rlCooldownStatus = await (
+      await fetch(`${luminaBaseUrl}/api/andy/status?force=1`, { headers: uiHeaders })
+    ).json();
+    assert.equal(rlCooldownStatus.connectionState, "rate-limited");
+    assert.equal(
+      seenRequests.filter((r) => r.url === "/api/v1/info").length,
+      infoCallsDuringCooldown,
+      "Cooldown must prevent additional /api/v1/info probes while rateLimitedUntil is active"
+    );
+    rateLimitVariant = "none";
+
+    // Token update resets cooldown & re-probes cleanly
+    const recoveredStatus = await (
+      await fetch(`${luminaBaseUrl}/api/andy/config`, {
+        method: "POST",
+        headers: uiHeaders,
+        body: JSON.stringify({ token: VALID_TOKEN }),
+      })
+    ).json();
+    assert.equal(recoveredStatus.connectionState, "ready");
+    assert.equal(recoveredStatus.rateLimited, false);
+
+    // F4-5: Discriminate max_active_jobs & queue_overloaded + NEVER auto-retry POST /api/v1/jobs
+    const postJobsBefore429 = seenRequests.filter((r) => r.url === "/api/v1/jobs" && r.method === "POST").length;
+    rateLimitVariant = "max_active_jobs_429";
+    const maxJobsRes = await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
+      method: "POST",
+      headers: uiHeaders,
+      body: JSON.stringify({ command: "Ekspozycja", appContext: makeContext() }),
+    });
+    assert.equal(maxJobsRes.status, 429);
+    assert.equal(maxJobsRes.headers.get("retry-after"), "4");
+    const maxJobsBody = await maxJobsRes.json();
+    assert.equal(maxJobsBody.error?.code, "RATE_LIMIT_MAX_ACTIVE_JOBS");
+    assert.equal(maxJobsBody.error?.rateLimitKind, "max-active-jobs");
+    assert.equal(
+      seenRequests.filter((r) => r.url === "/api/v1/jobs" && r.method === "POST").length,
+      postJobsBefore429 + 1,
+      "Lumina must NEVER auto-retry POST /api/v1/jobs on 429 (max_active_jobs)"
+    );
+
+    rateLimitVariant = "queue_overloaded_429";
+    const queueRes = await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
+      method: "POST",
+      headers: uiHeaders,
+      body: JSON.stringify({ command: "Ekspozycja", appContext: makeContext() }),
+    });
+    assert.equal(queueRes.status, 429);
+    assert.equal(queueRes.headers.get("retry-after"), "7");
+    const queueBody = await queueRes.json();
+    assert.equal(queueBody.error?.code, "RATE_LIMIT_QUEUE_OVERLOADED");
+    assert.equal(queueBody.error?.rateLimitKind, "queue-overloaded");
+    assert.equal(
+      seenRequests.filter((r) => r.url === "/api/v1/jobs" && r.method === "POST").length,
+      postJobsBefore429 + 2,
+      "Lumina must NEVER auto-retry POST /api/v1/jobs on 429 (queue_overloaded)"
+    );
+    rateLimitVariant = "none";
+
+    // F4-6: Adaptive polling budget verification for 10s, 30s, 45s & 3 consecutive commands under 60 req/60s RBAC limit
+    const simulateAdaptiveEngineRequests = (durationMs: number): number => {
+      // Exact schedule matching src/App.tsx: 1500ms first, 2000ms (<15s), 3500ms (<30s), 5000ms (>=30s)
+      let elapsedMs = 0;
+      let pollIndex = 0;
+      let engineRequests = 1; // POST /api/v1/jobs
+      while (true) {
+        const waitMs =
+          pollIndex === 0
+            ? 1500
+            : elapsedMs < 15_000
+              ? 2000
+              : elapsedMs < 30_000
+                ? 3500
+                : 5000;
+        elapsedMs += waitMs;
+        pollIndex += 1;
+        engineRequests += 1; // GET /api/v1/jobs/{job_id}
+        if (elapsedMs >= durationMs) {
+          engineRequests += 1; // GET /api/v1/jobs/{job_id}/result
+          break;
+        }
+      }
+      return engineRequests;
+    };
+    const req10s = simulateAdaptiveEngineRequests(10_000);
+    const req30s = simulateAdaptiveEngineRequests(30_000);
+    const req45s = simulateAdaptiveEngineRequests(45_000);
+    assert.ok(req10s <= 8, `10s inference expected <= 8 Engine requests, got ${req10s}`);
+    assert.ok(req30s <= 15, `30s inference expected <= 15 Engine requests, got ${req30s}`);
+    assert.ok(req45s <= 18, `45s inference expected <= 18 Engine requests, got ${req45s}`);
+    assert.ok(req10s * 3 <= 30 && req10s * 3 < 60, "3 consecutive 10s commands must stay well below 60 req/60s");
+    assert.ok(req30s + req10s * 2 < 60, "30s + two 10s consecutive commands must stay well below 60 req/60s");
+
+    // Live HTTP end-to-end 3 consecutive commands with strict 60 req / 60s window enforced on Mock Engine
+    apiV1Timestamps.length = 0;
+    enforce60Per60Limiter = true;
+    for (let cmdIdx = 0; cmdIdx < 3; cmdIdx += 1) {
+      const startConsec = await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
+        method: "POST",
+        headers: uiHeaders,
+        body: JSON.stringify({ command: `Polecenie seryjne #${cmdIdx + 1}`, appContext: makeContext() }),
+      });
+      assert.equal(startConsec.status, 200);
+      const startConsecBody = await startConsec.json();
+      const p1 = await fetch(`${luminaBaseUrl}/api/andy/jobs/${startConsecBody.jobId}`, { headers: uiHeaders });
+      assert.equal(p1.status, 200);
+      const p2 = await fetch(`${luminaBaseUrl}/api/andy/jobs/${startConsecBody.jobId}`, { headers: uiHeaders });
+      assert.equal(p2.status, 200);
+      const p2Body = await p2.json();
+      assert.equal(p2Body.status, "completed");
+    }
+    enforce60Per60Limiter = false;
+
+    // F4-7 & F4-9: HTTP 429 during polling (Retry-After: 1), bounded backoff recovery, zero double mutation, FIX-03 diagnostics preserved
+    await fetch(`${luminaBaseUrl}/api/andy/config`, {
+      method: "POST",
+      headers: uiHeaders,
+      body: JSON.stringify({ diagnosticsEnabled: true }),
+    });
+    const lrBefore429Poll = JSON.stringify(lightroom);
+    const histLenBefore429Poll = history.length;
+    const postJobsBeforePoll429 = seenRequests.filter((r) => r.url === "/api/v1/jobs" && r.method === "POST").length;
+
+    const poll429Job = await (
+      await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
+        method: "POST",
+        headers: uiHeaders,
+        body: JSON.stringify({ command: "Lekko ociepl po 429", appContext: makeContext() }),
+      })
+    ).json();
+    rateLimitVariant = "poll_once_429";
+    const hit429PollRes = await fetch(`${luminaBaseUrl}/api/andy/jobs/${poll429Job.jobId}`, { headers: uiHeaders });
+    assert.equal(hit429PollRes.status, 429);
+    assert.equal(hit429PollRes.headers.get("retry-after"), "1");
+    const hit429PollBody = await hit429PollRes.json();
+    assert.equal(hit429PollBody.error?.code, "RATE_LIMITED");
+    assert.equal(hit429PollBody.error?.retryAfterSeconds, 1);
+
+    await new Promise((r) => setTimeout(r, 1050));
+    const recoverPoll1 = await (await fetch(`${luminaBaseUrl}/api/andy/jobs/${poll429Job.jobId}`, { headers: uiHeaders })).json();
+    assert.equal(recoverPoll1.status, "running");
+    const recoverPoll2 = await (await fetch(`${luminaBaseUrl}/api/andy/jobs/${poll429Job.jobId}`, { headers: uiHeaders })).json();
+    assert.equal(recoverPoll2.status, "completed");
+    assert.equal(
+      seenRequests.filter((r) => r.url === "/api/v1/jobs" && r.method === "POST").length,
+      postJobsBeforePoll429 + 1,
+      "Polling 429 recovery must NOT submit duplicate POST /api/v1/jobs"
+    );
+    assert.equal(JSON.stringify(lightroom), lrBefore429Poll, "No mutation before user approval");
+    const compiledAfter429 = compileAndyProposal(recoverPoll2.output, lightroom, {
+      canUndo: historyIdx > 0,
+      canRedo: historyIdx < history.length - 1,
+    });
+    assert.equal(compiledAfter429.kind, "adjustments");
+    nextApprovalDecision = true;
+    await commandEngine.execute(compiledAfter429.tool, compiledAfter429.compiledArgs, {
+      source: "andy",
+      requestId: poll429Job.requestId,
+      expectedState: { projectId, stateRevision, historyIndex: historyIdx },
+    });
+    assert.equal(history.length, histLenBefore429Poll + 1, "Exactly 1 Undo step after 429 poll recovery");
+    const diagAfterFix04 = await (await fetch(`${luminaBaseUrl}/api/andy/diagnostic`, { headers: uiHeaders })).json();
+    assert.equal(diagAfterFix04.report?.job_id, poll429Job.jobId, "FIX-03 diagnostic report preserved after FIX-04");
+    await fetch(`${luminaBaseUrl}/api/andy/config`, {
+      method: "POST",
+      headers: uiHeaders,
+      body: JSON.stringify({ diagnosticsEnabled: false }),
+    });
+    console.log(
+      `[MOCK PASS] FIX-04: cache 20s + single-flight (5->1), RAM diag 0 zapytań, aktywny job omija /info, HTTP 429 RATE_LIMITED/max_active_jobs/queue, budżet pollingu (${req10s}/${req30s}/${req45s} dla 10s/30s/45s < 60), brak retry POST /jobs, zachowanie job_id na 429 cancel`
+    );
 
     // 16 & 20: Offline 503 + UI works
     await new Promise<void>((resolve) => mockEngineServer.close(() => resolve()));

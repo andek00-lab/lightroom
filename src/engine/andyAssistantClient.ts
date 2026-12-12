@@ -3,6 +3,7 @@ import {
   AndyEngineOutputMetrics,
   AndyInterpretAppContext,
   AndyInterpretOutput,
+  AndyRateLimitKind,
   AndyServerJobPollResponse,
   AndyServerJobStartResponse,
   AndyStatusResponse,
@@ -14,13 +15,17 @@ export class AndyAssistantRequestError extends Error {
   readonly httpStatus: number;
   readonly zodErrors?: string[];
   readonly diagnosticReport?: AndyDiagnosticReport | null;
+  readonly retryAfterSeconds?: number | null;
+  readonly rateLimitKind?: AndyRateLimitKind | null;
 
   constructor(
     httpStatus: number,
     code: string,
     message: string,
     zodErrors?: string[],
-    diagnosticReport?: AndyDiagnosticReport | null
+    diagnosticReport?: AndyDiagnosticReport | null,
+    retryAfterSeconds?: number | null,
+    rateLimitKind?: AndyRateLimitKind | null
   ) {
     super(message);
     this.name = 'AndyAssistantRequestError';
@@ -28,6 +33,8 @@ export class AndyAssistantRequestError extends Error {
     this.code = code;
     this.zodErrors = zodErrors;
     this.diagnosticReport = diagnosticReport;
+    this.retryAfterSeconds = retryAfterSeconds;
+    this.rateLimitKind = rateLimitKind;
   }
 }
 
@@ -120,20 +127,34 @@ export class AndyAssistantClient {
         errObj && 'diagnosticReport' in errObj
           ? ((errObj.diagnosticReport as AndyDiagnosticReport | null) ?? null)
           : undefined;
+      const headerRetry = resp.headers.get('retry-after');
+      const retryAfterSeconds =
+        typeof errObj?.retryAfterSeconds === 'number'
+          ? errObj.retryAfterSeconds
+          : headerRetry && /^\d+$/.test(headerRetry.trim())
+            ? Number(headerRetry.trim())
+            : undefined;
+      const rateLimitKind =
+        typeof errObj?.rateLimitKind === 'string'
+          ? (errObj.rateLimitKind as AndyRateLimitKind)
+          : undefined;
       throw new AndyAssistantRequestError(
         resp.status,
         code,
         msg,
         zodErrors,
-        diagnosticReport
+        diagnosticReport,
+        retryAfterSeconds,
+        rateLimitKind
       );
     }
 
     return (parsed ?? {}) as T;
   }
 
-  async getStatus(signal?: AbortSignal): Promise<AndyStatusResponse> {
-    return this.uiFetch<AndyStatusResponse>('/api/andy/status', { method: 'GET' }, signal);
+  async getStatus(signal?: AbortSignal, forceRefresh = false): Promise<AndyStatusResponse> {
+    const query = forceRefresh ? '?force=1' : '';
+    return this.uiFetch<AndyStatusResponse>(`/api/andy/status${query}`, { method: 'GET' }, signal);
   }
 
   async updateConfig(
@@ -187,8 +208,8 @@ export class AndyAssistantClient {
 
   async cancelInterpretJob(
     jobId: string
-  ): Promise<{ ok: true; jobId: string; status: string }> {
-    return this.uiFetch<{ ok: true; jobId: string; status: string }>(
+  ): Promise<{ ok: true; jobId: string; status: string; confirmed: boolean }> {
+    return this.uiFetch<{ ok: true; jobId: string; status: string; confirmed: boolean }>(
       `/api/andy/jobs/${encodeURIComponent(jobId)}/cancel`,
       {
         method: 'POST',

@@ -8,6 +8,8 @@ import {
   ANDY_CONTRACT_VERSION,
   ANDY_DEFAULT_ENGINE_URL,
   ANDY_DEFAULT_MODEL_ID,
+  ANDY_RATE_LIMITED_STATUS_MESSAGE,
+  AndyActiveJobSummary,
   AndyAvailableActionsSchema,
   AndyDiagnosticReport,
   AndyEngineInferenceRequestEnvelope,
@@ -17,6 +19,7 @@ import {
   AndyInterpretOutput,
   AndyJobDescriptorResponseSchema,
   AndyJobResultResponseSchema,
+  AndyRateLimitKind,
   AndyRoutingResolveRequest,
   AndyServerJobPollResponse,
   AndyServerJobStartResponse,
@@ -25,6 +28,9 @@ import {
   evaluateRoutingReadiness,
   separateAndyOutputAndMetrics,
 } from "../src/shared/andyEngineContract";
+
+const STATUS_CACHE_TTL_MS = 20_000;
+const RATE_LIMIT_DEFAULT_RETRY_SECONDS = 15;
 
 interface ElectronSafeStorageBridge {
   isEncryptionAvailable?: () => boolean;
@@ -44,13 +50,17 @@ export class AndyEngineClientError extends Error {
   readonly code: string;
   readonly zodErrors?: string[];
   readonly diagnosticReport?: AndyDiagnosticReport | null;
+  readonly retryAfterSeconds?: number | null;
+  readonly rateLimitKind?: AndyRateLimitKind | null;
 
   constructor(
     httpStatus: number,
     code: string,
     message: string,
     zodErrors?: string[],
-    diagnosticReport?: AndyDiagnosticReport | null
+    diagnosticReport?: AndyDiagnosticReport | null,
+    retryAfterSeconds?: number | null,
+    rateLimitKind?: AndyRateLimitKind | null
   ) {
     super(message);
     this.name = "AndyEngineClientError";
@@ -61,6 +71,12 @@ export class AndyEngineClientError extends Error {
     }
     if (diagnosticReport !== undefined) {
       this.diagnosticReport = diagnosticReport;
+    }
+    if (retryAfterSeconds !== undefined) {
+      this.retryAfterSeconds = retryAfterSeconds;
+    }
+    if (rateLimitKind !== undefined) {
+      this.rateLimitKind = rateLimitKind;
     }
   }
 }
@@ -180,9 +196,77 @@ function sanitizeValueForDiagnostics(val: unknown, activeToken: string | null, d
   return String(val);
 }
 
+interface OwnedJobRecord {
+  requestId: string;
+  modelId: string;
+  payload: AndyEngineInferenceRequestEnvelope["payload"];
+  createdAt: number;
+  status:
+    | "queued"
+    | "running"
+    | "completed"
+    | "cancelled"
+    | "failed"
+    | "expired"
+    | "timed_out"
+    | "cancel-pending";
+  cancelConfirmed: boolean;
+}
+
+interface ConfirmedModelSnapshot {
+  engineVersion: string | null;
+  authValid: boolean;
+  capabilityAllowed: boolean;
+  routingReady: boolean;
+  modelReady: boolean;
+  resolvedModelId: string | null;
+  routingDecisionStatus: string | null;
+  routingReasonCode: string | null;
+  modelLoadState: string | null;
+  confirmedAt: string;
+}
+
 export interface AndyEngineClientOptions {
   authFilePath?: string;
   fetchImpl?: typeof fetch;
+  statusCacheTtlMs?: number;
+}
+
+function parseRetryAfterSeconds(
+  headerVal: string | null,
+  data: Record<string, unknown> | null
+): number | null {
+  if (headerVal) {
+    const trimmed = headerVal.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const secs = Math.ceil(Number(trimmed));
+      if (Number.isFinite(secs) && secs >= 1) {
+        return Math.min(120, secs);
+      }
+    } else {
+      const targetMs = Date.parse(trimmed);
+      if (Number.isFinite(targetMs)) {
+        const delta = Math.ceil((targetMs - Date.now()) / 1000);
+        if (delta >= 1) {
+          return Math.min(120, delta);
+        }
+      }
+    }
+  }
+
+  const errObj =
+    data?.error && typeof data.error === "object"
+      ? (data.error as Record<string, unknown>)
+      : null;
+  const candidate =
+    data?.retry_after_seconds ??
+    data?.retry_after ??
+    errObj?.retry_after_seconds ??
+    errObj?.retry_after;
+  if (typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 1) {
+    return Math.min(120, Math.ceil(candidate));
+  }
+  return null;
 }
 
 export class AndyEngineClient {
@@ -192,22 +276,35 @@ export class AndyEngineClient {
   private storageMode: AndyTokenStorageMode = "none";
   private readonly authFilePath: string | null;
   private readonly fetchImpl: typeof fetch;
-  private readonly ownedJobs = new Map<
+  private readonly statusCacheTtlMs: number;
+  private readonly ownedJobs = new Map<string, OwnedJobRecord>();
+  private readonly inflightJobPolls = new Map<string, Promise<AndyServerJobPollResponse>>();
+  private readonly inflightJobCancels = new Map<
     string,
-    {
-      requestId: string;
-      modelId: string;
-      payload: AndyEngineInferenceRequestEnvelope["payload"];
-      createdAt: number;
-    }
+    Promise<{ ok: true; jobId: string; status: string; confirmed: boolean }>
   >();
   private inferenceConfirmed = false;
   // Disabled by default and strictly in-memory (never persisted to disk)
   private diagnosticsEnabled = false;
   private lastDiagnosticReport: AndyDiagnosticReport | null = null;
+  private configEpoch = 0;
+  private statusCache: {
+    response: AndyStatusResponse;
+    cachedAtMs: number;
+    epoch: number;
+  } | null = null;
+  private inflightStatusPromise: {
+    epoch: number;
+    promise: Promise<AndyStatusResponse>;
+  } | null = null;
+  private lastConfirmedModelStatus: ConfirmedModelSnapshot | null = null;
+  private rateLimitedUntilMs: number | null = null;
+  private lastRateLimitKind: AndyRateLimitKind | null = null;
+  private lastRateLimitRetryAfterSeconds: number | null = null;
 
   constructor(options: AndyEngineClientOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.statusCacheTtlMs = options.statusCacheTtlMs ?? STATUS_CACHE_TTL_MS;
     this.authFilePath =
       options.authFilePath ??
       (process.env.PHOTOCLIP_ANDY_AUTH_PATH ? path.resolve(process.env.PHOTOCLIP_ANDY_AUTH_PATH) : null);
@@ -289,18 +386,26 @@ export class AndyEngineClient {
     diagnosticsEnabled?: boolean;
   }): void {
     let shouldPersist = false;
+    let shouldInvalidateStatusCache = false;
 
     if (typeof input.engineUrl === "string" && input.engineUrl.trim()) {
       const check = isAllowedEngineUrl(input.engineUrl);
       if (!check.ok) {
         throw new AndyEngineClientError(400, "INVALID_ENGINE_URL", check.reason);
       }
+      if (check.normalized !== this.engineUrl) {
+        shouldInvalidateStatusCache = true;
+      }
       this.engineUrl = check.normalized;
       shouldPersist = true;
     }
 
     if (typeof input.modelId === "string" && input.modelId.trim()) {
-      this.modelId = input.modelId.trim();
+      const nextModel = input.modelId.trim();
+      if (nextModel !== this.modelId) {
+        shouldInvalidateStatusCache = true;
+      }
+      this.modelId = nextModel;
       shouldPersist = true;
     }
 
@@ -308,6 +413,7 @@ export class AndyEngineClient {
       this.token = null;
       this.storageMode = "none";
       shouldPersist = true;
+      shouldInvalidateStatusCache = true;
     } else if (typeof input.token === "string") {
       const cleanToken = input.token.trim();
       if (!cleanToken) {
@@ -320,6 +426,7 @@ export class AndyEngineClient {
         this.storageMode = "memory-only";
       }
       shouldPersist = true;
+      shouldInvalidateStatusCache = true;
     }
 
     if (typeof input.diagnosticsEnabled === "boolean") {
@@ -329,14 +436,167 @@ export class AndyEngineClient {
       }
     }
 
+    if (shouldInvalidateStatusCache) {
+      this.invalidateStatusCache();
+    }
+
     if (shouldPersist) {
       this.persistConfigToDisk();
     }
   }
 
+  private invalidateStatusCache(): void {
+    this.configEpoch += 1;
+    this.statusCache = null;
+    this.inflightStatusPromise = null;
+    this.lastConfirmedModelStatus = null;
+    this.rateLimitedUntilMs = null;
+    this.lastRateLimitKind = null;
+    this.lastRateLimitRetryAfterSeconds = null;
+  }
+
   getLastDiagnosticReport(): AndyDiagnosticReport | null {
     if (!this.diagnosticsEnabled) return null;
     return this.lastDiagnosticReport;
+  }
+
+  private getActiveOwnedJob(): AndyActiveJobSummary | null {
+    let latest: AndyActiveJobSummary | null = null;
+    for (const [jobId, rec] of this.ownedJobs.entries()) {
+      if (
+        rec.status === "queued" ||
+        rec.status === "running" ||
+        rec.status === "cancel-pending"
+      ) {
+        latest = {
+          jobId,
+          status: rec.status,
+          cancelPending: rec.status === "cancel-pending",
+        };
+      }
+    }
+    return latest;
+  }
+
+  private decorateStatusSnapshot(base: AndyStatusResponse): AndyStatusResponse {
+    const activeJob = this.getActiveOwnedJob();
+    return {
+      ...base,
+      diagnosticsEnabled: this.diagnosticsEnabled,
+      inferenceConfirmed: this.inferenceConfirmed,
+      activeJob,
+    };
+  }
+
+  getStatusSnapshotWithoutEngineProbe(): AndyStatusResponse {
+    if (this.statusCache) {
+      return this.decorateStatusSnapshot(this.statusCache.response);
+    }
+    const confirmed = this.lastConfirmedModelStatus;
+    const isLimited =
+      this.rateLimitedUntilMs !== null && Date.now() < this.rateLimitedUntilMs;
+    if (isLimited) {
+      return this.buildRateLimitedStatusSnapshot(
+        Math.max(1, Math.ceil((this.rateLimitedUntilMs! - Date.now()) / 1000)),
+        this.lastRateLimitKind ?? "client-rate-limit"
+      );
+    }
+    const base = this.createBaseStatusSnapshot();
+    if (confirmed) {
+      base.connectionState = confirmed.routingReady ? "ready" : "engine-reachable";
+      base.healthOk = true;
+      base.readyOk = true;
+      base.authValid = confirmed.authValid;
+      base.capabilityAllowed = confirmed.capabilityAllowed;
+      base.routingReady = confirmed.routingReady;
+      base.modelReady = confirmed.modelReady;
+      base.resolvedModelId = confirmed.resolvedModelId;
+      base.routingDecisionStatus = confirmed.routingDecisionStatus;
+      base.routingReasonCode = confirmed.routingReasonCode;
+      base.modelLoadState = confirmed.modelLoadState;
+      base.engineVersion = confirmed.engineVersion;
+      base.statusStale = true;
+      base.lastConfirmedAt = confirmed.confirmedAt;
+      base.diagnosticMessage = confirmed.routingReady
+        ? `Ostatni potwierdzony status modelu (${confirmed.resolvedModelId}) zachowany bez odpytywania Engine.`
+        : base.diagnosticMessage;
+    } else if (!this.token) {
+      base.connectionState = "unauthorized";
+      base.diagnosticMessage =
+        "Nie skonfigurowano tokenu Bearer dla klienta lumina.";
+    } else {
+      base.connectionState = "engine-reachable";
+      base.diagnosticMessage =
+        "Zaktualizowano ustawienie sesji bez ponownego sprawdzania Engine.";
+    }
+    return this.decorateStatusSnapshot(base);
+  }
+
+  private createBaseStatusSnapshot(): AndyStatusResponse {
+    return {
+      engineUrl: this.engineUrl,
+      clientApp: ANDY_CLIENT_APP,
+      contractVersion: ANDY_CONTRACT_VERSION,
+      modelId: this.modelId,
+      capabilityId: ANDY_CAPABILITY_ID,
+      tokenConfigured: Boolean(this.token),
+      storageMode: this.storageMode,
+      safeStorageAvailable: isSafeStorageReady(),
+      diagnosticsEnabled: this.diagnosticsEnabled,
+      connectionState: "engine-unavailable",
+      engineVersion: null,
+      healthOk: false,
+      readyOk: false,
+      authValid: false,
+      capabilityAllowed: false,
+      routingReady: false,
+      routingDecisionStatus: null,
+      routingReasonCode: null,
+      modelLoadState: null,
+      inferenceConfirmed: this.inferenceConfirmed,
+      modelReady: false,
+      resolvedModelId: null,
+      rateLimited: false,
+      rateLimitKind: null,
+      retryAfterSeconds: null,
+      rateLimitedUntil: null,
+      statusStale: false,
+      lastConfirmedAt: this.lastConfirmedModelStatus?.confirmedAt ?? null,
+      activeJob: this.getActiveOwnedJob(),
+      diagnosticMessage: "Sprawdzanie połączenia z Andy AI Engine...",
+      lastCheckedAt: new Date().toISOString(),
+    };
+  }
+
+  private buildRateLimitedStatusSnapshot(
+    retryAfterSeconds: number,
+    rateLimitKind: AndyRateLimitKind
+  ): AndyStatusResponse {
+    const base = this.createBaseStatusSnapshot();
+    const confirmed = this.lastConfirmedModelStatus;
+    const untilMs = Date.now() + retryAfterSeconds * 1000;
+    base.connectionState = "rate-limited";
+    base.healthOk = true;
+    base.readyOk = true;
+    base.rateLimited = true;
+    base.rateLimitKind = rateLimitKind;
+    base.retryAfterSeconds = retryAfterSeconds;
+    base.rateLimitedUntil = new Date(untilMs).toISOString();
+    base.statusStale = true;
+    base.lastConfirmedAt = confirmed?.confirmedAt ?? null;
+    if (confirmed) {
+      base.engineVersion = confirmed.engineVersion;
+      base.authValid = confirmed.authValid;
+      base.capabilityAllowed = confirmed.capabilityAllowed;
+      base.routingReady = confirmed.routingReady;
+      base.modelReady = confirmed.modelReady;
+      base.resolvedModelId = confirmed.resolvedModelId;
+      base.routingDecisionStatus = confirmed.routingDecisionStatus;
+      base.routingReasonCode = confirmed.routingReasonCode;
+      base.modelLoadState = confirmed.modelLoadState;
+    }
+    base.diagnosticMessage = ANDY_RATE_LIMITED_STATUS_MESSAGE;
+    return this.decorateStatusSnapshot(base);
   }
 
   private async requestJson(
@@ -347,7 +607,13 @@ export class AndyEngineClient {
       requireAuth?: boolean;
       timeoutMs?: number;
     }
-  ): Promise<{ status: number; ok: boolean; data: Record<string, unknown> | null; rawText: string }> {
+  ): Promise<{
+    status: number;
+    ok: boolean;
+    data: Record<string, unknown> | null;
+    rawText: string;
+    retryAfterSeconds: number | null;
+  }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? 10000);
     const headers: Record<string, string> = {
@@ -387,7 +653,11 @@ export class AndyEngineClient {
           data = null;
         }
       }
-      return { status: resp.status, ok: resp.ok, data, rawText };
+      const retryAfterSeconds = parseRetryAfterSeconds(
+        resp.headers.get("retry-after"),
+        data
+      );
+      return { status: resp.status, ok: resp.ok, data, rawText, retryAfterSeconds };
     } catch (err) {
       if (err instanceof AndyEngineClientError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
@@ -415,10 +685,69 @@ export class AndyEngineClient {
     }
   }
 
+  private classifyRateLimit429(
+    data: Record<string, unknown> | null,
+    retryAfterSeconds: number | null,
+    contextLabel: string
+  ): AndyEngineClientError {
+    const errObj =
+      data?.error && typeof data.error === "object"
+        ? (data.error as Record<string, unknown>)
+        : null;
+    const rawCode = String(
+      data?.error_code ?? data?.code ?? errObj?.code ?? ""
+    ).toLowerCase();
+    const rawDetail = String(
+      data?.detail ?? data?.message ?? errObj?.message ?? ""
+    );
+    const combined = `${rawCode} ${rawDetail}`.toLowerCase();
+    const effectiveRetry = retryAfterSeconds ?? RATE_LIMIT_DEFAULT_RETRY_SECONDS;
+
+    if (
+      /max_active_jobs|active_jobs|max active|concurrent|too many active/.test(combined)
+    ) {
+      return new AndyEngineClientError(
+        429,
+        "RATE_LIMIT_MAX_ACTIVE_JOBS",
+        "Przekroczono limit równoległych zadań klienta lumina (max_active_jobs=1). Poczekaj na zakończenie aktywnego zadania.",
+        undefined,
+        undefined,
+        effectiveRetry,
+        "max-active-jobs"
+      );
+    }
+
+    if (/queue|overload|capacity|backlog/.test(combined)) {
+      return new AndyEngineClientError(
+        429,
+        "RATE_LIMIT_QUEUE_OVERLOADED",
+        `Kolejka zadań Andy AI Engine jest przeciążona podczas ${contextLabel} (HTTP 429). Spróbuj ponownie po chwili.`,
+        undefined,
+        undefined,
+        effectiveRetry,
+        "queue-overloaded"
+      );
+    }
+
+    this.rateLimitedUntilMs = Date.now() + effectiveRetry * 1000;
+    this.lastRateLimitKind = "client-rate-limit";
+    this.lastRateLimitRetryAfterSeconds = effectiveRetry;
+    return new AndyEngineClientError(
+      429,
+      "RATE_LIMITED",
+      ANDY_RATE_LIMITED_STATUS_MESSAGE,
+      undefined,
+      undefined,
+      effectiveRetry,
+      "client-rate-limit"
+    );
+  }
+
   private mapHttpFailure(
     status: number,
     data: Record<string, unknown> | null,
-    contextLabel: string
+    contextLabel: string,
+    retryAfterSeconds: number | null = null
   ): AndyEngineClientError {
     const detail =
       typeof data?.detail === "string"
@@ -459,11 +788,7 @@ export class AndyEngineClient {
       );
     }
     if (status === 429) {
-      return new AndyEngineClientError(
-        429,
-        "RATE_OR_QUEUE_LIMIT",
-        "Przekroczono limit równoległych zadań lub kolejkę Andy AI Engine (HTTP 429, max_active_jobs=1)."
-      );
+      return this.classifyRateLimit429(data, retryAfterSeconds, contextLabel);
     }
     if (status === 503) {
       return new AndyEngineClientError(
@@ -479,33 +804,61 @@ export class AndyEngineClient {
     );
   }
 
-  async getStatus(): Promise<AndyStatusResponse> {
-    const base: AndyStatusResponse = {
-      engineUrl: this.engineUrl,
-      clientApp: ANDY_CLIENT_APP,
-      contractVersion: ANDY_CONTRACT_VERSION,
-      modelId: this.modelId,
-      capabilityId: ANDY_CAPABILITY_ID,
-      tokenConfigured: Boolean(this.token),
-      storageMode: this.storageMode,
-      safeStorageAvailable: isSafeStorageReady(),
-      diagnosticsEnabled: this.diagnosticsEnabled,
-      connectionState: "engine-unavailable",
-      engineVersion: null,
-      healthOk: false,
-      readyOk: false,
-      authValid: false,
-      capabilityAllowed: false,
-      routingReady: false,
-      routingDecisionStatus: null,
-      routingReasonCode: null,
-      modelLoadState: null,
-      inferenceConfirmed: this.inferenceConfirmed,
-      modelReady: false,
-      resolvedModelId: null,
-      diagnosticMessage: "Sprawdzanie połączenia z Andy AI Engine...",
-      lastCheckedAt: new Date().toISOString(),
-    };
+  async getStatus(options?: { forceRefresh?: boolean }): Promise<AndyStatusResponse> {
+    const now = Date.now();
+    if (
+      !options?.forceRefresh &&
+      this.statusCache &&
+      this.statusCache.epoch === this.configEpoch &&
+      now - this.statusCache.cachedAtMs < this.statusCacheTtlMs
+    ) {
+      return this.decorateStatusSnapshot(this.statusCache.response);
+    }
+
+    // Avoid unnecessary /info, /capabilities, /routing/resolve checks during active inference
+    const activeJob = this.getActiveOwnedJob();
+    if (activeJob) {
+      if (this.statusCache && this.statusCache.epoch === this.configEpoch) {
+        return this.decorateStatusSnapshot({
+          ...this.statusCache.response,
+          statusStale: now - this.statusCache.cachedAtMs >= this.statusCacheTtlMs,
+        });
+      }
+      if (this.lastConfirmedModelStatus) {
+        return this.getStatusSnapshotWithoutEngineProbe();
+      }
+    }
+
+    // Respect active rate-limit cooldown window before probing Engine again
+    if (this.rateLimitedUntilMs !== null && now < this.rateLimitedUntilMs) {
+      const remaining = Math.max(1, Math.ceil((this.rateLimitedUntilMs - now) / 1000));
+      return this.buildRateLimitedStatusSnapshot(
+        remaining,
+        this.lastRateLimitKind ?? "client-rate-limit"
+      );
+    }
+
+    if (
+      this.inflightStatusPromise &&
+      this.inflightStatusPromise.epoch === this.configEpoch
+    ) {
+      const shared = await this.inflightStatusPromise.promise;
+      return this.decorateStatusSnapshot(shared);
+    }
+
+    const runEpoch = this.configEpoch;
+    const promise = this.probeEngineStatus(runEpoch).finally(() => {
+      if (this.inflightStatusPromise?.promise === promise) {
+        this.inflightStatusPromise = null;
+      }
+    });
+    this.inflightStatusPromise = { epoch: runEpoch, promise };
+    const result = await promise;
+    return this.decorateStatusSnapshot(result);
+  }
+
+  private async probeEngineStatus(runEpoch: number): Promise<AndyStatusResponse> {
+    const base = this.createBaseStatusSnapshot();
 
     try {
       const health = await this.requestJson("/health", { method: "GET", requireAuth: false, timeoutMs: 4000 });
@@ -535,6 +888,17 @@ export class AndyEngineClient {
 
     // Verify /api/v1/info with Bearer token
     const info = await this.requestJson("/api/v1/info", { method: "GET", timeoutMs: 5000 });
+    if (info.status === 429) {
+      const rl = this.classifyRateLimit429(info.data, info.retryAfterSeconds, "sprawdzania /api/v1/info");
+      const snap = this.buildRateLimitedStatusSnapshot(
+        rl.retryAfterSeconds ?? RATE_LIMIT_DEFAULT_RETRY_SECONDS,
+        rl.rateLimitKind ?? "client-rate-limit"
+      );
+      if (runEpoch === this.configEpoch) {
+        this.statusCache = { response: snap, cachedAtMs: Date.now(), epoch: runEpoch };
+      }
+      return snap;
+    }
     if (info.status === 401) {
       base.connectionState = "unauthorized";
       base.authValid = false;
@@ -563,6 +927,17 @@ export class AndyEngineClient {
 
     // Verify /api/v1/capabilities
     const caps = await this.requestJson("/api/v1/capabilities", { method: "GET", timeoutMs: 5000 });
+    if (caps.status === 429) {
+      const rl = this.classifyRateLimit429(caps.data, caps.retryAfterSeconds, "sprawdzania /api/v1/capabilities");
+      const snap = this.buildRateLimitedStatusSnapshot(
+        rl.retryAfterSeconds ?? RATE_LIMIT_DEFAULT_RETRY_SECONDS,
+        rl.rateLimitKind ?? "client-rate-limit"
+      );
+      if (runEpoch === this.configEpoch) {
+        this.statusCache = { response: snap, cachedAtMs: Date.now(), epoch: runEpoch };
+      }
+      return snap;
+    }
     if (caps.status === 401) {
       base.connectionState = "unauthorized";
       base.authValid = false;
@@ -592,6 +967,17 @@ export class AndyEngineClient {
       body: routingPayload,
     });
 
+    if (routing.status === 429) {
+      const rl = this.classifyRateLimit429(routing.data, routing.retryAfterSeconds, "sprawdzania /api/v1/routing/resolve");
+      const snap = this.buildRateLimitedStatusSnapshot(
+        rl.retryAfterSeconds ?? RATE_LIMIT_DEFAULT_RETRY_SECONDS,
+        rl.rateLimitKind ?? "client-rate-limit"
+      );
+      if (runEpoch === this.configEpoch) {
+        this.statusCache = { response: snap, cachedAtMs: Date.now(), epoch: runEpoch };
+      }
+      return snap;
+    }
     if (routing.status === 401) {
       base.connectionState = "unauthorized";
       base.authValid = false;
@@ -639,6 +1025,32 @@ export class AndyEngineClient {
         routingDiagnostic || `Engine osiągalny, lecz routing dla modelu ${this.modelId} nie jest gotowy.`;
     } else {
       base.diagnosticMessage = "Engine osiągalny, trwa oczekiwanie na pełną gotowość (/ready).";
+    }
+
+    if (runEpoch === this.configEpoch) {
+      this.rateLimitedUntilMs = null;
+      this.lastRateLimitKind = null;
+      this.lastRateLimitRetryAfterSeconds = null;
+      const confirmedAt = new Date().toISOString();
+      base.lastConfirmedAt = confirmedAt;
+      base.statusStale = false;
+      this.lastConfirmedModelStatus = {
+        engineVersion: base.engineVersion,
+        authValid: base.authValid,
+        capabilityAllowed: base.capabilityAllowed,
+        routingReady: base.routingReady,
+        modelReady: base.modelReady,
+        resolvedModelId: base.resolvedModelId,
+        routingDecisionStatus: base.routingDecisionStatus,
+        routingReasonCode: base.routingReasonCode,
+        modelLoadState: base.modelLoadState,
+        confirmedAt,
+      };
+      this.statusCache = {
+        response: base,
+        cachedAtMs: Date.now(),
+        epoch: runEpoch,
+      };
     }
 
     return base;
@@ -932,6 +1344,7 @@ export class AndyEngineClient {
       params.timeoutSeconds ?? 90
     );
 
+    // NEVER auto-retry POST /jobs if outcome/creation is uncertain
     const res = await this.requestJson("/api/v1/jobs", {
       method: "POST",
       body: envelope,
@@ -939,7 +1352,12 @@ export class AndyEngineClient {
     });
 
     if (!res.ok || !res.data) {
-      throw this.mapHttpFailure(res.status, res.data, "wysyłania zadania interpretacji");
+      throw this.mapHttpFailure(
+        res.status,
+        res.data,
+        "wysyłania zadania interpretacji",
+        res.retryAfterSeconds
+      );
     }
 
     const jobId =
@@ -967,20 +1385,22 @@ export class AndyEngineClient {
       );
     }
 
+    const rawStatus = String(res.data.status ?? "queued").toLowerCase();
+    const queuePosition =
+      typeof res.data.queue_position === "number" ? res.data.queue_position : null;
+
     this.ownedJobs.set(jobId, {
       requestId: envelope.request_id,
       modelId: envelope.requested_model_id,
       payload: envelope.payload,
       createdAt: Date.now(),
+      status: rawStatus === "running" || rawStatus === "processing" ? "running" : "queued",
+      cancelConfirmed: false,
     });
     if (this.ownedJobs.size > 200) {
       const oldest = this.ownedJobs.keys().next().value;
       if (oldest) this.ownedJobs.delete(oldest);
     }
-
-    const rawStatus = String(res.data.status ?? "queued").toLowerCase();
-    const queuePosition =
-      typeof res.data.queue_position === "number" ? res.data.queue_position : null;
 
     return {
       ok: true,
@@ -1002,13 +1422,36 @@ export class AndyEngineClient {
       );
     }
 
+    const existing = this.inflightJobPolls.get(jobId);
+    if (existing) {
+      return existing;
+    }
+
+    const pollPromise = this.executePollInterpretJob(jobId, owned).finally(() => {
+      if (this.inflightJobPolls.get(jobId) === pollPromise) {
+        this.inflightJobPolls.delete(jobId);
+      }
+    });
+    this.inflightJobPolls.set(jobId, pollPromise);
+    return pollPromise;
+  }
+
+  private async executePollInterpretJob(
+    jobId: string,
+    owned: OwnedJobRecord
+  ): Promise<AndyServerJobPollResponse> {
     const statusRes = await this.requestJson(`/api/v1/jobs/${encodeURIComponent(jobId)}`, {
       method: "GET",
       timeoutMs: 8000,
     });
 
     if (!statusRes.ok || !statusRes.data) {
-      throw this.mapHttpFailure(statusRes.status, statusRes.data, "odczytu statusu zadania");
+      throw this.mapHttpFailure(
+        statusRes.status,
+        statusRes.data,
+        "odczytu statusu zadania",
+        statusRes.retryAfterSeconds
+      );
     }
 
     const statusParsed = AndyJobDescriptorResponseSchema.safeParse(statusRes.data);
@@ -1040,6 +1483,7 @@ export class AndyEngineClient {
     const queuePosition = typeof desc.queue_position === "number" ? desc.queue_position : null;
 
     if (rawState === "queued" || rawState === "pending") {
+      owned.status = "queued";
       return {
         ok: true,
         jobId,
@@ -1050,6 +1494,7 @@ export class AndyEngineClient {
     }
 
     if (rawState === "running" || rawState === "processing" || rawState === "in_progress") {
+      owned.status = "running";
       return {
         ok: true,
         jobId,
@@ -1060,6 +1505,8 @@ export class AndyEngineClient {
     }
 
     if (rawState === "cancelled" || rawState === "canceled") {
+      owned.status = "cancelled";
+      owned.cancelConfirmed = true;
       return {
         ok: true,
         jobId,
@@ -1069,6 +1516,7 @@ export class AndyEngineClient {
     }
 
     if (rawState === "expired") {
+      owned.status = "expired";
       return {
         ok: true,
         jobId,
@@ -1080,6 +1528,7 @@ export class AndyEngineClient {
     }
 
     if (rawState === "timed_out" || rawState === "timeout") {
+      owned.status = "timed_out";
       return {
         ok: true,
         jobId,
@@ -1092,6 +1541,7 @@ export class AndyEngineClient {
     }
 
     if (rawState === "failed" || rawState === "error") {
+      owned.status = "failed";
       const msg =
         desc.error_message ||
         (typeof statusRes.data.error === "string"
@@ -1115,13 +1565,21 @@ export class AndyEngineClient {
       );
     }
 
+    // Engine already finished executing this job; mark terminal state before /result checks
+    owned.status = "completed";
+
     // 2. Fetch GET /api/v1/jobs/{job_id}/result -> JobResultResponse
     const resultRes = await this.requestJson(`/api/v1/jobs/${encodeURIComponent(jobId)}/result`, {
       method: "GET",
       timeoutMs: 10000,
     });
     if (!resultRes.ok || !resultRes.data) {
-      throw this.mapHttpFailure(resultRes.status, resultRes.data, "pobierania wyniku zadania");
+      throw this.mapHttpFailure(
+        resultRes.status,
+        resultRes.data,
+        "pobierania wyniku zadania",
+        resultRes.retryAfterSeconds
+      );
     }
 
     // 3. Validate external JobResultResponse contract
@@ -1182,6 +1640,7 @@ export class AndyEngineClient {
 
     // 4. Require result_available === true
     if (jobResult.result_available !== true) {
+      owned.status = "expired";
       return {
         ok: true,
         jobId,
@@ -1250,9 +1709,12 @@ export class AndyEngineClient {
     };
   }
 
-  async cancelInterpretJob(jobId: string): Promise<{ ok: true; jobId: string; status: string }> {
+  async cancelInterpretJob(
+    jobId: string
+  ): Promise<{ ok: true; jobId: string; status: string; confirmed: boolean }> {
     this.assertConfiguredToken();
-    if (!this.ownedJobs.has(jobId)) {
+    const owned = this.ownedJobs.get(jobId);
+    if (!owned) {
       throw new AndyEngineClientError(
         403,
         "JOB_NOT_OWNED",
@@ -1260,23 +1722,62 @@ export class AndyEngineClient {
       );
     }
 
-    const cancelRes = await this.requestJson(
-      `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
-      {
-        method: "POST",
-        body: {},
-        timeoutMs: 6000,
+    const existing = this.inflightJobCancels.get(jobId);
+    if (existing) {
+      return existing;
+    }
+
+    const cancelPromise = this.executeCancelInterpretJob(jobId, owned).finally(() => {
+      if (this.inflightJobCancels.get(jobId) === cancelPromise) {
+        this.inflightJobCancels.delete(jobId);
       }
-    );
+    });
+    this.inflightJobCancels.set(jobId, cancelPromise);
+    return cancelPromise;
+  }
+
+  private async executeCancelInterpretJob(
+    jobId: string,
+    owned: OwnedJobRecord
+  ): Promise<{ ok: true; jobId: string; status: string; confirmed: boolean }> {
+    let cancelRes: Awaited<ReturnType<AndyEngineClient["requestJson"]>>;
+    try {
+      cancelRes = await this.requestJson(
+        `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
+        {
+          method: "POST",
+          body: {},
+          timeoutMs: 6000,
+        }
+      );
+    } catch (err) {
+      // Preserve jobId as cancel-pending if network/timeout failed
+      owned.status = "cancel-pending";
+      owned.cancelConfirmed = false;
+      throw err;
+    }
 
     if (!cancelRes.ok) {
-      throw this.mapHttpFailure(cancelRes.status, cancelRes.data, "anulowania zadania");
+      // Preserve jobId as cancel-pending on 429 or transient errors so user can retry safely
+      owned.status = "cancel-pending";
+      owned.cancelConfirmed = false;
+      throw this.mapHttpFailure(
+        cancelRes.status,
+        cancelRes.data,
+        "anulowania zadania",
+        cancelRes.retryAfterSeconds
+      );
     }
+
+    const confirmedStatus = String(cancelRes.data?.status ?? "cancelled").toLowerCase();
+    owned.status = confirmedStatus === "completed" ? "completed" : "cancelled";
+    owned.cancelConfirmed = true;
 
     return {
       ok: true,
       jobId,
-      status: String(cancelRes.data?.status ?? "cancelled").toLowerCase(),
+      status: confirmedStatus,
+      confirmed: true,
     };
   }
 
@@ -1305,7 +1806,12 @@ export class AndyEngineClient {
     });
 
     if (!res.ok || !res.data) {
-      throw this.mapHttpFailure(res.status, res.data, "inferencji synchronicznej");
+      throw this.mapHttpFailure(
+        res.status,
+        res.data,
+        "inferencji synchronicznej",
+        res.retryAfterSeconds
+      );
     }
 
     const validated = this.validateAndParseEnvelopeOutput(

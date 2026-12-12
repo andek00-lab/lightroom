@@ -32,6 +32,7 @@ export interface AndyAssistantPanelProps {
   phase: AndyWorkflowPhase;
   commandText: string;
   activeJobId: string | null;
+  cancelPending: boolean;
   queuePosition: number | null;
   proposal: AndyCompiledProposal | null;
   clarificationQuestion: string | null;
@@ -104,6 +105,11 @@ function getPhaseBadge(
         label: 'Anulowano',
         cls: 'bg-[#27272A]/80 border-[#3F3F46] text-[#D4D4D8]',
       };
+    case 'rate-limited':
+      return {
+        label: 'Limit zapytań (HTTP 429)',
+        cls: 'bg-[#451A03]/75 border-[#D97706] text-[#FCD34D]',
+      };
     case 'error':
       return {
         label: 'Błąd',
@@ -123,6 +129,12 @@ function getPhaseBadge(
     return {
       label: 'Brak autoryzacji',
       cls: 'bg-[#451A03]/70 border-[#92400E] text-[#FBBF24]',
+    };
+  }
+  if (status.connectionState === 'rate-limited') {
+    return {
+      label: 'Limit zapytań (HTTP 429)',
+      cls: 'bg-[#451A03]/75 border-[#D97706] text-[#FCD34D]',
     };
   }
   if (status.connectionState === 'engine-reachable') {
@@ -156,6 +168,7 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
   phase,
   commandText,
   activeJobId,
+  cancelPending,
   queuePosition,
   proposal,
   clarificationQuestion,
@@ -189,6 +202,8 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
   const canSubmit =
     !isInferring &&
     !isWaitingApproval &&
+    !cancelPending &&
+    !activeJobId &&
     Boolean(commandText.trim()) &&
     hasActivePhoto &&
     status?.connectionState === 'ready';
@@ -312,6 +327,19 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
             {activeProjectName}
           </span>
         </div>
+
+        {status?.statusStale && (
+          <div className="p-2 rounded bg-[#1E170A] border border-[#78350F] text-[10px] text-[#FDE68A] leading-relaxed">
+            Zachowano ostatni potwierdzony status modelu
+            {status.lastConfirmedAt
+              ? ` (${new Date(status.lastConfirmedAt).toLocaleTimeString('pl-PL')})`
+              : ''}
+            {' — dane mogą być nieaktualne do czasu odnowienia limitu.'}
+            {typeof status.retryAfterSeconds === 'number' && status.retryAfterSeconds > 0
+              ? ` Odnowienie limitu za ok. ${status.retryAfterSeconds} s.`
+              : ''}
+          </div>
+        )}
 
         {(diagnosticMessage || status?.diagnosticMessage) && (
           <div className="p-2 rounded bg-[#0E1016] border border-[#222533] text-[10px] text-[#CBD5E1] leading-relaxed whitespace-pre-wrap break-words">
@@ -482,17 +510,36 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
             <span>{isInferring ? 'Przetwarzanie...' : 'Interpretuj'}</span>
           </button>
 
-          {(isInferring || isWaitingApproval) && (
+          {(isInferring || isWaitingApproval || Boolean(activeJobId)) && (
             <button
               type="button"
               onClick={onCancel}
               className="py-2 px-3 rounded-md bg-[#2B1418] hover:bg-[#3F1D22] border border-[#7F1D1D] text-[11.5px] font-semibold text-[#FCA5A5] flex items-center gap-1 cursor-pointer"
             >
               <XCircle className="w-3.5 h-3.5" />
-              <span>Anuluj</span>
+              <span>{cancelPending ? 'Ponów anulowanie' : 'Anuluj'}</span>
             </button>
           )}
         </div>
+
+        {/* Pending / unconfirmed cancellation warning (preserves job_id until Engine confirms) */}
+        {cancelPending && activeJobId && (
+          <div className="p-2.5 rounded bg-[#2B1418]/75 border border-[#991B1B] text-[10.5px] text-[#FECACA] space-y-1.5">
+            <div className="font-semibold text-[#FCA5A5]">
+              Oczekiwanie na potwierdzenie anulowania zadania
+            </div>
+            <div className="font-mono-num text-[9.5px] text-[#FCA5A5]/90 break-all">
+              ID zadania: {activeJobId}
+            </div>
+            <button
+              type="button"
+              onClick={onCancel}
+              className="w-full py-1.5 px-2 rounded bg-[#7F1D1D]/70 hover:bg-[#991B1B] text-[10.5px] font-semibold text-white cursor-pointer"
+            >
+              Ponów anulowanie zadania
+            </button>
+          </div>
+        )}
 
         {/* Queue / Processing real state (no fake progress bars) */}
         {isInferring && (
