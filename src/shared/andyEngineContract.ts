@@ -137,9 +137,6 @@ export const AndyAvailableActionsSchema = [
 ];
 
 export interface AndyInterpretAppContext {
-  project_id: string;
-  project_name: string;
-  active_photo_name: string | null;
   current_adjustments: Record<NumericAdjustmentKey, number> & {
     blackAndWhite: boolean;
   };
@@ -167,9 +164,6 @@ export interface AndyInterpretAppContext {
 }
 
 export function buildAndyInterpretAppContext(params: {
-  projectId: string;
-  projectName: string;
-  activePhotoName: string | null;
   lightroom: LightroomSettings;
   canUndo: boolean;
   canRedo: boolean;
@@ -178,9 +172,6 @@ export function buildAndyInterpretAppContext(params: {
 }): AndyInterpretAppContext {
   const lr = params.lightroom;
   return {
-    project_id: params.projectId,
-    project_name: params.projectName,
-    active_photo_name: params.activePhotoName,
     current_adjustments: {
       temperature: lr.temperature,
       tint: lr.tint,
@@ -232,6 +223,149 @@ export function buildAndyInterpretAppContext(params: {
   };
 }
 
+export interface AndyRoutingResolveRequest {
+  contract_version: typeof ANDY_CONTRACT_VERSION;
+  capability_id: typeof ANDY_CAPABILITY_ID;
+  requested_model_id: string;
+  correlation_id: string;
+  allow_fallback: false;
+}
+
+export const AndyRoutingResolveResponseSchema = z.object({
+  decision_status: z.string().trim().min(1),
+  reason_code: z.string().trim().nullable().optional(),
+  selected_model_id: z.string().trim().nullable(),
+  model_availability: z.union([z.string(), z.boolean()]).optional(),
+  runtime_availability: z.union([z.string(), z.boolean()]).optional(),
+  adapter_availability: z.union([z.string(), z.boolean()]).optional(),
+  model_load_state: z.string().trim().nullable().optional(),
+  inference_ready: z.boolean(),
+  fallback_used: z.boolean(),
+  error_code: z.string().trim().nullable().optional(),
+});
+
+export interface AndyRoutingEvaluation {
+  routingReady: boolean;
+  decisionStatus: string | null;
+  reasonCode: string | null;
+  selectedModelId: string | null;
+  modelLoadState: string | null;
+  inferenceReady: boolean;
+  fallbackUsed: boolean;
+  errorCode: string | null;
+  diagnosticReason: string | null;
+}
+
+export function evaluateRoutingReadiness(
+  rawResponse: unknown,
+  requestedModelId: string
+): AndyRoutingEvaluation {
+  const parsed = AndyRoutingResolveResponseSchema.safeParse(rawResponse);
+  if (!parsed.success) {
+    return {
+      routingReady: false,
+      decisionStatus: null,
+      reasonCode: null,
+      selectedModelId: null,
+      modelLoadState: null,
+      inferenceReady: false,
+      fallbackUsed: false,
+      errorCode: 'INVALID_ROUTING_SCHEMA',
+      diagnosticReason:
+        'Odpowiedź /api/v1/routing/resolve nie zawiera wymaganych pól (decision_status, inference_ready, selected_model_id, fallback_used).',
+    };
+  }
+
+  const r = parsed.data;
+  const errorCode = r.error_code && r.error_code.length > 0 ? r.error_code : null;
+  const reasonCode = r.reason_code && r.reason_code.length > 0 ? r.reason_code : null;
+  const modelLoadState =
+    r.model_load_state && r.model_load_state.length > 0 ? r.model_load_state : null;
+
+  if (errorCode) {
+    return {
+      routingReady: false,
+      decisionStatus: r.decision_status,
+      reasonCode,
+      selectedModelId: r.selected_model_id,
+      modelLoadState,
+      inferenceReady: r.inference_ready,
+      fallbackUsed: r.fallback_used,
+      errorCode,
+      diagnosticReason: `Błąd routingu Engine: ${errorCode}${reasonCode ? ` (${reasonCode})` : ''}.`,
+    };
+  }
+
+  if (r.decision_status !== 'RESOLVED_EXECUTABLE') {
+    return {
+      routingReady: false,
+      decisionStatus: r.decision_status,
+      reasonCode,
+      selectedModelId: r.selected_model_id,
+      modelLoadState,
+      inferenceReady: r.inference_ready,
+      fallbackUsed: r.fallback_used,
+      errorCode: null,
+      diagnosticReason: `Routing zwrócił status ${r.decision_status}${reasonCode ? ` (${reasonCode})` : ''} zamiast RESOLVED_EXECUTABLE.`,
+    };
+  }
+
+  if (r.fallback_used) {
+    return {
+      routingReady: false,
+      decisionStatus: r.decision_status,
+      reasonCode,
+      selectedModelId: r.selected_model_id,
+      modelLoadState,
+      inferenceReady: r.inference_ready,
+      fallbackUsed: true,
+      errorCode: null,
+      diagnosticReason:
+        'Routing użył modelu zastępczego (fallback_used=true) przy allow_fallback=false.',
+    };
+  }
+
+  if (r.selected_model_id !== requestedModelId) {
+    return {
+      routingReady: false,
+      decisionStatus: r.decision_status,
+      reasonCode,
+      selectedModelId: r.selected_model_id,
+      modelLoadState,
+      inferenceReady: r.inference_ready,
+      fallbackUsed: false,
+      errorCode: null,
+      diagnosticReason: `Wybrany model (${r.selected_model_id ?? 'brak'}) jest niezgodny z wymaganym modelem ${requestedModelId}.`,
+    };
+  }
+
+  if (!r.inference_ready) {
+    return {
+      routingReady: false,
+      decisionStatus: r.decision_status,
+      reasonCode,
+      selectedModelId: r.selected_model_id,
+      modelLoadState,
+      inferenceReady: false,
+      fallbackUsed: false,
+      errorCode: null,
+      diagnosticReason: `Model ${requestedModelId} ma status routingu RESOLVED_EXECUTABLE, ale inference_ready=false${reasonCode ? ` (${reasonCode})` : ''}.`,
+    };
+  }
+
+  return {
+    routingReady: true,
+    decisionStatus: r.decision_status,
+    reasonCode,
+    selectedModelId: r.selected_model_id,
+    modelLoadState,
+    inferenceReady: true,
+    fallbackUsed: false,
+    errorCode: null,
+    diagnosticReason: null,
+  };
+}
+
 export interface AndyEngineInferenceRequestEnvelope {
   contract_version: typeof ANDY_CONTRACT_VERSION;
   request_id: string;
@@ -241,7 +375,7 @@ export interface AndyEngineInferenceRequestEnvelope {
   timeout_seconds: number;
   payload: {
     command: string;
-    app_context: AndyInterpretAppContext;
+    app_context: string;
     available_actions: typeof AndyAvailableActionsSchema;
     think: false;
   };
@@ -591,6 +725,11 @@ export interface AndyStatusResponse {
   readyOk: boolean;
   authValid: boolean;
   capabilityAllowed: boolean;
+  routingReady: boolean;
+  routingDecisionStatus: string | null;
+  routingReasonCode: string | null;
+  modelLoadState: string | null;
+  inferenceConfirmed: boolean;
   modelReady: boolean;
   resolvedModelId: string | null;
   diagnosticMessage: string;

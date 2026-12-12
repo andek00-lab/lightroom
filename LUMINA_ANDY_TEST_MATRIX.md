@@ -1,8 +1,8 @@
-# LUMINA-ANDY-01 — Macierz scenariuszy testowych (20/20)
+# LUMINA-ANDY-01-FIX-01 — Macierz scenariuszy testowych (20 regresji + 12 negatywnych FIX-08)
 
 Legenda statusów:
 - **IMPLEMENTED** — zaimplementowane w kodzie i zweryfikowane statycznie.
-- **MOCK PASS** — sprawdzone automatycznie w `npm run test:andy` na prawdziwym serwerze Luminy + prawdziwym `LuminaCommandEngine` oraz lokalnym serwerze **Mock Andy AI Engine**.
+- **MOCK PASS** — sprawdzone automatycznie w `npm run test:andy` na prawdziwym serwerze Luminy + prawdziwym `LuminaCommandEngine` oraz lokalnym serwerze **Mock Andy AI Engine** (z walidacją Pydantic).
 - **CI PASS** — wykonywane automatycznie w GitHub Actions (`.github/workflows/windows-installer.yml`).
 - **WINDOWS/GPU PASS** — zweryfikowane na docelowym laptopie Windows 11 z żywym Andy AI Engine 0.7.0, Ollama i modelem `qwen3.5-9b-heretic`.
 - **USER ACCEPTANCE PASS** — potwierdzone ręcznie przez użytkownika w `PhotoClip Pro.exe`.
@@ -10,9 +10,9 @@ Legenda statusów:
 
 | # | Scenariusz | Status w tym środowisku (Linux + Mock) | Test docelowy na Windows 11 / GPU |
 |---|---|---|---|
-| 1 | Poprawna autoryzacja klienta `lumina` Bearer + weryfikacja `/api/v1/info`, `/capabilities`, `/routing/resolve` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (`verify-andy-laptop.ps1`) |
-| 2 | Poprawna struktura żądania REST v1 (`contract_version`, `request_id`, `client_app=lumina`, `capability_id`, `requested_model_id`, `think: false`, brak `reset`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
-| 3 | Interpretacja polskiego polecenia fotograficznego przez `POST /api/v1/jobs` + diagnostyczny `POST /api/v1/inference` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (żywy Qwen) |
+| 1 | Autoryzacja klienta `lumina` Bearer + `/api/v1/info`, `/capabilities`, ścisłe `/routing/resolve` (`RESOLVED_EXECUTABLE`, rozróżnienie `model_load_state=unloaded` vs `inferenceConfirmed`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (`verify-andy-laptop.ps1`) |
+| 2 | Poprawna struktura żądania REST v1 (`contract_version`, `request_id`, `client_app=lumina`, `app_context` jako JSON string bez `project_id`/`project_name`/`active_photo_name`, `think: false`, brak `reset`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 3 | Interpretacja polskiego polecenia fotograficznego przez `POST /api/v1/jobs` (`result_available=true`, `result.success=true`) + diagnostyczny `POST /api/v1/inference` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (żywy Qwen) |
 | 4 | Walidacja schematu `output` oraz odrzucenie niepoprawnego JSON i `executed: true` (HTTP 502) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | 5 | Odrzucenie nieznanego narzędzia, `reset` oraz nieuprawnionych akcji | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | 6 | Odrzucenie błędnych wartości (`NaN`, `Infinity`, poza zakresem), mieszania `undo`+korekcji i sprzecznych trybów | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
@@ -30,3 +30,15 @@ Legenda statusów:
 | 18 | Praca Andy AI przy wyłączonym MCP (`enabled=false`) oraz ignorowanie `skipApproval: true` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | 19 | Istniejący Lumina AI Bridge (MCP, 8 narzędzi) całkowicie nienaruszony | **MOCK PASS** + `npm run test:mcp` PASS | **NOT TESTED** (`verify-packaged-mcp.mjs --packaged`) |
 | 20 | Ręczna edycja UI działa normalnie przy wyłączonym lub odłączonym Andy AI Engine | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N1 | `payload.app_context` wysłane jako obiekt -> HTTP 422 z Mock Engine (weryfikacja regresji FIX-02) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N2 | `client_app` wysłane w `/api/v1/routing/resolve` -> HTTP 422 z Mock Engine (weryfikacja FIX-03) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N3 | Brak `decision_status` w `RoutingResolveResponse` -> brak gotowości modelu (`routingReady=false`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N4 | `inference_ready = false` w `RoutingResolveResponse` -> brak gotowości modelu | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N5 | Niezgodny `selected_model_id` w `RoutingResolveResponse` -> brak gotowości modelu | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N6 | `fallback_used = true` w `RoutingResolveResponse` -> brak gotowości modelu | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N7 | `result.success = false` dla zadania `completed` -> błąd inferencji (`ENGINE_INFERENCE_FAILED`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N8 | `result_available = false` przy `status = completed` -> brak przedwczesnego pobrania `/result` i brak `completed` w UI | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N9 | Niepoprawny wpis RBAC `[clients.lumina]` zamiast `[[clients]]` wykryty i odrzucony | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N10 | Jawne pole `token` lub `raw_token` w `clients.toml` wykryte i odrzucone | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N11 | Brak naruszenia sekcji `kadra` przy walidacji schematu TOML `[[clients]]` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| N12 | Przekierowanie HTTP 302 do zewnętrznego hosta odrzucone przez `AndyEngineClient` (`REDIRECT_BLOCKED`) oraz usunięty bypass nieloopbackowy | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |

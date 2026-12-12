@@ -26,9 +26,6 @@ const CurrentAdjustmentsSchema = z
 
 const AppContextInputSchema = z
   .object({
-    project_id: z.string().trim().min(1).max(120),
-    project_name: z.string().trim().min(1).max(200),
-    active_photo_name: z.string().trim().max(240).nullable(),
     current_adjustments: CurrentAdjustmentsSchema,
     adjustment_bounds: z.record(z.string(), z.unknown()),
     history: z

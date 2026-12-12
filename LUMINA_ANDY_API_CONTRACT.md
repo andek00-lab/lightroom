@@ -2,7 +2,7 @@
 
 ## 1. Zewnętrzny kontrakt Andy AI Engine 0.7.0 (`contract_version: "1.0.0"`)
 
-- **Adres bazowy domyślny**: `http://127.0.0.1:8765` (wymuszony loopback, ochrona SSRF)
+- **Adres bazowy domyślny**: `http://127.0.0.1:8765` (wyłącznie loopback bez ścieżki bazowej, query, hasha ani poświadczeń w URL; `redirect: "error"`)
 - **Klient RBAC**: `lumina`
 - **Nagłówki dla `/api/v1/*`**:
   - `Authorization: Bearer <token_lumina>` (dodawany wyłącznie po stronie Node.js)
@@ -18,16 +18,18 @@
 | `GET /ready` | Sprawdzenie gotowości serwisu | Bez tokenu |
 | `GET /api/v1/info` | Wersja Engine i potwierdzenie ważności tokenu | Wymaga `models:read` / Bearer |
 | `GET /api/v1/capabilities` | Weryfikacja dostępności `text.interpret_command` | Wymaga `capabilities:read` |
-| `POST /api/v1/routing/resolve` | Weryfikacja gotowości konkretnego modelu (`qwen3.5-9b-heretic`) | Wymaga `routing:resolve` |
+| `POST /api/v1/routing/resolve` | Weryfikacja gotowości konkretnego modelu (`qwen3.5-9b-heretic`) | Wymaga `routing:resolve`; ciało: `{ contract_version, capability_id, requested_model_id, correlation_id, allow_fallback: false }` (bez `client_app`); gotowe tylko dla `decision_status="RESOLVED_EXECUTABLE"`, `inference_ready=true`, `selected_model_id===requested_model_id`, `fallback_used=false`, brak `error_code` |
 | `POST /api/v1/jobs` | Wysłanie zadania asynchronicznego (przepływ produkcyjny) | Wymaga `jobs:submit` |
-| `GET /api/v1/jobs/{job_id}` | Odpytywanie stanu (`queued`, `running`, `completed`, `cancelled`, `failed`, `expired`) | Wymaga `jobs:read`, tylko własne `job_id` |
-| `GET /api/v1/jobs/{job_id}/result` | Pobranie wyniku zakończonego zadania | Wymaga `jobs:read` |
+| `GET /api/v1/jobs/{job_id}` | Odpytywanie stanu (`queued`, `running`, `completed`, `cancelled`, `failed`, `expired`) + `result_available` | Wymaga `jobs:read`, tylko własne `job_id`; `/result` pobierany tylko przy `result_available === true` |
+| `GET /api/v1/jobs/{job_id}/result` | Pobranie wyniku zakończonego zadania | Wymaga `jobs:read`; weryfikuje `result.success === true` |
 | `POST /api/v1/jobs/{job_id}/cancel` | Realne anulowanie zadania po stronie Engine | Wymaga `jobs:cancel`, tylko własne `job_id` |
 | `POST /api/v1/inference` | Test diagnostyczny synchroniczny (bez zmian na zdjęciu) | Wymaga `inference:execute` |
 
 ---
 
 ## 2. Koperta żądania (`AndyEngineInferenceRequestEnvelope`)
+
+Pole `payload.app_context` jest obowiązkowo przekazywane jako **zserializowany ciąg znaków JSON (`string`)** zgodny z `OllamaAdapter`, i nie zawiera nazw projektów, identyfikatorów projektów ani nazw plików zdjęć.
 
 ```json
 {
@@ -39,32 +41,7 @@
   "timeout_seconds": 45,
   "payload": {
     "command": "Rozjaśnij cienie i lekko ociepl zdjęcie",
-    "app_context": {
-      "project_id": "proj-...",
-      "project_name": "Portret",
-      "active_photo_name": "Portret.jpg",
-      "current_adjustments": { "exposure": 0, "shadows": 0, "vignette": 0, "...": 0, "blackAndWhite": false },
-      "adjustment_bounds": { "exposure": { "min": -5, "max": 5, "step": 0.05, "label": "Ekspozycja (EV)" }, "...": {} },
-      "history": { "can_undo": false, "can_redo": false, "history_index": 0, "history_length": 1 },
-      "semantic_instructions": {
-        "language": "pl",
-        "modes": {
-          "set": "Ustawienie bezwzględne konkretnej wartości docelowej.",
-          "delta": "Zmiana względna dodawana do bieżącej wartości parametru."
-        },
-        "vignette_direction": {
-          "negative": "Wartość ujemna (-100..-1) przyciemnia narożniki i brzegi kadru (klasyczna ciemna winieta).",
-          "positive": "Wartość dodatnia (1..100) rozjaśnia narożniki i brzegi kadru.",
-          "verified_in": "src/engine/imageProcessing.ts:904-913"
-        },
-        "prohibited_in_v1": ["reset"],
-        "rules": [
-          "Nie mieszaj undo/redo z apply_adjustments w jednej odpowiedzi...",
-          "Jeśli polecenie jest niejednoznaczne lub brakuje wartości dla trybu set, ustaw needs_clarification=true...",
-          "Zawsze zwracaj executed=false."
-        ]
-      }
-    },
+    "app_context": "{\"current_adjustments\":{\"exposure\":0,\"shadows\":0,\"vignette\":0,\"blackAndWhite\":false},\"adjustment_bounds\":{\"exposure\":{\"min\":-5,\"max\":5,\"step\":0.05,\"label\":\"Ekspozycja (EV)\"}},\"history\":{\"can_undo\":false,\"can_redo\":false,\"history_index\":0,\"history_length\":1},\"semantic_instructions\":{\"language\":\"pl\",\"vignette_direction\":{\"negative\":\"Wartość ujemna (-100..-1) przyciemnia narożniki i brzegi kadru.\",\"positive\":\"Wartość dodatnia (1..100) rozjaśnia narożniki i brzegi kadru.\",\"verified_in\":\"src/engine/imageProcessing.ts:904-913\"},\"prohibited_in_v1\":[\"reset\"]}}",
     "available_actions": [
       { "name": "apply_adjustments", "parameters": { "...": "bez pola reset" } },
       { "name": "undo", "parameters": { "type": "object", "additionalProperties": false, "properties": {} } },

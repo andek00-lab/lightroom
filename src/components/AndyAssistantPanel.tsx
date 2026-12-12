@@ -258,16 +258,40 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
             {status?.resolvedModelId || status?.modelId || ANDY_DEFAULT_MODEL_ID}
           </span>
 
-          <span className="text-[#8E8E98]">Gotowość modelu:</span>
+          <span className="text-[#8E8E98]">Routing modelu:</span>
           <span
             className={`text-right font-mono-num ${
-              status?.modelReady ? 'text-[#4ADE80]' : 'text-[#A1A1AA]'
+              status?.routingReady ? 'text-[#4ADE80]' : 'text-[#A1A1AA]'
             }`}
+            title={
+              status?.routingDecisionStatus
+                ? `${status.routingDecisionStatus}${status.modelLoadState ? ` (${status.modelLoadState})` : ''}`
+                : undefined
+            }
           >
-            {status?.modelReady
-              ? 'Potwierdzona'
+            {status?.routingReady
+              ? status.routingDecisionStatus || 'RESOLVED_EXECUTABLE'
               : status?.connectionState === 'engine-unavailable'
                 ? 'Brak połączenia'
+                : status?.routingDecisionStatus || 'Niegotowy'}
+          </span>
+
+          <span className="text-[#8E8E98]">Inferencja:</span>
+          <span
+            className={`text-right font-mono-num ${
+              status?.inferenceConfirmed
+                ? 'text-[#4ADE80]'
+                : status?.routingReady
+                  ? 'text-[#93C5FD]'
+                  : 'text-[#A1A1AA]'
+            }`}
+          >
+            {status?.inferenceConfirmed
+              ? 'Potwierdzona'
+              : status?.routingReady
+                ? status.modelLoadState
+                  ? `Gotowy (${status.modelLoadState})`
+                  : 'Gotowy (na żądanie)'
                 : 'Niepotwierdzona'}
           </span>
 

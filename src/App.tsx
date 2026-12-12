@@ -3839,9 +3839,6 @@ export default function App() {
 
       try {
         const appContext = buildAndyInterpretAppContext({
-          projectId: snap.projectId,
-          projectName: snap.projectName,
-          activePhotoName: snap.activePhoto.name,
           lightroom: snap.lightroom,
           canUndo: snap.canUndo,
           canRedo: snap.canRedo,
@@ -3987,6 +3984,7 @@ export default function App() {
 
         setAndyProposal(compiled);
         setAndyClarificationQuestion(null);
+        setAndyStatus((prev) => (prev ? { ...prev, inferenceConfirmed: true } : prev));
 
         await engine.execute(compiled.tool, compiled.compiledArgs, {
           source: 'andy',
@@ -4077,9 +4075,6 @@ export default function App() {
     setAndyStatusLoading(true);
     try {
       const appContext = buildAndyInterpretAppContext({
-        projectId: snap.projectId,
-        projectName: snap.projectName,
-        activePhotoName: snap.activePhoto?.name ?? null,
         lightroom: snap.lightroom,
         canUndo: snap.canUndo,
         canRedo: snap.canRedo,
@@ -4091,6 +4086,7 @@ export default function App() {
         appContext,
         timeoutSeconds: 30,
       });
+      setAndyStatus((prev) => (prev ? { ...prev, inferenceConfirmed: true } : prev));
       setAndyDiagnosticMessage(
         `Test synchroniczny OK (request_id: ${res.requestId}). Intencja: „${res.output.intent}”, propozycji: ${res.output.proposed_actions.length} (zdjęcie niezmodyfikowane).`
       );

@@ -13,11 +13,12 @@ import {
   AndyInterpretAppContext,
   AndyInterpretOutput,
   AndyInterpretOutputSchema,
+  AndyRoutingResolveRequest,
   AndyServerJobPollResponse,
   AndyServerJobStartResponse,
   AndyStatusResponse,
   AndyTokenStorageMode,
-  AndyUiConnectionState,
+  evaluateRoutingReadiness,
 } from "../src/shared/andyEngineContract";
 
 interface ElectronSafeStorageBridge {
@@ -51,16 +52,33 @@ export function isAllowedEngineUrl(rawUrl: string): { ok: true; normalized: stri
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return { ok: false, reason: "Dozwolony jest wyłącznie protokół HTTP/HTTPS." };
     }
-    const allowNonLoopback = process.env.ANDY_ENGINE_ALLOW_NON_LOOPBACK === "1";
-    const host = parsed.hostname.toLowerCase();
-    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
-    if (!allowNonLoopback && !isLoopback) {
+    if (parsed.username || parsed.password) {
       return {
         ok: false,
-        reason: "Adres Andy AI Engine musi wskazywać na localhost (127.0.0.1 / localhost).",
+        reason: "Adres Andy AI Engine nie może zawierać danych uwierzytelniających (user:pass).",
       };
     }
-    const normalized = `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, "")}`;
+    if (parsed.search || parsed.hash) {
+      return {
+        ok: false,
+        reason: "Adres Andy AI Engine nie może zawierać parametrów zapytania ani fragmentu.",
+      };
+    }
+    if (parsed.pathname !== "" && parsed.pathname !== "/") {
+      return {
+        ok: false,
+        reason: "Adres Andy AI Engine nie może zawierać dowolnej ścieżki bazowej.",
+      };
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    if (!isLoopback) {
+      return {
+        ok: false,
+        reason: "W pierwszym etapie adres Andy AI Engine musi wskazywać wyłącznie na localhost (127.0.0.1 / localhost).",
+      };
+    }
+    const normalized = `${parsed.protocol}//${parsed.host}`;
     return { ok: true, normalized };
   } catch {
     return { ok: false, reason: "Nieprawidłowy format adresu URL Andy AI Engine." };
@@ -108,6 +126,7 @@ export class AndyEngineClient {
   private readonly authFilePath: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly ownedJobs = new Map<string, { requestId: string; createdAt: number }>();
+  private inferenceConfirmed = false;
 
   constructor(options: AndyEngineClientOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -248,7 +267,15 @@ export class AndyEngineClient {
         headers,
         body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
         signal: controller.signal,
+        redirect: "error",
       });
+      if (resp.status >= 300 && resp.status < 400) {
+        throw new AndyEngineClientError(
+          502,
+          "REDIRECT_BLOCKED",
+          "Zablokowano przekierowanie HTTP z Andy AI Engine."
+        );
+      }
       const rawText = await resp.text();
       let data: Record<string, unknown> | null = null;
       if (rawText) {
@@ -263,7 +290,18 @@ export class AndyEngineClient {
       }
       return { status: resp.status, ok: resp.ok, data, rawText };
     } catch (err) {
+      if (err instanceof AndyEngineClientError) throw err;
       const msg = err instanceof Error ? err.message : String(err);
+      const causeMsg =
+        err instanceof Error && err.cause instanceof Error ? err.cause.message : "";
+      const combined = `${msg} ${causeMsg}`.toLowerCase();
+      if (combined.includes("redirect")) {
+        throw new AndyEngineClientError(
+          502,
+          "REDIRECT_BLOCKED",
+          "Zablokowano przekierowanie HTTP z Andy AI Engine (niedozwolone przekierowanie do zewnętrznego adresu)."
+        );
+      }
       const safeMsg = redactSecrets(msg, this.token);
       if (err instanceof DOMException && err.name === "AbortError") {
         throw new AndyEngineClientError(504, "ENGINE_TIMEOUT", "Przekroczono limit czasu połączenia z Andy AI Engine.");
@@ -358,6 +396,11 @@ export class AndyEngineClient {
       readyOk: false,
       authValid: false,
       capabilityAllowed: false,
+      routingReady: false,
+      routingDecisionStatus: null,
+      routingReasonCode: null,
+      modelLoadState: null,
+      inferenceConfirmed: this.inferenceConfirmed,
       modelReady: false,
       resolvedModelId: null,
       diagnosticMessage: "Sprawdzanie połączenia z Andy AI Engine...",
@@ -435,16 +478,18 @@ export class AndyEngineClient {
       base.capabilityAllowed = this.extractCapabilityAllowed(caps.data, ANDY_CAPABILITY_ID);
     }
 
-    // Verify /api/v1/routing/resolve — confirm specific model readiness (not just /health or /ready)
+    // Verify /api/v1/routing/resolve — exact RoutingResolveRequest (NO client_app, allow_fallback: false)
+    const routingPayload: AndyRoutingResolveRequest = {
+      contract_version: ANDY_CONTRACT_VERSION,
+      capability_id: ANDY_CAPABILITY_ID,
+      requested_model_id: this.modelId,
+      correlation_id: `lumina-route-${crypto.randomUUID()}`,
+      allow_fallback: false,
+    };
     const routing = await this.requestJson("/api/v1/routing/resolve", {
       method: "POST",
       timeoutMs: 6000,
-      body: {
-        contract_version: ANDY_CONTRACT_VERSION,
-        client_app: ANDY_CLIENT_APP,
-        capability_id: ANDY_CAPABILITY_ID,
-        requested_model_id: this.modelId,
-      },
+      body: routingPayload,
     });
 
     if (routing.status === 401) {
@@ -459,33 +504,39 @@ export class AndyEngineClient {
       return base;
     }
 
+    let routingDiagnostic: string | null = null;
     if (routing.ok && routing.data) {
-      const resolved =
-        typeof routing.data.resolved_model_id === "string"
-          ? routing.data.resolved_model_id
-          : typeof routing.data.model_id === "string"
-            ? routing.data.model_id
-            : this.modelId;
-      const availableFlag =
-        routing.data.available !== false &&
-        routing.data.allowed !== false &&
-        String(routing.data.status ?? "available").toLowerCase() !== "unavailable";
-      base.resolvedModelId = resolved;
-      base.modelReady = Boolean(availableFlag);
-      if (!base.capabilityAllowed && routing.data.allowed === true) {
-        base.capabilityAllowed = true;
-      }
+      const evaluated = evaluateRoutingReadiness(routing.data, this.modelId);
+      base.routingReady = evaluated.routingReady;
+      base.modelReady = evaluated.routingReady;
+      base.resolvedModelId = evaluated.selectedModelId;
+      base.routingDecisionStatus = evaluated.decisionStatus;
+      base.routingReasonCode = evaluated.reasonCode;
+      base.modelLoadState = evaluated.modelLoadState;
+      routingDiagnostic = evaluated.diagnosticReason;
+    } else {
+      routingDiagnostic = `Engine zwrócił HTTP ${routing.status} dla /api/v1/routing/resolve.`;
     }
 
-    const readyAll = base.healthOk && base.readyOk && base.authValid && base.capabilityAllowed && base.modelReady;
+    const readyAll =
+      base.healthOk &&
+      base.readyOk &&
+      base.authValid &&
+      base.capabilityAllowed &&
+      base.routingReady;
     base.connectionState = readyAll ? "ready" : "engine-reachable";
 
     if (readyAll) {
-      base.diagnosticMessage = `Połączono z Andy AI Engine ${base.engineVersion ?? ""} · model ${base.resolvedModelId ?? this.modelId} gotowy.`;
+      const loadNote = base.modelLoadState ? ` · stan modelu: ${base.modelLoadState}` : "";
+      const infNote = base.inferenceConfirmed
+        ? " · inferencja zweryfikowana"
+        : " · gotowość routingu (przed pierwszą inferencją)";
+      base.diagnosticMessage = `Połączono z Andy AI Engine ${base.engineVersion ?? ""} · ${base.resolvedModelId} (${base.routingDecisionStatus}${loadNote}${infNote}).`;
     } else if (!base.capabilityAllowed) {
       base.diagnosticMessage = `Engine osiągalny, ale capability ${ANDY_CAPABILITY_ID} nie jest dostępne dla klienta lumina.`;
-    } else if (!base.modelReady) {
-      base.diagnosticMessage = `Engine osiągalny, lecz model ${this.modelId} nie jest gotowy w routing/resolve.`;
+    } else if (!base.routingReady) {
+      base.diagnosticMessage =
+        routingDiagnostic || `Engine osiągalny, lecz routing dla modelu ${this.modelId} nie jest gotowy.`;
     } else {
       base.diagnosticMessage = "Engine osiągalny, trwa oczekiwanie na pełną gotowość (/ready).";
     }
@@ -539,7 +590,7 @@ export class AndyEngineClient {
       timeout_seconds: timeoutSeconds,
       payload: {
         command,
-        app_context: appContext,
+        app_context: JSON.stringify(appContext),
         available_actions: AndyAvailableActionsSchema,
         think: false,
       },
@@ -796,6 +847,7 @@ export class AndyEngineClient {
       owned.requestId,
       "async-job"
     );
+    this.inferenceConfirmed = true;
 
     return {
       ok: true,
@@ -863,6 +915,7 @@ export class AndyEngineClient {
       envelope.request_id,
       "sync-inference"
     );
+    this.inferenceConfirmed = true;
 
     return {
       ok: true,
