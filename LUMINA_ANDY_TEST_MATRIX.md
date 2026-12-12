@@ -1,8 +1,9 @@
-# LUMINA-ANDY-01 / 02 — Macierz scenariuszy testowych (20 regresji + 12 FIX-08 + 9 FIX-02 + 9 FIX-03 + 9 FIX-04 + 16 ANDY-02)
+# LUMINA-ANDY-01 / 02 / 03 — Macierz scenariuszy testowych (20 regresji + 12 FIX-08 + 9 FIX-02 + 9 FIX-03 + 9 FIX-04 + 16 ANDY-02 + 8 zestawów ANDY-03)
 
 Legenda statusów:
 - **IMPLEMENTED** — zaimplementowane w kodzie i zweryfikowane statycznie.
 - **MOCK PASS** — sprawdzone automatycznie w `npm run test:andy` na prawdziwym serwerze Luminy + prawdziwym `LuminaCommandEngine` oraz lokalnym serwerze **Mock Andy AI Engine** (z walidacją Pydantic).
+- **HEADLESS/MOCK PASS** — sprawdzone automatycznie w `npm run test:creative` w bezgłowym środowisku Node.js na prawdziwych modułach `TaskRouter`, `CreativePlanExecutor`, `LuminaCommandEngine` i zamockowanym adapterze BiRefNet/płótna.
 - **CI PASS** — wykonywane automatycznie w GitHub Actions (`.github/workflows/windows-installer.yml`).
 - **WINDOWS/GPU PASS** — zweryfikowane na docelowym laptopie Windows 11 z żywym Andy AI Engine 0.7.0, Ollama i modelem `qwen3.5-9b-heretic`.
 - **USER ACCEPTANCE PASS** — potwierdzone ręcznie przez użytkownika w `PhotoClip Pro.exe`.
@@ -74,4 +75,16 @@ Legenda statusów:
 | A2-3..14 | 12 kryterialnych poleceń autonomicznych (Zadanie 6): `Ociepl zdjęcie.`, `Lekko rozjaśnij zdjęcie.`, `Usuń głębokie cienie.`, `Zdjęcie jest za ciemne.`, `Kolory są zbyt intensywne.`, `Zrób zdjęcie trochę bardziej wyraziste.`, `Popraw zdjęcie.`, `Nadaj zdjęciu bardziej naturalne kolory.`, `Dodaj delikatną winietę.`, `Ustaw ekspozycję na -0,5 EV.`, `Cofnij ostatnią zmianę.`, `Ponów.` — weryfikacja semantyczna + 1 atomowy krok Undo | **MOCK PASS** (`test-andy-bridge.ts` z Mock Engine) | **NOT TESTED** (`scripts/test-andy-acceptance-qwen.ps1` z żywym Qwen) |
 | A2-15 | Kontrola semantyczna poleceń spoza v1 (`Zamień tło na niebieskie.`) i sprzecznych (`Rozjaśnij i przyciemnij zdjęcie jednocześnie.`) -> bezpieczne `clarification`, brak mutacji | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (`test-andy-acceptance-qwen.ps1`) |
 | A2-16 | Wykrycie fałszywej deklaracji analizy wizualnej (`image_attached=false`) przez `evaluateAndySemanticQuality()` oraz audyt `vision.describe` (`audit-andy-vision.ps1`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (`scripts/audit-andy-vision.ps1`) |
-
+| A3-0 | **LUMINA-ANDY-03**: Task Router (`deterministic` 0 wywołań Qwen, `automatic-photo` 1 wywołanie Qwen, `creative-plan`, `creative-studio-blueprint` 1280×720 dla YouTube) + bramka narzędzi v3 (`getCreativeAgentExecutableToolNames()`) | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| A3-DAG | Walidacja DAG planu przed wykonaniem: blokada `background_replace` bez istniejącej maski ani kroku `birefnet_segmentation` | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | — (logika deterministyczna) |
+| A3-1 | Zadanie 7 #1: Pełny scenariusz *"Zamień tło na niebieskie i dopasuj oświetlenie postaci"* (segmentacja -> tło `#1D4ED8` -> oświetlenie postaci -> podgląd roboczy) | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (żywy BiRefNet WebGPU + żywy Qwen na RTX PRO 500) |
+| A3-2 | Zadanie 7 #2: Zamiana tła bez ponownej segmentacji BiRefNet (`status=skipped`, `birefnetMs=0`) gdy maska obiektu już istnieje | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (żywe płótno Electron) |
+| A3-3 | Zadanie 7 #3: Anulowanie (`AbortSignal`) w trakcie segmentacji BiRefNet + czysty rollback stanu roboczego | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (żywy BiRefNet WebGPU) |
+| A3-4 | Zadanie 7 #4: Błąd w kroku 2 (`background_replace`) automatycznie cofa zmiany z kroku 1 (rollback stanu roboczego) | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** |
+| A3-5 | Zadanie 7 #5: Odrzucenie podglądu roboczego (`discardPreview`) przywraca stan bez zmiany projektu i historii Undo | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| A3-6 | Zadanie 7 #6: Zatwierdzenie planu (`commitPreview`) tworzy dokładnie **1 wspólny krok Undo** + blokada `DUPLICATE_REQUEST` przy powtórzeniu | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| A3-7 | Zadanie 7 #7: Pojedyncze `Undo` cofa jednocześnie maskę, tło `#1D4ED8` oraz dopasowanie oświetlenia | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| A3-8 | Zadanie 7 #8: Pojedyncze `Redo` przywraca cały zatwierdzony rezultat (maska + tło + oświetlenie) | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| A3-9 | Zadanie 7 #9: Oryginalne zdjęcie źródłowe (`activePhoto.src` / `imageSrc`) pozostaje nienaruszone | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** |
+| A3-10 | Zadanie 7 #10 + `STALE_STATE`: Edycja ręczna i komendy deterministyczne działają offline bez Engine, a zmiana ręczna w trakcie podglądu wyzwala `STALE_STATE` | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| A3-11 | Zadanie 7 #11: Zbieranie kompletnej telemetrii (`contextBuildMs`, `qwenInferenceMs`, `planValidationMs`, `birefnetMs`, `previewRenderMs`, `totalMs`, `qwenCallCount`, `vramInfo`) | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (pomiar realnego czasu RTX PRO 500 + WebGPU) |

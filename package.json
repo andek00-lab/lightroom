@@ -17,6 +17,7 @@
     "mcp:http": "tsx mcp/lumina-mcp-server.ts --http",
     "test:mcp": "tsx scripts/test-mcp-bridge.ts",
     "test:andy": "tsx scripts/test-andy-bridge.ts",
+    "test:creative": "tsx scripts/test-andy-creative-agent.ts",
     "verify:mcp-bundle": "node scripts/verify-packaged-mcp.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-electron release server.js",

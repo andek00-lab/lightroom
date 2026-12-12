@@ -138,6 +138,21 @@ import {
   AndyAssistantClient,
   AndyAssistantRequestError,
 } from './engine/andyAssistantClient';
+import {
+  CreativeExecutionPlan,
+  CreativeStepExecutionResult,
+  CreativeStudioBlueprint,
+  TaskRouteKind,
+  buildCreativeExecutionPlan,
+  routePhotographyTask,
+} from './shared/creativeAgentContract';
+import {
+  CreativePlanExecutor,
+  CreativePreviewSession,
+  hasSubjectMaskOnLayers,
+} from './engine/planExecutor';
+import { createBrowserCreativeToolAdapter } from './engine/creativeBrowserAdapter';
+import { AndyCreativePreviewUiData } from './components/AndyAssistantPanel';
 
 const STORAGE_KEYS = {
   colors: 'lumina_custom_colors_v1',
@@ -377,6 +392,39 @@ export default function App() {
   const andyJobAbortRef = useRef<AbortController | null>(null);
   const andyStaleCancelRef = useRef<boolean>(false);
   const andyApprovalResolveRef = useRef<((approved: boolean) => void) | null>(null);
+
+  // LUMINA-ANDY-03 Creative Agent Foundation state & working-preview tracking
+  const creativeAppliedSnapRef = useRef<EditorSnapshot | null>(null);
+  const creativeExecutorRef = useRef<CreativePlanExecutor | null>(null);
+  if (!creativeExecutorRef.current) {
+    creativeExecutorRef.current = new CreativePlanExecutor();
+  }
+  const creativeAbortRef = useRef<AbortController | null>(null);
+  const [andyRouteNotice, setAndyRouteNotice] = useState<{
+    route: TaskRouteKind;
+    reason: string;
+    qwenCallCount: number;
+  } | null>(null);
+  const [andyCreativePlan, setAndyCreativePlan] = useState<CreativeExecutionPlan | null>(null);
+  const [andyCreativeMeta, setAndyCreativeMeta] = useState<{
+    contextBuildMs: number;
+    qwenInferenceMs: number;
+    qwenCallCount: number;
+    qwenDeviceUsed: string | null;
+  } | null>(null);
+  const [andyCreativeStepResults, setAndyCreativeStepResults] = useState<
+    CreativeStepExecutionResult[]
+  >([]);
+  const [andyCreativeProgress, setAndyCreativeProgress] = useState<{
+    pct: number;
+    stage: string;
+  } | null>(null);
+  const [andyCreativePreviewSession, setAndyCreativePreviewSession] =
+    useState<CreativePreviewSession<EditorSnapshot> | null>(null);
+  const andyCreativePreviewRef = useRef<CreativePreviewSession<EditorSnapshot> | null>(null);
+  andyCreativePreviewRef.current = andyCreativePreviewSession;
+  const [andyCreativeBlueprint, setAndyCreativeBlueprint] =
+    useState<CreativeStudioBlueprint | null>(null);
 
   const showToast = useCallback((text: string, type: 'info' | 'error' = 'info') => {
     setToast({ text, type });
@@ -3262,19 +3310,36 @@ export default function App() {
   });
 
   const prevSnapshot = runtimeSnapshotRef.current;
+  const expectedCreativeSnap = creativeAppliedSnapRef.current;
+  const isCreativeWorkingRender =
+    expectedCreativeSnap !== null &&
+    expectedCreativeSnap.templateId === activeTemplateId &&
+    expectedCreativeSnap.canvasWidth === canvasWidth &&
+    expectedCreativeSnap.canvasHeight === canvasHeight &&
+    expectedCreativeSnap.lightroom === lightroom &&
+    expectedCreativeSnap.retouch === retouch &&
+    expectedCreativeSnap.background === background &&
+    expectedCreativeSnap.layers === layers &&
+    (expectedCreativeSnap.layerGroups ?? []) === layerGroups &&
+    prevSnapshot.activeProjectId === activeProjectId &&
+    prevSnapshot.activePhoto === activePhoto &&
+    prevSnapshot.historyIndex === historyIdxRef.current;
+
   if (
-    prevSnapshot.activeProjectId !== activeProjectId ||
-    prevSnapshot.activePhoto !== activePhoto ||
-    prevSnapshot.activeTemplateId !== activeTemplateId ||
-    prevSnapshot.canvasWidth !== canvasWidth ||
-    prevSnapshot.canvasHeight !== canvasHeight ||
-    prevSnapshot.lightroom !== lightroom ||
-    prevSnapshot.retouch !== retouch ||
-    prevSnapshot.background !== background ||
-    prevSnapshot.layers !== layers ||
-    prevSnapshot.layerGroups !== layerGroups ||
-    prevSnapshot.historyIndex !== historyIdxRef.current
+    !isCreativeWorkingRender &&
+    (prevSnapshot.activeProjectId !== activeProjectId ||
+      prevSnapshot.activePhoto !== activePhoto ||
+      prevSnapshot.activeTemplateId !== activeTemplateId ||
+      prevSnapshot.canvasWidth !== canvasWidth ||
+      prevSnapshot.canvasHeight !== canvasHeight ||
+      prevSnapshot.lightroom !== lightroom ||
+      prevSnapshot.retouch !== retouch ||
+      prevSnapshot.background !== background ||
+      prevSnapshot.layers !== layers ||
+      prevSnapshot.layerGroups !== layerGroups ||
+      prevSnapshot.historyIndex !== historyIdxRef.current)
   ) {
+    creativeAppliedSnapRef.current = null;
     stateRevisionRef.current += 1;
   }
   const currentStateRevision = stateRevisionRef.current;
@@ -3726,6 +3791,9 @@ export default function App() {
       if (
         andyPhaseRef.current !== 'queued' &&
         andyPhaseRef.current !== 'processing' &&
+        andyPhaseRef.current !== 'plan-ready' &&
+        andyPhaseRef.current !== 'executing-plan' &&
+        andyPhaseRef.current !== 'blueprint-ready' &&
         andyPhaseRef.current !== 'awaiting-approval'
       ) {
         const is429 = err instanceof AndyAssistantRequestError && err.httpStatus === 429;
@@ -3760,6 +3828,9 @@ export default function App() {
         if (
           curPhase !== 'queued' &&
           curPhase !== 'processing' &&
+          curPhase !== 'plan-ready' &&
+          curPhase !== 'executing-plan' &&
+          curPhase !== 'blueprint-ready' &&
           curPhase !== 'awaiting-approval'
         ) {
           andyPhaseRef.current = st.connectionState;
@@ -3860,12 +3931,255 @@ export default function App() {
     []
   );
 
+  const creativeAdapterRef = useRef<ReturnType<typeof createBrowserCreativeToolAdapter> | null>(
+    null
+  );
+  if (!creativeAdapterRef.current) {
+    creativeAdapterRef.current = createBrowserCreativeToolAdapter({
+      getRuntime: () => {
+        const cur = runtimeSnapshotRef.current;
+        return {
+          activeProjectId: cur.activeProjectId,
+          activePhoto: cur.activePhoto ?? null,
+          activeTemplateId: cur.activeTemplateId,
+          canvasWidth: cur.canvasWidth,
+          canvasHeight: cur.canvasHeight,
+          lightroom: cur.lightroom,
+          retouch: cur.retouch,
+          background: cur.background,
+          layers: cur.layers,
+          layerGroups: cur.layerGroups,
+          guides: cur.guides,
+          historyIndex: historyIdxRef.current,
+          stateRevision: stateRevisionRef.current,
+        };
+      },
+      applyWorkingSnapshot: (rawSnap, clearGuardTracking) => {
+        const s = cloneSnapshot(rawSnap);
+        creativeAppliedSnapRef.current = clearGuardTracking ? s : s;
+        runtimeSnapshotRef.current.activeTemplateId = s.templateId;
+        runtimeSnapshotRef.current.canvasWidth = s.canvasWidth;
+        runtimeSnapshotRef.current.canvasHeight = s.canvasHeight;
+        runtimeSnapshotRef.current.lightroom = s.lightroom;
+        runtimeSnapshotRef.current.retouch = s.retouch;
+        runtimeSnapshotRef.current.background = s.background;
+        runtimeSnapshotRef.current.layers = s.layers;
+        runtimeSnapshotRef.current.layerGroups = s.layerGroups ?? [];
+        runtimeSnapshotRef.current.guides = s.guides ?? [];
+        setActiveTemplateId(s.templateId);
+        setCanvasWidth(s.canvasWidth);
+        setCanvasHeight(s.canvasHeight);
+        setLightroom(s.lightroom);
+        setRetouch(s.retouch);
+        setBackground(s.background);
+        setLayers(s.layers);
+        setLayerGroups(s.layerGroups ?? []);
+        setGuides(s.guides ?? []);
+      },
+      ensureImageLoaded,
+      getRenderedCanvas: () => latestCanvasRef.current,
+      commitSingleUndoSnapshot: (finalSnap, info) => {
+        const s = cloneSnapshot(finalSnap);
+        creativeAppliedSnapRef.current = null;
+        runtimeSnapshotRef.current.activeTemplateId = s.templateId;
+        runtimeSnapshotRef.current.canvasWidth = s.canvasWidth;
+        runtimeSnapshotRef.current.canvasHeight = s.canvasHeight;
+        runtimeSnapshotRef.current.lightroom = s.lightroom;
+        runtimeSnapshotRef.current.retouch = s.retouch;
+        runtimeSnapshotRef.current.background = s.background;
+        runtimeSnapshotRef.current.layers = s.layers;
+        runtimeSnapshotRef.current.layerGroups = s.layerGroups ?? [];
+        runtimeSnapshotRef.current.guides = s.guides ?? [];
+        applySnapshot(s);
+
+        const nextStack = historyRef.current.slice(0, historyIdxRef.current + 1);
+        nextStack.push(s);
+        if (nextStack.length > 35) nextStack.shift();
+        historyRef.current = nextStack;
+        historyIdxRef.current = nextStack.length - 1;
+        stateRevisionRef.current += 1;
+        runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
+        runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
+        setHistoryTick((t) => t + 1);
+        scheduleAutoSave();
+
+        setMcpAuditLog((prev) =>
+          [
+            {
+              id: makeId('audit'),
+              timestamp: new Date().toISOString(),
+              source: 'andy' as const,
+              actor: 'Andy Creative Agent',
+              tool: 'apply_adjustments' as const,
+              summary: `[Plan wieloetapowy] ${info.plan.goal} (${info.reportSummary})`.slice(
+                0,
+                240
+              ),
+              status: 'success' as const,
+              undoStepCreated: true,
+              durationMs: 0,
+            },
+            ...prev,
+          ].slice(0, 200)
+        );
+      },
+    });
+  }
+
+  const handleDiscardCreativePlan = useCallback(async () => {
+    creativeAbortRef.current?.abort();
+    creativeAbortRef.current = null;
+    andyExpectedStateRef.current = null;
+    const session = andyCreativePreviewRef.current;
+    const executor = creativeExecutorRef.current;
+    const adapter = creativeAdapterRef.current;
+    if (session && executor && adapter) {
+      await executor.discardPreview(session, adapter).catch(() => {});
+    }
+    setAndyCreativePreviewSession(null);
+    andyCreativePreviewRef.current = null;
+    setAndyCreativePlan(null);
+    setAndyCreativeMeta(null);
+    setAndyCreativeStepResults([]);
+    setAndyCreativeProgress(null);
+    const fallbackPhase = andyStatus?.connectionState ?? 'engine-unavailable';
+    andyPhaseRef.current = fallbackPhase;
+    setAndyPhase(fallbackPhase);
+    showToast('Odrzucono plan / podgląd roboczy — projekt i historia Undo pozostały bez zmian.');
+  }, [andyStatus?.connectionState, showToast]);
+
+  const handleExecuteCreativePreview = useCallback(async () => {
+    const plan = andyCreativePlan;
+    const executor = creativeExecutorRef.current;
+    const adapter = creativeAdapterRef.current;
+    if (!plan || !executor || !adapter) return;
+
+    creativeAbortRef.current?.abort();
+    const ac = new AbortController();
+    creativeAbortRef.current = ac;
+
+    const expectedState =
+      andyExpectedStateRef.current ?? adapter.getStateGuard();
+    andyExpectedStateRef.current = expectedState;
+
+    setAndyCreativeStepResults([]);
+    setAndyCreativeProgress({ pct: 5, stage: 'Walidacja planu wieloetapowego...' });
+    andyPhaseRef.current = 'executing-plan';
+    setAndyPhase('executing-plan');
+
+    try {
+      const session = await executor.executePreview(plan, adapter, {
+        expectedState,
+        signal: ac.signal,
+        contextBuildMs: andyCreativeMeta?.contextBuildMs ?? 0,
+        qwenInferenceMs: andyCreativeMeta?.qwenInferenceMs ?? 0,
+        qwenCallCount: andyCreativeMeta?.qwenCallCount ?? 0,
+        qwenDeviceUsed: andyCreativeMeta?.qwenDeviceUsed ?? null,
+        onStepUpdate: (steps) => setAndyCreativeStepResults(steps),
+        onProgress: (pct, stage) => setAndyCreativeProgress({ pct, stage }),
+      });
+
+      if (ac.signal.aborted) return;
+
+      setAndyCreativePreviewSession(session);
+      andyCreativePreviewRef.current = session;
+      setAndyCreativePlan(null);
+      setAndyCreativeProgress(null);
+      andyPhaseRef.current = 'awaiting-approval';
+      setAndyPhase('awaiting-approval');
+      showToast('Podgląd planu wieloetapowego gotowy. Sprawdź efekt Przed/Po i zatwierdź lub odrzuć.');
+    } catch (err) {
+      setAndyCreativeProgress(null);
+      if (err instanceof CommandExecutionError && err.code === 'STALE_STATE') {
+        andyExpectedStateRef.current = null;
+        setAndyCreativePlan(null);
+        andyPhaseRef.current = 'stale';
+        setAndyPhase('stale');
+        return;
+      }
+      if (
+        ac.signal.aborted ||
+        (err instanceof CommandExecutionError && err.code === 'CANCELLED')
+      ) {
+        andyExpectedStateRef.current = null;
+        setAndyCreativePlan(null);
+        andyPhaseRef.current = 'cancelled';
+        setAndyPhase('cancelled');
+        showToast('Anulowano wykonanie planu i cofnięto zmiany robocze.');
+        return;
+      }
+      andyExpectedStateRef.current = null;
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Nie udało się wykonać planu wieloetapowego.';
+      setAndyDiagnosticMessage(`${msg} Przywrócono stan sprzed podglądu.`);
+      andyPhaseRef.current = 'error';
+      setAndyPhase('error');
+      showToast(msg, 'error');
+    } finally {
+      if (creativeAbortRef.current === ac) {
+        creativeAbortRef.current = null;
+      }
+    }
+  }, [andyCreativeMeta, andyCreativePlan, showToast]);
+
+  const handleCommitCreativePreview = useCallback(async () => {
+    const session = andyCreativePreviewRef.current;
+    const executor = creativeExecutorRef.current;
+    const adapter = creativeAdapterRef.current;
+    if (!session || !executor || !adapter) return;
+
+    try {
+      const committedReport = await executor.commitPreview(session, adapter);
+      andyExpectedStateRef.current = null;
+      const updatedSession: CreativePreviewSession<EditorSnapshot> = {
+        ...session,
+        report: committedReport,
+      };
+      setAndyCreativePreviewSession(updatedSession);
+      andyCreativePreviewRef.current = updatedSession;
+      andyPhaseRef.current = 'executed';
+      setAndyPhase('executed');
+      setAndyDiagnosticMessage(null);
+      showToast('Zastosowano cały plan wieloetapowy (+1 wspólny krok Undo).');
+    } catch (err) {
+      if (err instanceof CommandExecutionError && err.code === 'STALE_STATE') {
+        andyExpectedStateRef.current = null;
+        setAndyCreativePreviewSession(null);
+        andyCreativePreviewRef.current = null;
+        andyPhaseRef.current = 'stale';
+        setAndyPhase('stale');
+        return;
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Nie udało się zapisać zmian planu w historii.';
+      setAndyDiagnosticMessage(msg);
+      andyPhaseRef.current = 'error';
+      setAndyPhase('error');
+      showToast(msg, 'error');
+    }
+  }, [showToast]);
+
   const handleCancelAndy = useCallback(() => {
     andyStaleCancelRef.current = false;
     const jobId = andyActiveJobIdRef.current;
     andyExpectedStateRef.current = null;
     andyJobAbortRef.current?.abort();
     andyJobAbortRef.current = null;
+    creativeAbortRef.current?.abort();
+    creativeAbortRef.current = null;
+    if (andyCreativePreviewRef.current && creativeExecutorRef.current && creativeAdapterRef.current) {
+      void creativeExecutorRef.current
+        .discardPreview(andyCreativePreviewRef.current, creativeAdapterRef.current)
+        .catch(() => {});
+      setAndyCreativePreviewSession(null);
+      andyCreativePreviewRef.current = null;
+    }
+    setAndyCreativePlan(null);
+    setAndyCreativeProgress(null);
     if (andyApprovalResolveRef.current) {
       const res = andyApprovalResolveRef.current;
       andyApprovalResolveRef.current = null;
@@ -3921,8 +4235,16 @@ export default function App() {
         return;
       }
 
+      // Discard any lingering uncommitted working preview before starting a new command
+      if (andyCreativePreviewRef.current && creativeExecutorRef.current && creativeAdapterRef.current) {
+        await creativeExecutorRef.current
+          .discardPreview(andyCreativePreviewRef.current, creativeAdapterRef.current)
+          .catch(() => {});
+      }
+
       // Cancel any previous unfinished approval prompt cleanly
       andyJobAbortRef.current?.abort();
+      creativeAbortRef.current?.abort();
       if (andyApprovalResolveRef.current) {
         const oldRes = andyApprovalResolveRef.current;
         andyApprovalResolveRef.current = null;
@@ -3945,6 +4267,143 @@ export default function App() {
       setAndyDiagnosticMessage(null);
       setAndyQueuePosition(null);
       setAndyCancelPending(false);
+      setAndyRouteNotice(null);
+      setAndyCreativePlan(null);
+      setAndyCreativeMeta(null);
+      setAndyCreativeStepResults([]);
+      setAndyCreativeProgress(null);
+      setAndyCreativePreviewSession(null);
+      andyCreativePreviewRef.current = null;
+      setAndyCreativeBlueprint(null);
+
+      // Zadanie 1 — Task Router (deterministic vs automatic-photo vs creative-plan vs creative-studio-blueprint)
+      const ctxStartMs = performance.now();
+      const hasExistingMask = hasSubjectMaskOnLayers(snap.layers);
+      const routed = routePhotographyTask(text, {
+        canUndo: snap.canUndo,
+        canRedo: snap.canRedo,
+        hasActivePhoto: Boolean(snap.activePhoto),
+        hasExistingMask,
+        currentLightroom: snap.lightroom,
+        canvasWidth: snap.canvasWidth,
+        canvasHeight: snap.canvasHeight,
+        templateId: snap.templateId,
+        landmarks: snap.landmarks,
+      });
+
+      if (routed.route === 'creative-studio-blueprint') {
+        andyExpectedStateRef.current = null;
+        setAndyRouteNotice({
+          route: 'creative-studio-blueprint',
+          reason: routed.reason,
+          qwenCallCount: 0,
+        });
+        setAndyCreativeBlueprint(routed.blueprint);
+        andyPhaseRef.current = 'blueprint-ready';
+        setAndyPhase('blueprint-ready');
+        return;
+      }
+
+      if (routed.route === 'deterministic') {
+        setAndyRouteNotice({
+          route: 'deterministic',
+          reason: routed.reason,
+          qwenCallCount: 0,
+        });
+        if (routed.proposal.kind === 'clarification') {
+          andyExpectedStateRef.current = null;
+          setAndyProposal(routed.proposal);
+          setAndyClarificationQuestion(routed.proposal.question);
+          andyPhaseRef.current = 'clarification';
+          setAndyPhase('clarification');
+          return;
+        }
+        try {
+          setAndyProposal(routed.proposal);
+          await engine.execute(routed.proposal.tool, routed.proposal.compiledArgs, {
+            source: 'andy',
+            actor: 'Task Router (deterministycznie)',
+            requestId: `det-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            expectedState,
+            signal: ac.signal,
+          });
+          andyExpectedStateRef.current = null;
+          andyPhaseRef.current = 'executed';
+          setAndyPhase('executed');
+          showToast(
+            routed.proposal.kind === 'history'
+              ? `Wykonano operację historii (${routed.proposal.tool}) bez wywołania Qwen.`
+              : 'Zastosowano korekcję deterministyczną (+1 krok Undo, 0 wywołań Qwen).'
+          );
+        } catch (err) {
+          if (err instanceof CommandExecutionError && err.code === 'STALE_STATE') {
+            andyExpectedStateRef.current = null;
+            setAndyProposal(null);
+            andyPhaseRef.current = 'stale';
+            setAndyPhase('stale');
+            return;
+          }
+          if (err instanceof CommandExecutionError && err.code === 'USER_REJECTED') {
+            andyExpectedStateRef.current = null;
+            setAndyProposal(null);
+            const fallbackPhase = andyStatus?.connectionState ?? 'engine-unavailable';
+            andyPhaseRef.current = fallbackPhase;
+            setAndyPhase(fallbackPhase);
+            showToast('Propozycja deterministyczna została odrzucona — bez zmian na zdjęciu.');
+            return;
+          }
+          if (err instanceof CommandExecutionError && err.code === 'CANCELLED') {
+            andyExpectedStateRef.current = null;
+            andyPhaseRef.current = 'cancelled';
+            setAndyPhase('cancelled');
+            return;
+          }
+          andyExpectedStateRef.current = null;
+          andyPhaseRef.current = 'error';
+          setAndyPhase('error');
+          setAndyDiagnosticMessage(
+            err instanceof Error ? err.message : 'Błąd wykonania operacji deterministycznej.'
+          );
+        } finally {
+          if (andyJobAbortRef.current === ac) {
+            andyJobAbortRef.current = null;
+          }
+        }
+        return;
+      }
+
+      const engineReadyForInference = andyStatus?.connectionState === 'ready';
+
+      // If creative-plan and Engine is unavailable, create a local deterministic plan (0 Qwen calls)
+      if (routed.route === 'creative-plan' && !engineReadyForInference) {
+        const contextBuildMs = Math.round(performance.now() - ctxStartMs);
+        const localPlan = buildCreativeExecutionPlan({
+          requestId: `creative-local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          goal: text,
+          backgroundSpec: routed.backgroundSpec,
+          currentLightroom: snap.lightroom,
+          hasExistingMask,
+          plannerSource: 'deterministic-router',
+          wantsWarmTone: routed.wantsWarmTone,
+          wantsCoolTone: routed.wantsCoolTone,
+        });
+        setAndyRouteNotice({
+          route: 'creative-plan',
+          reason: `${routed.reason} Engine jest offline — przygotowano plan lokalny bez Qwen.`,
+          qwenCallCount: 0,
+        });
+        setAndyCreativeMeta({
+          contextBuildMs,
+          qwenInferenceMs: 0,
+          qwenCallCount: 0,
+          qwenDeviceUsed: null,
+        });
+        setAndyCreativePlan(localPlan);
+        andyPhaseRef.current = 'plan-ready';
+        setAndyPhase('plan-ready');
+        return;
+      }
+
       andyPhaseRef.current = 'queued';
       setAndyPhase('queued');
 
@@ -3970,10 +4429,17 @@ export default function App() {
           canvasHeight: snap.canvasHeight,
           templateId: snap.templateId,
         });
+        const contextBuildMs = Math.round(performance.now() - ctxStartMs);
 
+        const qwenCommand =
+          routed.route === 'creative-plan'
+            ? `Zadanie wieloetapowe Lumina: aplikacja wykona osobno segmentację postaci i podmianę tła na ${routed.backgroundSpec.labelPl}. Zaproponuj wyłącznie jedną akcję apply_adjustments (mode="delta" lub "set"), aby dopasować oświetlenie, cienie i balans bieli postaci do nowego tła. Polecenie użytkownika: "${text}"`
+            : text;
+
+        const qwenStartMs = performance.now();
         const started = await client.submitInterpretJob(
           {
-            command: text,
+            command: qwenCommand,
             appContext,
             timeoutSeconds: 90,
           },
@@ -3981,7 +4447,6 @@ export default function App() {
         );
 
         if (ac.signal.aborted) {
-          // If aborted immediately after submit returned jobId, run controlled cancel
           if (started.jobId) {
             setAndyActiveJobId(started.jobId);
             andyActiveJobIdRef.current = started.jobId;
@@ -4125,7 +4590,6 @@ export default function App() {
         if (ac.signal.aborted) return;
 
         if (!finalPoll || !finalPoll.output) {
-          // Timeout during polling -> controlled cancellation of our active job
           andyExpectedStateRef.current = null;
           await confirmCancelActiveAndyJob(
             started.jobId,
@@ -4134,6 +4598,8 @@ export default function App() {
           );
           return;
         }
+
+        const qwenInferenceMs = Math.round(performance.now() - qwenStartMs);
 
         if (finalPoll.diagnosticReport !== undefined) {
           setAndyDiagnosticReport(finalPoll.diagnosticReport ?? null);
@@ -4167,6 +4633,45 @@ export default function App() {
           }
         );
 
+        setAndyStatus((prev) => (prev ? { ...prev, inferenceConfirmed: true } : prev));
+
+        if (routed.route === 'creative-plan') {
+          const qwenLightingArgs =
+            compiled.kind === 'adjustments' ? compiled.compiledArgs : null;
+          const creativePlan = buildCreativeExecutionPlan({
+            requestId: finalPoll.requestId,
+            goal: text,
+            backgroundSpec: routed.backgroundSpec,
+            currentLightroom: latestBeforeCompile.lightroom,
+            hasExistingMask: hasSubjectMaskOnLayers(latestBeforeCompile.layers),
+            plannerSource: 'qwen-assisted',
+            qwenLightingArgs,
+            wantsWarmTone: routed.wantsWarmTone,
+            wantsCoolTone: routed.wantsCoolTone,
+          });
+          setAndyRouteNotice({
+            route: 'creative-plan',
+            reason: routed.reason,
+            qwenCallCount: 1,
+          });
+          setAndyCreativeMeta({
+            contextBuildMs,
+            qwenInferenceMs,
+            qwenCallCount: 1,
+            qwenDeviceUsed: finalPoll.deviceUsed ?? null,
+          });
+          setAndyCreativePlan(creativePlan);
+          andyPhaseRef.current = 'plan-ready';
+          setAndyPhase('plan-ready');
+          return;
+        }
+
+        setAndyRouteNotice({
+          route: 'automatic-photo',
+          reason: routed.reason,
+          qwenCallCount: 1,
+        });
+
         if (compiled.kind === 'clarification') {
           andyExpectedStateRef.current = null;
           setAndyProposal(compiled);
@@ -4178,7 +4683,6 @@ export default function App() {
 
         setAndyProposal(compiled);
         setAndyClarificationQuestion(null);
-        setAndyStatus((prev) => (prev ? { ...prev, inferenceConfirmed: true } : prev));
 
         await engine.execute(compiled.tool, compiled.compiledArgs, {
           source: 'andy',
@@ -4234,7 +4738,6 @@ export default function App() {
           ac.signal.aborted ||
           (err instanceof CommandExecutionError && err.code === 'CANCELLED')
         ) {
-          // If handleCancelAndy aborted the run with an active job, keep job until confirmed cancelled
           if (!andyActiveJobIdRef.current) {
             andyExpectedStateRef.current = null;
             andyPhaseRef.current = 'cancelled';
@@ -4256,7 +4759,6 @@ export default function App() {
           return;
         }
 
-        // If polling failed unexpectedly while Engine job is still unconfirmed, attempt controlled cancel
         if (startedJobId && !jobFinishedOnEngine && !isTerminalResultFailure) {
           const errMsg =
             err instanceof Error
@@ -4383,6 +4885,8 @@ export default function App() {
     } else if (
       andyPhaseRef.current === 'queued' ||
       andyPhaseRef.current === 'processing' ||
+      andyPhaseRef.current === 'plan-ready' ||
+      andyPhaseRef.current === 'executing-plan' ||
       andyPhaseRef.current === 'awaiting-approval'
     ) {
       handleCancelAndy();
@@ -4397,6 +4901,8 @@ export default function App() {
       !expected ||
       (phase !== 'queued' &&
         phase !== 'processing' &&
+        phase !== 'plan-ready' &&
+        phase !== 'executing-plan' &&
         phase !== 'awaiting-approval')
     ) {
       return;
@@ -4411,6 +4917,17 @@ export default function App() {
       andyExpectedStateRef.current = null;
       andyJobAbortRef.current?.abort();
       andyJobAbortRef.current = null;
+      creativeAbortRef.current?.abort();
+      creativeAbortRef.current = null;
+      if (andyCreativePreviewRef.current && creativeExecutorRef.current && creativeAdapterRef.current) {
+        void creativeExecutorRef.current
+          .discardPreview(andyCreativePreviewRef.current, creativeAdapterRef.current)
+          .catch(() => {});
+        setAndyCreativePreviewSession(null);
+        andyCreativePreviewRef.current = null;
+      }
+      setAndyCreativePlan(null);
+      setAndyCreativeProgress(null);
       if (andyApprovalResolveRef.current) {
         const res = andyApprovalResolveRef.current;
         andyApprovalResolveRef.current = null;
@@ -4428,6 +4945,30 @@ export default function App() {
       setAndyPhase('stale');
     }
   }, [activeProjectId, currentStateRevision, confirmCancelActiveAndyJob]);
+
+  const currentRoutePreview = andyCommandText.trim()
+    ? routePhotographyTask(andyCommandText, {
+        canUndo: historyIdxRef.current > 0,
+        canRedo: historyIdxRef.current < historyRef.current.length - 1,
+        hasActivePhoto: Boolean(activePhoto),
+        hasExistingMask: hasSubjectMaskOnLayers(layers),
+        currentLightroom: lightroom,
+        canvasWidth,
+        canvasHeight,
+        templateId: activeTemplateId,
+        landmarks,
+      })
+    : null;
+  const canSubmitAndyWithoutEngine = Boolean(
+    currentRoutePreview && currentRoutePreview.route !== 'automatic-photo'
+  );
+  const andyCreativePreviewUi: AndyCreativePreviewUiData | null = andyCreativePreviewSession
+    ? {
+        beforePreviewDataUrl: andyCreativePreviewSession.beforePreviewDataUrl,
+        afterPreviewDataUrl: andyCreativePreviewSession.afterPreviewDataUrl,
+        report: andyCreativePreviewSession.report,
+      }
+    : null;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#121214] text-[#ECECEF] overflow-hidden">
@@ -4685,6 +5226,14 @@ export default function App() {
             diagnosticReport: andyDiagnosticReport,
             activeProjectName: activePhoto?.name ?? 'Projekt Lumina',
             hasActivePhoto: Boolean(activePhoto),
+            canSubmitWithoutEngine: canSubmitAndyWithoutEngine,
+            routeNotice: andyRouteNotice,
+            creativePlan: andyCreativePlan,
+            creativePlanWillSkipSegmentation: hasSubjectMaskOnLayers(layers),
+            creativeStepResults: andyCreativeStepResults,
+            creativeProgress: andyCreativeProgress,
+            creativePreview: andyCreativePreviewUi,
+            creativeBlueprint: andyCreativeBlueprint,
             onChangeCommandText: setAndyCommandText,
             onRefreshStatus: () => void handleRefreshAndyStatus(true),
             onSaveConfig: handleSaveAndyConfig,
@@ -4693,6 +5242,15 @@ export default function App() {
             onCancel: handleCancelAndy,
             onApproveProposal: handleApproveAndyProposal,
             onRejectProposal: handleRejectAndyProposal,
+            onExecuteCreativePreview: () => void handleExecuteCreativePreview(),
+            onCommitCreativePreview: () => void handleCommitCreativePreview(),
+            onDiscardCreativePlan: () => void handleDiscardCreativePlan(),
+            onToggleBeforeAfterCanvas: () =>
+              setBeforeAfter((prev) => ({
+                ...prev,
+                enabled: !prev.enabled,
+                mode: 'split',
+              })),
             onRunSyncDiagnostic: handleRunAndySyncDiagnostic,
           }}
         />

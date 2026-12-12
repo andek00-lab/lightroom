@@ -5,6 +5,13 @@ import {
   EmptyInputSchema,
   GetImagePreviewInputSchema,
 } from './mcpContract';
+import {
+  BackgroundReplaceStepArgsSchema,
+  BiRefNetStepArgsSchema,
+  CropAndFramingArgsSchema,
+  TemplatesAndPresetsArgsSchema,
+  TextOverlayArgsSchema,
+} from './creativeAgentContract';
 
 export type PhotographyToolCategory =
   | 'develop-tone'
@@ -59,9 +66,11 @@ export interface PhotographyToolSpec {
   category: PhotographyToolCategory;
   purpose: string;
   availableInAndyV1: boolean;
+  availableInCreativeAgentV3: boolean;
+  implementedInBlueprintOnly?: boolean;
   plannedStage: ToolPlannedStage;
   argumentsSchemaSummary: Record<string, string>;
-  argumentsSchema?: z.ZodTypeAny;
+  argumentsSchema?: z.ZodType<unknown>;
   preconditions: string[];
   inputRequirements: string[];
   previewSupport: ToolPreviewSupport;
@@ -73,9 +82,9 @@ export interface PhotographyToolSpec {
 
 /**
  * Inwentaryzacja rzeczywistych funkcji aplikacji PhotoClip Pro / Lumina Studio.
- * W etapie 1 (LUMINA-ANDY-02) do automatycznego proponowania i wykonywania przez Andy AI
- * po zatwierdzeniu użytkownika udostępnione są wyłącznie: `apply_adjustments`, `undo`, `redo`.
- * Pozostałe narzędzia stanowią rejestr projektowy dla przyszłego planera wieloetapowego.
+ * - Etap v1 (LUMINA-ANDY-02): `apply_adjustments`, `undo`, `redo`.
+ * - Etap v3 Creative Agent (LUMINA-ANDY-03 PlanExecutor): `birefnet_segmentation`, `background_replace`, `apply_adjustments`, `undo`, `redo`.
+ * - Creative Studio (miniatura YouTube): `templates_and_presets`, `crop_and_framing`, `text_overlay` mają ścisłe schematy Zod i blueprint architektoniczny (implementedInBlueprintOnly: true).
  */
 export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
   {
@@ -84,6 +93,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Korekcja globalnych parametrów tonalnych (ekspozycja, kontrast, światła, cienie, biele, czernie), kolorystycznych (temperatura, tinta, jaskrawość, nasycenie, desaturacja, tryb czarno-biały) oraz detalu i efektów (tekstura, przejrzystość, usunięcie zamglenia, wyostrzenie, odszumianie, winieta, ziarno).',
     availableInAndyV1: true,
+    availableInCreativeAgentV3: true,
     plannedStage: 'v1-active',
     argumentsSchemaSummary: {
       mode: 'enum: "set" | "delta"',
@@ -119,6 +129,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     category: 'history',
     purpose: 'Cofnięcie ostatniej operacji zapisanej na stosie historii edytora.',
     availableInAndyV1: true,
+    availableInCreativeAgentV3: true,
     plannedStage: 'v1-active',
     argumentsSchemaSummary: {},
     argumentsSchema: EmptyInputSchema,
@@ -135,6 +146,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     category: 'history',
     purpose: 'Ponowienie ostatnio cofniętej operacji ze stosu historii edytora.',
     availableInAndyV1: true,
+    availableInCreativeAgentV3: true,
     plannedStage: 'v1-active',
     argumentsSchemaSummary: {},
     argumentsSchema: EmptyInputSchema,
@@ -151,6 +163,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     category: 'inspection',
     purpose: 'Odczyt histogramu RGB + Luma, średniej jasności oraz clippingu świateł i cieni (read-only).',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'v1-active',
     argumentsSchemaSummary: {},
     argumentsSchema: EmptyInputSchema,
@@ -167,6 +180,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     category: 'inspection',
     purpose: 'Pobranie pomniejszonego podglądu płótna (JPEG/PNG base64) wyłącznie po świadomej zgodzie użytkownika.',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'v2-local-tools',
     argumentsSchemaSummary: {
       maxDimension: 'int (128..1600)',
@@ -191,6 +205,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Precyzyjna korekcja krzywej tonalnej (RGB oraz kanały R/G/B) i miksera kolorów HSL (odcień, nasycenie, luminancja dla 6 pasm barw).',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'v2-local-tools',
     argumentsSchemaSummary: {
       curveRgb: 'array<{ x: 0..1, y: 0..1 }>',
@@ -209,6 +224,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     category: 'develop-detail',
     purpose: 'Redukcja szumu wysokiego ISO z użyciem trybu standardowego lub lokalnego AI Denoise.',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'v2-local-tools',
     argumentsSchemaSummary: {
       mode: 'enum: "standard" | "ai"',
@@ -228,6 +244,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Lokalne maski korekcyjne (niezależne od masek przezroczystości): auto-niebo, auto-obiekt, auto-twarz, auto-tło, gradient liniowy, radialny i pędzel korekcyjny.',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'v2-local-tools',
     argumentsSchemaSummary: {
       source: 'enum: "auto-sky" | "auto-subject" | "auto-face" | "auto-background" | "linear" | "radial" | "brush"',
@@ -252,6 +269,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Retusz portretowy oparty o gęstą siatkę twarzy i maski skóry/ust/oczu/włosów (wygładzanie, redukcja cieni pod oczami, matowienie, niedoskonałości, oczy, zęby, połysk włosów, delikatny makijaż) dla jednej lub wielu osób.',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'v2-local-tools',
     argumentsSchemaSummary: {
       targetFaceId: 'string ("all" | faceId)',
@@ -276,12 +294,18 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Lokalna segmentacja obiektu pierwszoplanowego i wycięcie tła z użyciem modelu ONNX BiRefNet (WebGPU/WASM) oraz rafinacją maski.',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: true,
     plannedStage: 'v3-multi-step-planner',
     argumentsSchemaSummary: {
-      refineEdge: 'boolean',
-      feather: '0..10',
-      contrast: '-50..50',
+      targetRole: 'enum: "main" | "subject-cutout" | "active"',
+      guidedMatting: 'boolean',
+      smooth: '0..10',
+      feather: '0..20',
+      defringe: '0..100',
+      expand: '-10..10',
+      reuseExistingMask: 'boolean',
     },
+    argumentsSchema: BiRefNetStepArgsSchema,
     preconditions: ['Załadowany lokalny model ONNX BiRefNet', 'Aktywna warstwa foto'],
     inputRequirements: ['Obraz wejściowy RGBA oraz ewentualne pociągnięcia korekcyjne.'],
     previewSupport: 'before-after-modal',
@@ -296,6 +320,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Interaktywne wycinanie obiektu lub tła algorytmem OpenCV GrabCut na podstawie zaznaczenia i wskazówek pędzla (FG/BG).',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'manual-or-external-only',
     argumentsSchemaSummary: {
       roi: '{ x, y, width, height }',
@@ -315,6 +340,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Lokalne odszumianie i wyostrzanie rozmytych lub archiwalnych zdjęć siecią neuronową NAFNet w Web Workerze.',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'v3-multi-step-planner',
     argumentsSchemaSummary: {
       tileSize: 'number',
@@ -332,16 +358,18 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     name: 'background_replace',
     category: 'background',
     purpose:
-      'Zmiana tła za wyodrębnioną postacią/obiektem na jednolity kolor, gradient liniowy/radialny, inny obraz lub przezroczystość wraz z obrysem i cieniem obiektu.',
+      'Zmiana tła za wyodrębnioną postacią/obiektem na jednolity kolor, gradient liniowy/radialny lub przezroczystość wraz z obrysem i cieniem obiektu.',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: true,
     plannedStage: 'v3-multi-step-planner',
     argumentsSchemaSummary: {
-      mode: 'enum: "photo" | "solid" | "gradient" | "image" | "transparent"',
-      solidColor: 'hex string',
+      mode: 'enum: "solid" | "gradient" | "transparent"',
+      solidColor: 'hex #RRGGBB',
       gradientStops: 'string[]',
       subjectOutlineWidth: '0..24',
       subjectShadowBlur: '0..60',
     },
+    argumentsSchema: BackgroundReplaceStepArgsSchema,
     preconditions: ['Istniejąca maska wycięcia obiektu (cutoutSrc lub maskSrc) albo uprzednie uruchomienie BiRefNet/GrabCut'],
     inputRequirements: ['Parametry docelowego tła oraz opcjonalnego cienia/obrysu.'],
     previewSupport: 'live-canvas',
@@ -356,6 +384,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Zarządzanie warstwami fotograficznymi, obiektami i grupami (kolejność, krycie, tryby mieszania, pozycja, skala, maski przezroczystości pędzla).',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'v3-multi-step-planner',
     argumentsSchemaSummary: {
       layerId: 'string',
@@ -378,14 +407,17 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Dodawanie i stylowanie warstw napisów (nagłówki na YouTube/Instagram, czcionki Brand Kit, gradient, obrys, cień, tło typu pill).',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
+    implementedInBlueprintOnly: true,
     plannedStage: 'v3-multi-step-planner',
     argumentsSchemaSummary: {
-      text: 'string',
-      templateId: 'optional TextTemplate id',
-      fontSize: 'number',
-      color: 'hex string',
+      text: 'string (1..120)',
+      fontSize: 'number (16..260)',
+      color: 'hex #RRGGBB',
       align: 'left | center | right',
+      safeMarginPct: '4..18',
     },
+    argumentsSchema: TextOverlayArgsSchema,
     preconditions: ['Aktywny projekt'],
     inputRequirements: ['Treść napisu oraz pozycja w obrębie bezpiecznych stref kadru.'],
     previewSupport: 'live-canvas',
@@ -400,11 +432,16 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Kadrowanie obrazu i inteligentne kadrowanie portretowe wspomagane detekcją twarzy YuNet (cropBox, proporcje, obrót).',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
+    implementedInBlueprintOnly: true,
     plannedStage: 'v2-local-tools',
     argumentsSchemaSummary: {
+      targetAspect: 'enum: "16:9" | "9:16" | "1:1" | "4:5" | "1.91:1"',
+      subjectAnchor: 'enum: "left" | "center" | "right"',
       cropBox: '{ x: 0..1, y: 0..1, w: 0..1, h: 0..1 }',
-      rotation: 'degrees',
+      rotationDegrees: '-45..45',
     },
+    argumentsSchema: CropAndFramingArgsSchema,
     preconditions: ['Aktywna warstwa foto'],
     inputRequirements: ['Współrzędne kadru lub docelowy format kompozycji.'],
     previewSupport: 'before-after-modal',
@@ -419,11 +456,16 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Zastosowanie gotowych formatów kompozycji (miniatura YouTube 16:9, Instagram Post/Story, Facebook Ads ze strefami bezpieczeństwa) oraz presetów wywoływania.',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
+    implementedInBlueprintOnly: true,
     plannedStage: 'v3-multi-step-planner',
     argumentsSchemaSummary: {
-      templateId: 'CanvasTemplate id (np. yt-thumb, ig-post, ig-story)',
-      presetId: 'Lightroom preset id',
+      templateId: 'CanvasTemplate id (np. yt-thumb, youtube-16-9, reels-9-16)',
+      width: 'int (320..7680)',
+      height: 'int (180..4320)',
+      safeZone: 'youtube | reels | fb-ads',
     },
+    argumentsSchema: TemplatesAndPresetsArgsSchema,
     preconditions: ['Aktywny projekt'],
     inputRequirements: ['Identyfikator szablonu płótna lub presetu korekcji.'],
     previewSupport: 'live-canvas',
@@ -438,6 +480,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Wirtualne oświetlenie studyjne 3D (do 3 nieniszczących świateł: punktowe spot, kierunkowe, konturowe rim i światło z tyłu backlight).',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'v2-local-tools',
     argumentsSchemaSummary: {
       lights: 'array<=3 of { type: spot|directional|rim|backlight, x, y, intensity, temperature, size, softness }',
@@ -456,6 +499,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Moduł renowacji zdjęć archiwalnych: usuwanie rys i obiektów, poprawa ostrości, koloryzacja ze wskazówkami barwnymi oraz powiększanie rozdzielczości (upscale).',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'manual-or-external-only',
     argumentsSchemaSummary: {
       mode: 'enum: "scratch" | "object-remove" | "sharpen" | "colorize" | "upscale"',
@@ -475,6 +519,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Chmurowe funkcje generatywne Gemini (tworzenie/edycja obrazów w module Kreator AI) — zachowane jako oddzielny, opcjonalny moduł wymagający własnego klucza API i inicjatywy użytkownika.',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'manual-or-external-only',
     argumentsSchemaSummary: {
       prompt: 'string',
@@ -498,6 +543,7 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Eksport gotowej pracy do pliku PNG/JPEG oraz obróbka seryjna grupy zdjęć (synchronizacja ustawień, presety, zmiana rozmiaru i paczka ZIP).',
     availableInAndyV1: false,
+    availableInCreativeAgentV3: false,
     plannedStage: 'manual-or-external-only',
     argumentsSchemaSummary: {
       format: 'enum: "png" | "jpeg" | "zip"',
@@ -516,6 +562,12 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
 
 export function getAndyV1ExecutableToolNames(): string[] {
   return PHOTOGRAPHY_TOOL_REGISTRY.filter((t) => t.availableInAndyV1).map((t) => t.name);
+}
+
+export function getCreativeAgentExecutableToolNames(): string[] {
+  return PHOTOGRAPHY_TOOL_REGISTRY.filter((t) => t.availableInCreativeAgentV3).map(
+    (t) => t.name
+  );
 }
 
 export function getPhotographyToolSpec(name: string): PhotographyToolSpec | undefined {
