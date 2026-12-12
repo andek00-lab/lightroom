@@ -1,0 +1,617 @@
+import { z } from 'zod';
+import {
+  ADJUSTMENT_BOUNDS,
+  ApplyAdjustmentsInput,
+  NumericAdjustmentKey,
+} from './mcpContract';
+import { LightroomSettings } from '../types/editor';
+
+export const ANDY_DEFAULT_ENGINE_URL = 'http://127.0.0.1:8765';
+export const ANDY_CLIENT_APP = 'lumina' as const;
+export const ANDY_CONTRACT_VERSION = '1.0.0' as const;
+export const ANDY_CAPABILITY_ID = 'text.interpret_command' as const;
+export const ANDY_DEFAULT_MODEL_ID = 'qwen3.5-9b-heretic' as const;
+
+export const ANDY_ALLOWED_ACTIONS = [
+  'apply_adjustments',
+  'undo',
+  'redo',
+] as const;
+
+export type AndyAllowedActionName = (typeof ANDY_ALLOWED_ACTIONS)[number];
+
+const NUMERIC_KEYS = Object.keys(ADJUSTMENT_BOUNDS) as NumericAdjustmentKey[];
+
+export function clampAdjustmentValue(
+  key: NumericAdjustmentKey,
+  val: number
+): number {
+  const b = ADJUSTMENT_BOUNDS[key];
+  const clamped = Math.max(b.min, Math.min(b.max, val));
+  return b.step < 1
+    ? Math.round(clamped * 100) / 100
+    : Math.round(clamped);
+}
+
+// Build strict apply_adjustments schema for Andy directly from ADJUSTMENT_BOUNDS (no bound duplication, NO reset in v1)
+const numericAdjustmentShape = Object.fromEntries(
+  NUMERIC_KEYS.map((key) => {
+    const b = ADJUSTMENT_BOUNDS[key];
+    return [key, z.number().finite().min(b.min).max(b.max).optional()];
+  })
+) as Record<NumericAdjustmentKey, z.ZodOptional<z.ZodNumber>>;
+
+export const AndyApplyAdjustmentsArgsSchema = z
+  .object({
+    ...numericAdjustmentShape,
+    blackAndWhite: z.boolean().optional(),
+    mode: z.enum(['set', 'delta']).optional(),
+    reason: z.string().trim().max(240).optional(),
+  })
+  .strict()
+  .refine(
+    (val) =>
+      Object.entries(val).some(
+        ([k, v]) => k !== 'mode' && k !== 'reason' && v !== undefined
+      ),
+    {
+      message:
+        'Akcja apply_adjustments musi zawierać co najmniej jeden parametr korekcji.',
+    }
+  );
+
+export const AndyEmptyActionArgsSchema = z.object({}).strict();
+
+export const AndyProposedActionSchema = z.discriminatedUnion('name', [
+  z
+    .object({
+      name: z.literal('apply_adjustments'),
+      arguments: AndyApplyAdjustmentsArgsSchema,
+    })
+    .strict(),
+  z
+    .object({
+      name: z.literal('undo'),
+      arguments: AndyEmptyActionArgsSchema,
+    })
+    .strict(),
+  z
+    .object({
+      name: z.literal('redo'),
+      arguments: AndyEmptyActionArgsSchema,
+    })
+    .strict(),
+]);
+
+export type AndyProposedAction = z.infer<typeof AndyProposedActionSchema>;
+
+export const AndyInterpretOutputSchema = z
+  .object({
+    intent: z.string().trim().min(1).max(500),
+    needs_clarification: z.boolean(),
+    clarification_question: z.string().trim().max(600).nullable(),
+    proposed_actions: z.array(AndyProposedActionSchema).max(12),
+    executed: z.literal(false),
+  })
+  .strict();
+
+export type AndyInterpretOutput = z.infer<typeof AndyInterpretOutputSchema>;
+
+export const AndyAvailableActionsSchema = [
+  {
+    name: 'apply_adjustments' as const,
+    description:
+      'Modyfikuje parametry wywoływania zdjęcia (bez resetu całego zestawu). Użyj mode="set" do ustawienia wartości docelowej lub mode="delta" do zmiany względnej.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        ...Object.fromEntries(
+          NUMERIC_KEYS.map((key) => [
+            key,
+            {
+              type: 'number',
+              minimum: ADJUSTMENT_BOUNDS[key].min,
+              maximum: ADJUSTMENT_BOUNDS[key].max,
+              step: ADJUSTMENT_BOUNDS[key].step,
+              label: ADJUSTMENT_BOUNDS[key].label,
+            },
+          ])
+        ),
+        blackAndWhite: { type: 'boolean', label: 'Czarno-białe' },
+        mode: { type: 'string', enum: ['set', 'delta'] },
+        reason: { type: 'string', maxLength: 240 },
+      },
+    },
+  },
+  {
+    name: 'undo' as const,
+    description: 'Cofa ostatnią operację w historii projektu.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+  },
+  {
+    name: 'redo' as const,
+    description: 'Ponawia ostatnio cofniętą operację w historii projektu.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+  },
+];
+
+export interface AndyInterpretAppContext {
+  project_id: string;
+  project_name: string;
+  active_photo_name: string | null;
+  current_adjustments: Record<NumericAdjustmentKey, number> & {
+    blackAndWhite: boolean;
+  };
+  adjustment_bounds: typeof ADJUSTMENT_BOUNDS;
+  history: {
+    can_undo: boolean;
+    can_redo: boolean;
+    history_index: number;
+    history_length: number;
+  };
+  semantic_instructions: {
+    language: 'pl';
+    modes: {
+      set: string;
+      delta: string;
+    };
+    vignette_direction: {
+      negative: string;
+      positive: string;
+      verified_in: string;
+    };
+    prohibited_in_v1: string[];
+    rules: string[];
+  };
+}
+
+export function buildAndyInterpretAppContext(params: {
+  projectId: string;
+  projectName: string;
+  activePhotoName: string | null;
+  lightroom: LightroomSettings;
+  canUndo: boolean;
+  canRedo: boolean;
+  historyIndex: number;
+  historyLength: number;
+}): AndyInterpretAppContext {
+  const lr = params.lightroom;
+  return {
+    project_id: params.projectId,
+    project_name: params.projectName,
+    active_photo_name: params.activePhotoName,
+    current_adjustments: {
+      temperature: lr.temperature,
+      tint: lr.tint,
+      exposure: lr.exposure,
+      contrast: lr.contrast,
+      highlights: lr.highlights,
+      shadows: lr.shadows,
+      whites: lr.whites,
+      blacks: lr.blacks,
+      texture: lr.texture,
+      clarity: lr.clarity,
+      dehaze: lr.dehaze,
+      vibrance: lr.vibrance,
+      saturation: lr.saturation,
+      desaturation: lr.desaturation,
+      blackAndWhite: lr.blackAndWhite,
+      sharpening: lr.sharpening,
+      noiseReduction: lr.noiseReduction,
+      vignette: lr.vignette,
+      grain: lr.grain,
+    },
+    adjustment_bounds: ADJUSTMENT_BOUNDS,
+    history: {
+      can_undo: params.canUndo,
+      can_redo: params.canRedo,
+      history_index: params.historyIndex,
+      history_length: params.historyLength,
+    },
+    semantic_instructions: {
+      language: 'pl',
+      modes: {
+        set: 'Ustawienie bezwzględne konkretnej wartości docelowej.',
+        delta: 'Zmiana względna dodawana do bieżącej wartości parametru.',
+      },
+      vignette_direction: {
+        negative:
+          'Wartość ujemna (-100..-1) przyciemnia narożniki i brzegi kadru (klasyczna ciemna winieta).',
+        positive:
+          'Wartość dodatnia (1..100) rozjaśnia narożniki i brzegi kadru.',
+        verified_in: 'src/engine/imageProcessing.ts:904-913',
+      },
+      prohibited_in_v1: ['reset'],
+      rules: [
+        'Nie mieszaj undo/redo z apply_adjustments w jednej odpowiedzi; ustaw needs_clarification=true i poproś o wybór jednej operacji.',
+        'Jeśli polecenie jest niejednoznaczne lub brakuje wartości dla trybu set, ustaw needs_clarification=true i zadaj pytanie po polsku.',
+        'Zawsze zwracaj executed=false.',
+      ],
+    },
+  };
+}
+
+export interface AndyEngineInferenceRequestEnvelope {
+  contract_version: typeof ANDY_CONTRACT_VERSION;
+  request_id: string;
+  client_app: typeof ANDY_CLIENT_APP;
+  capability_id: typeof ANDY_CAPABILITY_ID;
+  requested_model_id: string;
+  timeout_seconds: number;
+  payload: {
+    command: string;
+    app_context: AndyInterpretAppContext;
+    available_actions: typeof AndyAvailableActionsSchema;
+    think: false;
+  };
+}
+
+export type AndyParameterChange =
+  | {
+      kind: 'numeric';
+      key: NumericAdjustmentKey;
+      label: string;
+      mode: 'set' | 'delta';
+      requestedValue: number;
+      before: number;
+      after: number;
+      clamped: boolean;
+    }
+  | {
+      kind: 'boolean';
+      key: 'blackAndWhite';
+      label: string;
+      mode: 'set';
+      requestedValue: boolean;
+      before: boolean;
+      after: boolean;
+      clamped: false;
+    };
+
+export type AndyCompiledProposal =
+  | {
+      kind: 'clarification';
+      intent: string;
+      question: string;
+    }
+  | {
+      kind: 'adjustments';
+      intent: string;
+      tool: 'apply_adjustments';
+      compiledArgs: ApplyAdjustmentsInput;
+      changes: AndyParameterChange[];
+      summaryLines: string[];
+    }
+  | {
+      kind: 'history';
+      intent: string;
+      tool: 'undo' | 'redo';
+      compiledArgs: Record<string, never>;
+      summaryLines: string[];
+    };
+
+export function compileAndyProposal(
+  rawOutput: unknown,
+  currentLightroom: LightroomSettings,
+  historyState: { canUndo: boolean; canRedo: boolean }
+): AndyCompiledProposal {
+  const parsed = AndyInterpretOutputSchema.safeParse(rawOutput);
+  if (!parsed.success) {
+    throw new Error(
+      `Nieprawidłowa struktura odpowiedzi modelu Andy AI: ${parsed.error.issues[0]?.message || 'błąd schematu'}`
+    );
+  }
+
+  const out = parsed.data;
+
+  if (out.needs_clarification) {
+    return {
+      kind: 'clarification',
+      intent: out.intent,
+      question:
+        out.clarification_question ||
+        'Polecenie jest niejednoznaczne. Doprecyzuj proszę oczekiwany efekt lub wartość korekcji.',
+    };
+  }
+
+  if (out.proposed_actions.length === 0) {
+    return {
+      kind: 'clarification',
+      intent: out.intent,
+      question:
+        out.clarification_question ||
+        'Model nie zaproponował jednoznacznej akcji. Doprecyzuj proszę polecenie.',
+    };
+  }
+
+  const hasUndo = out.proposed_actions.some((a) => a.name === 'undo');
+  const hasRedo = out.proposed_actions.some((a) => a.name === 'redo');
+  const hasAdjustments = out.proposed_actions.some(
+    (a) => a.name === 'apply_adjustments'
+  );
+
+  // Never mix Undo/Redo with adjustments or combine undo+redo or multiple undo/redo
+  if (
+    ((hasUndo || hasRedo) && hasAdjustments) ||
+    (hasUndo && hasRedo) ||
+    ((hasUndo || hasRedo) && out.proposed_actions.length > 1)
+  ) {
+    return {
+      kind: 'clarification',
+      intent: out.intent,
+      question:
+        'Polecenie łączy operacje historii (Cofnij/Ponów) ze zmianą parametrów lub zawiera wiele kroków historii. Podaj proszę jedną jednoznaczną operację.',
+    };
+  }
+
+  if (hasUndo || hasRedo) {
+    const actionName = hasUndo ? 'undo' : 'redo';
+    if (actionName === 'undo' && !historyState.canUndo) {
+      return {
+        kind: 'clarification',
+        intent: out.intent,
+        question:
+          'Brak wcześniejszych kroków w historii projektu do cofnięcia (Undo niedostępne).',
+      };
+    }
+    if (actionName === 'redo' && !historyState.canRedo) {
+      return {
+        kind: 'clarification',
+        intent: out.intent,
+        question:
+          'Brak cofniętych kroków w historii projektu do ponowienia (Redo niedostępne).',
+      };
+    }
+    return {
+      kind: 'history',
+      intent: out.intent,
+      tool: actionName,
+      compiledArgs: {},
+      summaryLines: [
+        actionName === 'undo'
+          ? 'Cofnięcie ostatniego kroku w historii (Undo)'
+          : 'Ponowienie cofniętego kroku w historii (Redo)',
+      ],
+    };
+  }
+
+  // Coalesce one or more apply_adjustments actions ONLY if semantically consistent and unambiguous
+  const workingValues: Record<NumericAdjustmentKey, number> = {
+    temperature: currentLightroom.temperature,
+    tint: currentLightroom.tint,
+    exposure: currentLightroom.exposure,
+    contrast: currentLightroom.contrast,
+    highlights: currentLightroom.highlights,
+    shadows: currentLightroom.shadows,
+    whites: currentLightroom.whites,
+    blacks: currentLightroom.blacks,
+    texture: currentLightroom.texture,
+    clarity: currentLightroom.clarity,
+    dehaze: currentLightroom.dehaze,
+    vibrance: currentLightroom.vibrance,
+    saturation: currentLightroom.saturation,
+    desaturation: currentLightroom.desaturation,
+    sharpening: currentLightroom.sharpening,
+    noiseReduction: currentLightroom.noiseReduction,
+    vignette: currentLightroom.vignette,
+    grain: currentLightroom.grain,
+  };
+  let workingBw = currentLightroom.blackAndWhite;
+
+  const seenModeByKey = new Map<string, 'set' | 'delta'>();
+  const seenDeltaSignByKey = new Map<string, number>();
+  const seenSetValByKey = new Map<string, number | boolean>();
+  const requestedDeltaByKey = new Map<NumericAdjustmentKey, number>();
+  const requestedModeByKey = new Map<NumericAdjustmentKey, 'set' | 'delta'>();
+  const reasons: string[] = [];
+  const touchedNumericKeys = new Set<NumericAdjustmentKey>();
+  let touchedBw = false;
+
+  for (const action of out.proposed_actions) {
+    if (action.name !== 'apply_adjustments') continue;
+    const args = action.arguments;
+    const actionMode: 'set' | 'delta' = args.mode ?? 'set';
+    if (args.reason) reasons.push(args.reason);
+
+    for (const key of NUMERIC_KEYS) {
+      const val = args[key];
+      if (typeof val !== 'number') continue;
+
+      const prevMode = seenModeByKey.get(key);
+      if (prevMode && prevMode !== actionMode) {
+        return {
+          kind: 'clarification',
+          intent: out.intent,
+          question: `Model zaproponował sprzeczne tryby (set i delta) dla parametru „${ADJUSTMENT_BOUNDS[key].label}”. Doprecyzuj proszę polecenie.`,
+        };
+      }
+      seenModeByKey.set(key, actionMode);
+
+      if (actionMode === 'set') {
+        const clampedTarget = clampAdjustmentValue(key, val);
+        const prevSet = seenSetValByKey.get(key);
+        if (prevSet !== undefined && prevSet !== clampedTarget) {
+          return {
+            kind: 'clarification',
+            intent: out.intent,
+            question: `Model zaproponował różne wartości docelowe dla parametru „${ADJUSTMENT_BOUNDS[key].label}”. Doprecyzuj proszę docelową wartość.`,
+          };
+        }
+        seenSetValByKey.set(key, clampedTarget);
+        workingValues[key] = clampedTarget;
+        requestedModeByKey.set(key, 'set');
+      } else {
+        const sign = Math.sign(val);
+        const prevSign = seenDeltaSignByKey.get(key);
+        if (prevSign !== undefined && sign !== 0 && prevSign !== 0 && prevSign !== sign) {
+          return {
+            kind: 'clarification',
+            intent: out.intent,
+            question: `Model zaproponował sprzeczne kierunki zmian dla parametru „${ADJUSTMENT_BOUNDS[key].label}”. Doprecyzuj proszę kierunek korekcji.`,
+          };
+        }
+        if (sign !== 0) seenDeltaSignByKey.set(key, sign);
+        const nextAccumDelta = (requestedDeltaByKey.get(key) ?? 0) + val;
+        requestedDeltaByKey.set(key, nextAccumDelta);
+        workingValues[key] = clampAdjustmentValue(key, workingValues[key] + val);
+        requestedModeByKey.set(key, 'delta');
+      }
+      touchedNumericKeys.add(key);
+    }
+
+    if (typeof args.blackAndWhite === 'boolean') {
+      const prevBw = seenSetValByKey.get('blackAndWhite');
+      if (prevBw !== undefined && prevBw !== args.blackAndWhite) {
+        return {
+          kind: 'clarification',
+          intent: out.intent,
+          question:
+            'Model zaproponował sprzeczne ustawienia trybu czarno-białego. Doprecyzuj proszę polecenie.',
+        };
+      }
+      seenSetValByKey.set('blackAndWhite', args.blackAndWhite);
+      workingBw = args.blackAndWhite;
+      touchedBw = true;
+    }
+  }
+
+  const changes: AndyParameterChange[] = [];
+  // Compile into a single atomic `set` payload with exact clamped target values
+  const compiledArgs: ApplyAdjustmentsInput = {
+    mode: 'set',
+    reason: (reasons[0] || out.intent).slice(0, 240),
+  };
+
+  for (const key of touchedNumericKeys) {
+    const before = currentLightroom[key];
+    const after = workingValues[key];
+    const mode = requestedModeByKey.get(key) ?? 'set';
+    const rawRequested =
+      mode === 'delta' ? (requestedDeltaByKey.get(key) ?? 0) : after;
+    const unclampedTarget = mode === 'delta' ? before + rawRequested : rawRequested;
+    const clamped = Math.abs(unclampedTarget - after) > 1e-6;
+
+    (compiledArgs as Record<string, unknown>)[key] = after;
+    changes.push({
+      kind: 'numeric',
+      key,
+      label: ADJUSTMENT_BOUNDS[key].label,
+      mode,
+      requestedValue: rawRequested,
+      before,
+      after,
+      clamped,
+    });
+  }
+
+  if (touchedBw) {
+    compiledArgs.blackAndWhite = workingBw;
+    changes.push({
+      kind: 'boolean',
+      key: 'blackAndWhite',
+      label: 'Czarno-białe',
+      mode: 'set',
+      requestedValue: workingBw,
+      before: currentLightroom.blackAndWhite,
+      after: workingBw,
+      clamped: false,
+    });
+  }
+
+  if (changes.length === 0) {
+    return {
+      kind: 'clarification',
+      intent: out.intent,
+      question:
+        'Nie wykryto konkretnych parametrów korekcji do zastosowania. Doprecyzuj proszę polecenie.',
+    };
+  }
+
+  const hasEffectiveChange = changes.some((c) => c.before !== c.after);
+  if (!hasEffectiveChange) {
+    return {
+      kind: 'clarification',
+      intent: out.intent,
+      question:
+        'Wszystkie wskazane parametry mają już dokładnie taką wartość lub osiągnęły granicę zakresu.',
+    };
+  }
+
+  const summaryLines = changes.map((c) =>
+    c.kind === 'boolean'
+      ? `${c.label}: ${c.before ? 'Wł.' : 'Wył.'} → ${c.after ? 'Wł.' : 'Wył.'}`
+      : `${c.label}: ${c.before} → ${c.after}${c.clamped ? ' (przycięto do zakresu)' : ''}`
+  );
+
+  return {
+    kind: 'adjustments',
+    intent: out.intent,
+    tool: 'apply_adjustments',
+    compiledArgs,
+    changes,
+    summaryLines,
+  };
+}
+
+export type AndyUiConnectionState =
+  | 'engine-unavailable'
+  | 'unauthorized'
+  | 'engine-reachable'
+  | 'ready';
+
+export type AndyWorkflowPhase =
+  | 'engine-unavailable'
+  | 'unauthorized'
+  | 'engine-reachable'
+  | 'ready'
+  | 'queued'
+  | 'processing'
+  | 'awaiting-approval'
+  | 'clarification'
+  | 'stale'
+  | 'executed'
+  | 'cancelled'
+  | 'error';
+
+export type AndyTokenStorageMode = 'safeStorage' | 'env' | 'memory-only' | 'none';
+
+export interface AndyStatusResponse {
+  engineUrl: string;
+  clientApp: typeof ANDY_CLIENT_APP;
+  contractVersion: typeof ANDY_CONTRACT_VERSION;
+  modelId: string;
+  capabilityId: typeof ANDY_CAPABILITY_ID;
+  tokenConfigured: boolean;
+  storageMode: AndyTokenStorageMode;
+  safeStorageAvailable: boolean;
+  connectionState: AndyUiConnectionState;
+  engineVersion: string | null;
+  healthOk: boolean;
+  readyOk: boolean;
+  authValid: boolean;
+  capabilityAllowed: boolean;
+  modelReady: boolean;
+  resolvedModelId: string | null;
+  diagnosticMessage: string;
+  lastCheckedAt: string;
+}
+
+export interface AndyServerJobStartResponse {
+  ok: true;
+  jobId: string;
+  requestId: string;
+  status: string;
+  queuePosition?: number | null;
+}
+
+export interface AndyServerJobPollResponse {
+  ok: true;
+  jobId: string;
+  requestId: string;
+  status: 'queued' | 'running' | 'completed' | 'cancelled' | 'failed' | 'expired';
+  queuePosition?: number | null;
+  output?: AndyInterpretOutput;
+  errorCode?: string;
+  errorMessage?: string;
+}

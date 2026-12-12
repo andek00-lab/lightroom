@@ -3,6 +3,7 @@ import {
   ApplyAdjustmentsInput,
   ApplyAdjustmentsInputSchema,
   CommandErrorCode,
+  CommandSource,
   EmptyInputSchema,
   GetImagePreviewInput,
   GetImagePreviewInputSchema,
@@ -45,6 +46,7 @@ export class CommandExecutionError extends Error {
 export interface EditorRuntimeStateView {
   projectId: string;
   projectName: string;
+  stateRevision?: number;
   activePhoto: SamplePhoto | null;
   templateId: string;
   canvasWidth: number;
@@ -77,9 +79,17 @@ export interface EditorCommandHost {
   computeHistogramFromCanvas?: (canvas: HTMLCanvasElement) => HistogramData;
 }
 
+export interface ExpectedProjectStateGuard {
+  projectId: string;
+  stateRevision: number;
+  historyIndex: number;
+}
+
 export interface CommandExecuteOptions {
-  source: 'ui' | 'mcp';
+  source: CommandSource;
   actor?: string;
+  requestId?: string;
+  expectedState?: ExpectedProjectStateGuard;
   signal?: AbortSignal;
   onProgress?: (pct: number, stage: string) => void;
   skipApproval?: boolean;
@@ -180,9 +190,61 @@ function computeHistogramStats(hist: HistogramData): {
 
 export class LuminaCommandEngine {
   private readonly host: EditorCommandHost;
+  private readonly executedAndyRequestIds = new Set<string>();
 
   constructor(host: EditorCommandHost) {
     this.host = host;
+  }
+
+  getState(): EditorRuntimeStateView {
+    return this.host.getState();
+  }
+
+  private assertExpectedStateFresh(
+    expectedState: ExpectedProjectStateGuard | undefined,
+    st: EditorRuntimeStateView
+  ): void {
+    if (!expectedState) return;
+    if (st.projectId !== expectedState.projectId) {
+      throw new CommandExecutionError(
+        'STALE_STATE',
+        'Aktywny projekt został zmieniony w trakcie przetwarzania polecenia Andy AI. Ponów interpretację dla bieżącego projektu.'
+      );
+    }
+    if (
+      typeof st.stateRevision === 'number' &&
+      st.stateRevision !== expectedState.stateRevision
+    ) {
+      throw new CommandExecutionError(
+        'STALE_STATE',
+        'Parametry zdjęcia zostały ręcznie zmienione przed zatwierdzeniem propozycji Andy AI. Ponów interpretację.'
+      );
+    }
+    if (st.historyIndex !== expectedState.historyIndex) {
+      throw new CommandExecutionError(
+        'STALE_STATE',
+        'Historia edycji (Undo/Redo) uległa zmianie przed zatwierdzeniem propozycji Andy AI. Ponów interpretację.'
+      );
+    }
+  }
+
+  private ensureAndyRequestNotExecuted(opts: CommandExecuteOptions): void {
+    if (opts.source !== 'andy' || !opts.requestId) return;
+    if (this.executedAndyRequestIds.has(opts.requestId)) {
+      throw new CommandExecutionError(
+        'DUPLICATE_REQUEST',
+        `Żądanie ${opts.requestId} zostało już wcześniej wykonane.`
+      );
+    }
+  }
+
+  private markAndyRequestExecuted(opts: CommandExecuteOptions): void {
+    if (opts.source !== 'andy' || !opts.requestId) return;
+    this.executedAndyRequestIds.add(opts.requestId);
+    if (this.executedAndyRequestIds.size > 500) {
+      const oldest = this.executedAndyRequestIds.values().next().value;
+      if (oldest) this.executedAndyRequestIds.delete(oldest);
+    }
   }
 
   private recordAudit(
@@ -199,7 +261,13 @@ export class LuminaCommandEngine {
       timestamp: new Date().toISOString(),
       tool,
       source: opts.source,
-      actor: opts.actor || (opts.source === 'mcp' ? 'Klient MCP' : 'Interfejs UI'),
+      actor:
+        opts.actor ||
+        (opts.source === 'andy'
+          ? 'Andy AI (Qwen)'
+          : opts.source === 'mcp'
+            ? 'Klient MCP'
+            : 'Interfejs UI'),
       status,
       summary,
       undoStepCreated,
@@ -212,6 +280,18 @@ export class LuminaCommandEngine {
     tool: McpToolName,
     opts: CommandExecuteOptions
   ): Promise<void> {
+    if (opts.source === 'andy') {
+      const st = this.host.getState();
+      if (!st.projectId) {
+        throw new CommandExecutionError(
+          'NO_ACTIVE_PROJECT',
+          'Brak aktywnego projektu w edytorze.'
+        );
+      }
+      this.ensureAndyRequestNotExecuted(opts);
+      this.assertExpectedStateFresh(opts.expectedState, st);
+      return;
+    }
     if (opts.source !== 'mcp') return;
     const mcp = this.host.getMcpSettings();
     if (!mcp.enabled) {
@@ -519,15 +599,54 @@ export class LuminaCommandEngine {
             );
           }
           const input = parsed.data;
+          if (opts.source === 'andy' && input.reset) {
+            throw new CommandExecutionError(
+              'VALIDATION_ERROR',
+              'Reset całego zestawu korekcji nie jest dozwolony dla asystenta Andy w wersji 1.0.'
+            );
+          }
+
           const st = this.host.getState();
           const mcp = this.host.getMcpSettings();
 
-          if (opts.source === 'mcp' && mcp.requireWriteApproval && !opts.skipApproval) {
+          if (opts.source === 'andy') {
+            this.ensureAndyRequestNotExecuted(opts);
+            this.assertExpectedStateFresh(opts.expectedState, st);
+            opts.onProgress?.(40, 'Oczekiwanie na zatwierdzenie użytkownika');
+            const approved = await this.host.requestUserApproval(
+              {
+                id: `apr-${Date.now().toString(36)}`,
+                tool: 'apply_adjustments',
+                source: 'andy',
+                requestId: opts.requestId,
+                title: 'Zatwierdź propozycję Andy AI',
+                description: `Asystent Andy (Qwen) proponuje korekcje w projekcie „${st.projectName}”.`,
+                projectId: st.projectId,
+                projectName: st.projectName,
+                kind: 'mutation',
+                payloadSummary: summarizeAdjustmentsInput(input),
+                createdAt: Date.now(),
+              },
+              opts.signal
+            );
+            throwIfAborted(opts.signal);
+            if (!approved) {
+              throw new CommandExecutionError(
+                'USER_REJECTED',
+                'Propozycja Andy AI została odrzucona przez użytkownika.'
+              );
+            }
+            // Re-verify freshness & requestId AFTER async user approval
+            const latestState = this.host.getState();
+            this.ensureAndyRequestNotExecuted(opts);
+            this.assertExpectedStateFresh(opts.expectedState, latestState);
+          } else if (opts.source === 'mcp' && mcp.requireWriteApproval && !opts.skipApproval) {
             opts.onProgress?.(40, 'Oczekiwanie na potwierdzenie użytkownika');
             const approved = await this.host.requestUserApproval(
               {
                 id: `apr-${Date.now().toString(36)}`,
                 tool: 'apply_adjustments',
+                source: 'mcp',
                 title: 'Zatwierdź zmiany korekcji AI',
                 description: `Klient MCP chce zastosować korekcje w projekcie „${st.projectName}”.`,
                 projectId: st.projectId,
@@ -548,6 +667,8 @@ export class LuminaCommandEngine {
           }
 
           opts.onProgress?.(75, 'Atomowe zapisywanie zmian');
+          this.markAndyRequestExecuted(opts);
+          const freshBeforeApply = this.host.getState();
           const mode: 'set' | 'delta' | 'reset' = input.reset
             ? 'reset'
             : input.mode ?? 'set';
@@ -555,10 +676,10 @@ export class LuminaCommandEngine {
           const baseLr: LightroomSettings = input.reset
             ? {
                 ...DEFAULT_LIGHTROOM,
-                studioLights: st.lightroom.studioLights,
-                adjustmentMasks: st.lightroom.adjustmentMasks,
+                studioLights: freshBeforeApply.lightroom.studioLights,
+                adjustmentMasks: freshBeforeApply.lightroom.adjustmentMasks,
               }
-            : { ...st.lightroom };
+            : { ...freshBeforeApply.lightroom };
 
           const appliedKeys: string[] = [];
           if (input.reset) {
@@ -617,11 +738,41 @@ export class LuminaCommandEngine {
             );
           }
           const mcp = this.host.getMcpSettings();
-          if (opts.source === 'mcp' && mcp.requireWriteApproval && !opts.skipApproval) {
+          if (opts.source === 'andy') {
+            this.ensureAndyRequestNotExecuted(opts);
+            this.assertExpectedStateFresh(opts.expectedState, st);
             const approved = await this.host.requestUserApproval(
               {
                 id: `apr-${Date.now().toString(36)}`,
                 tool: 'undo',
+                source: 'andy',
+                requestId: opts.requestId,
+                title: 'Potwierdź cofnięcie (Undo) — Andy AI',
+                description: `Asystent Andy proponuje cofnięcie ostatniego kroku w projekcie „${st.projectName}”.`,
+                projectId: st.projectId,
+                projectName: st.projectName,
+                kind: 'mutation',
+                payloadSummary: ['Cofnięcie ostatniej operacji w historii Undo/Redo'],
+                createdAt: Date.now(),
+              },
+              opts.signal
+            );
+            throwIfAborted(opts.signal);
+            if (!approved) {
+              throw new CommandExecutionError(
+                'USER_REJECTED',
+                'Operacja undo została odrzucona przez użytkownika.'
+              );
+            }
+            const latestState = this.host.getState();
+            this.ensureAndyRequestNotExecuted(opts);
+            this.assertExpectedStateFresh(opts.expectedState, latestState);
+          } else if (opts.source === 'mcp' && mcp.requireWriteApproval && !opts.skipApproval) {
+            const approved = await this.host.requestUserApproval(
+              {
+                id: `apr-${Date.now().toString(36)}`,
+                tool: 'undo',
+                source: 'mcp',
                 title: 'Potwierdź cofnięcie (Undo)',
                 description: `Klient MCP chce cofnąć ostatni krok w projekcie „${st.projectName}”.`,
                 projectId: st.projectId,
@@ -641,6 +792,7 @@ export class LuminaCommandEngine {
             }
           }
 
+          this.markAndyRequestExecuted(opts);
           const ok = this.host.performUndo();
           if (!ok) {
             throw new CommandExecutionError(
@@ -682,11 +834,41 @@ export class LuminaCommandEngine {
             );
           }
           const mcp = this.host.getMcpSettings();
-          if (opts.source === 'mcp' && mcp.requireWriteApproval && !opts.skipApproval) {
+          if (opts.source === 'andy') {
+            this.ensureAndyRequestNotExecuted(opts);
+            this.assertExpectedStateFresh(opts.expectedState, st);
             const approved = await this.host.requestUserApproval(
               {
                 id: `apr-${Date.now().toString(36)}`,
                 tool: 'redo',
+                source: 'andy',
+                requestId: opts.requestId,
+                title: 'Potwierdź ponowienie (Redo) — Andy AI',
+                description: `Asystent Andy proponuje ponowienie cofniętego kroku w projekcie „${st.projectName}”.`,
+                projectId: st.projectId,
+                projectName: st.projectName,
+                kind: 'mutation',
+                payloadSummary: ['Ponowienie kroku w historii Undo/Redo'],
+                createdAt: Date.now(),
+              },
+              opts.signal
+            );
+            throwIfAborted(opts.signal);
+            if (!approved) {
+              throw new CommandExecutionError(
+                'USER_REJECTED',
+                'Operacja redo została odrzucona przez użytkownika.'
+              );
+            }
+            const latestState = this.host.getState();
+            this.ensureAndyRequestNotExecuted(opts);
+            this.assertExpectedStateFresh(opts.expectedState, latestState);
+          } else if (opts.source === 'mcp' && mcp.requireWriteApproval && !opts.skipApproval) {
+            const approved = await this.host.requestUserApproval(
+              {
+                id: `apr-${Date.now().toString(36)}`,
+                tool: 'redo',
+                source: 'mcp',
                 title: 'Potwierdź ponowienie (Redo)',
                 description: `Klient MCP chce ponowić cofnięty krok w projekcie „${st.projectName}”.`,
                 projectId: st.projectId,
@@ -706,6 +888,7 @@ export class LuminaCommandEngine {
             }
           }
 
+          this.markAndyRequestExecuted(opts);
           const ok = this.host.performRedo();
           if (!ok) {
             throw new CommandExecutionError(
@@ -740,7 +923,7 @@ export class LuminaCommandEngine {
 
       opts.onProgress?.(100, 'Zakończono');
       const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
-      if (opts.source === 'mcp') {
+      if (opts.source === 'mcp' || opts.source === 'andy') {
         this.recordAudit(tool, opts, 'success', summary, startedAt, undoStepCreated);
       }
 
@@ -759,14 +942,16 @@ export class LuminaCommandEngine {
               'EXECUTION_ERROR',
               err instanceof Error ? err.message : 'Nieznany błąd wykonania polecenia.'
             );
-      if (opts.source === 'mcp') {
+      if (opts.source === 'mcp' || opts.source === 'andy') {
         const auditStatus: McpAuditEntry['status'] =
           cmdErr.code === 'CANCELLED'
             ? 'cancelled'
             : cmdErr.code === 'USER_REJECTED' ||
               cmdErr.code === 'PROJECT_NOT_APPROVED' ||
               cmdErr.code === 'PREVIEW_CONSENT_REQUIRED' ||
-              cmdErr.code === 'MCP_DISABLED'
+              cmdErr.code === 'MCP_DISABLED' ||
+              cmdErr.code === 'STALE_STATE' ||
+              cmdErr.code === 'DUPLICATE_REQUEST'
             ? 'rejected'
             : 'error';
         this.recordAudit(

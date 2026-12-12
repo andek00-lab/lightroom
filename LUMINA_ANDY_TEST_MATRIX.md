@@ -1,0 +1,32 @@
+# LUMINA-ANDY-01 — Macierz scenariuszy testowych (20/20)
+
+Legenda statusów:
+- **IMPLEMENTED** — zaimplementowane w kodzie i zweryfikowane statycznie.
+- **MOCK PASS** — sprawdzone automatycznie w `npm run test:andy` na prawdziwym serwerze Luminy + prawdziwym `LuminaCommandEngine` oraz lokalnym serwerze **Mock Andy AI Engine**.
+- **CI PASS** — wykonywane automatycznie w GitHub Actions (`.github/workflows/windows-installer.yml`).
+- **WINDOWS/GPU PASS** — zweryfikowane na docelowym laptopie Windows 11 z żywym Andy AI Engine 0.7.0, Ollama i modelem `qwen3.5-9b-heretic`.
+- **USER ACCEPTANCE PASS** — potwierdzone ręcznie przez użytkownika w `PhotoClip Pro.exe`.
+- **NOT TESTED** — jeszcze niewykonane w danym środowisku.
+
+| # | Scenariusz | Status w tym środowisku (Linux + Mock) | Test docelowy na Windows 11 / GPU |
+|---|---|---|---|
+| 1 | Poprawna autoryzacja klienta `lumina` Bearer + weryfikacja `/api/v1/info`, `/capabilities`, `/routing/resolve` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (`verify-andy-laptop.ps1`) |
+| 2 | Poprawna struktura żądania REST v1 (`contract_version`, `request_id`, `client_app=lumina`, `capability_id`, `requested_model_id`, `think: false`, brak `reset`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 3 | Interpretacja polskiego polecenia fotograficznego przez `POST /api/v1/jobs` + diagnostyczny `POST /api/v1/inference` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (żywy Qwen) |
+| 4 | Walidacja schematu `output` oraz odrzucenie niepoprawnego JSON i `executed: true` (HTTP 502) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 5 | Odrzucenie nieznanego narzędzia, `reset` oraz nieuprawnionych akcji | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 6 | Odrzucenie błędnych wartości (`NaN`, `Infinity`, poza zakresem), mieszania `undo`+korekcji i sprzecznych trybów | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 7 | Rozróżnienie `set` vs `delta` oraz ujemna ciemna winieta (`vignette = -25`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 8 | Odrzucenie propozycji przez użytkownika (`Odrzuć` -> `USER_REJECTED`, zero mutacji, wpis w audycie) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 9 | Zatwierdzenie propozycji zmieniającej 2 parametry (`shadows` + `temperature`) -> 1 atomowy krok Undo | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 10 | Wykonanie `undo` i `redo` przez `LuminaCommandEngine` bez tworzenia nadmiarowych snapshotów | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 11 | Realne anulowanie zadania (`POST /api/v1/jobs/{id}/cancel`) i blokada anulowania cudzego zadania `kadra` (403 `JOB_NOT_OWNED`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 12 | Ignorowanie spóźnionej odpowiedzi po anulowaniu zadania przez użytkownika | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 13 | Zmiana projektu w trakcie inferencji -> stan `STALE_STATE` bez mutacji | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 14 | Zmiana parametrów zdjęcia w trakcie oczekiwania na akceptację -> stan `STALE_STATE`, brak nadpisania ręcznej korekty | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 15 | Ochrona przed duplikatem `request_id` (`DUPLICATE_REQUEST`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 16 | Niedostępny Andy AI Engine -> błąd `503 ENGINE_UNREACHABLE`, brak fallbacku do Gemini | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 17 | Brak wycieku tokenu Bearer w `/api/andy/status`, `/api/andy/config`, błędach, audycie i pliku na dysku (`safeStorage`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (DPAPI w Electron EXE) |
+| 18 | Praca Andy AI przy wyłączonym MCP (`enabled=false`) oraz ignorowanie `skipApproval: true` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| 19 | Istniejący Lumina AI Bridge (MCP, 8 narzędzi) całkowicie nienaruszony | **MOCK PASS** + `npm run test:mcp` PASS | **NOT TESTED** (`verify-packaged-mcp.mjs --packaged`) |
+| 20 | Ręczna edycja UI działa normalnie przy wyłączonym lub odłączonym Andy AI Engine | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |

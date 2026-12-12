@@ -123,6 +123,8 @@ export const DEFAULT_MCP_BRIDGE_SETTINGS: McpBridgeSettings = {
   httpTransportEnabled: false,
 };
 
+export type CommandSource = 'ui' | 'mcp' | 'andy';
+
 export type CommandErrorCode =
   | 'MCP_DISABLED'
   | 'PROJECT_NOT_APPROVED'
@@ -132,6 +134,8 @@ export type CommandErrorCode =
   | 'NO_ACTIVE_PROJECT'
   | 'NO_UNDO_AVAILABLE'
   | 'NO_REDO_AVAILABLE'
+  | 'STALE_STATE'
+  | 'DUPLICATE_REQUEST'
   | 'CANCELLED'
   | 'BRIDGE_UNAVAILABLE'
   | 'EXECUTION_ERROR';
@@ -140,7 +144,7 @@ export interface McpAuditEntry {
   id: string;
   timestamp: string;
   tool: McpToolName;
-  source: 'ui' | 'mcp';
+  source: CommandSource;
   actor: string;
   status: 'success' | 'rejected' | 'error' | 'cancelled';
   summary: string;
@@ -152,6 +156,8 @@ export interface McpAuditEntry {
 export interface McpPendingApproval {
   id: string;
   tool: McpToolName;
+  source?: CommandSource;
+  requestId?: string;
   title: string;
   description: string;
   projectId: string;

@@ -1,0 +1,191 @@
+import {
+  AndyInterpretAppContext,
+  AndyInterpretOutput,
+  AndyServerJobPollResponse,
+  AndyServerJobStartResponse,
+  AndyStatusResponse,
+} from '../shared/andyEngineContract';
+import { getDesktopMcpApi } from './mcpBridgeClient';
+
+export class AndyAssistantRequestError extends Error {
+  readonly code: string;
+  readonly httpStatus: number;
+
+  constructor(httpStatus: number, code: string, message: string) {
+    super(message);
+    this.name = 'AndyAssistantRequestError';
+    this.httpStatus = httpStatus;
+    this.code = code;
+  }
+}
+
+export class AndyAssistantClient {
+  private uiToken: string | null = null;
+  private uiTokenPromise: Promise<string | null> | null = null;
+
+  private async ensureUiToken(): Promise<string | null> {
+    if (this.uiToken) return this.uiToken;
+    if (this.uiTokenPromise) return this.uiTokenPromise;
+
+    this.uiTokenPromise = (async () => {
+      try {
+        const desktopApi = getDesktopMcpApi();
+        if (desktopApi) {
+          const token = await desktopApi.getUiToken();
+          if (token) {
+            this.uiToken = token;
+            return token;
+          }
+        }
+        const res = await fetch('/api/mcp/ui/session', {
+          headers: { 'X-Lumina-UI': '1' },
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { uiToken?: string };
+        if (data.uiToken) {
+          this.uiToken = data.uiToken;
+          return data.uiToken;
+        }
+        return null;
+      } catch {
+        return null;
+      } finally {
+        this.uiTokenPromise = null;
+      }
+    })();
+
+    return this.uiTokenPromise;
+  }
+
+  private async uiFetch<T>(
+    url: string,
+    init: RequestInit = {},
+    signal?: AbortSignal
+  ): Promise<T> {
+    const token = await this.ensureUiToken();
+    if (!token) {
+      throw new AndyAssistantRequestError(
+        401,
+        'UI_SESSION_UNAVAILABLE',
+        'Brak tokenu sesji UI aplikacji Lumina. Odśwież połączenie z lokalnym serwerem.'
+      );
+    }
+
+    const headers = new Headers(init.headers);
+    headers.set('X-Lumina-UI', '1');
+    headers.set('Authorization', `Bearer ${token}`);
+    if (init.body !== undefined && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+
+    const resp = await fetch(url, { ...init, headers, signal });
+    const text = await resp.text();
+    let parsed: Record<string, unknown> | null = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (!resp.ok) {
+      const errObj = (parsed?.error as Record<string, unknown> | undefined) ?? undefined;
+      const code =
+        typeof errObj?.code === 'string'
+          ? errObj.code
+          : `HTTP_${resp.status}`;
+      const msg =
+        typeof errObj?.message === 'string'
+          ? errObj.message
+          : typeof parsed?.error === 'string'
+            ? parsed.error
+            : `Błąd komunikacji z lokalnym serwerem Lumina (HTTP ${resp.status}).`;
+      throw new AndyAssistantRequestError(resp.status, code, msg);
+    }
+
+    return (parsed ?? {}) as T;
+  }
+
+  async getStatus(signal?: AbortSignal): Promise<AndyStatusResponse> {
+    return this.uiFetch<AndyStatusResponse>('/api/andy/status', { method: 'GET' }, signal);
+  }
+
+  async updateConfig(
+    input: {
+      engineUrl?: string;
+      token?: string;
+      clearToken?: boolean;
+      modelId?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<AndyStatusResponse> {
+    return this.uiFetch<AndyStatusResponse>(
+      '/api/andy/config',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+      signal
+    );
+  }
+
+  async submitInterpretJob(
+    input: {
+      command: string;
+      appContext: AndyInterpretAppContext;
+      timeoutSeconds?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<AndyServerJobStartResponse> {
+    return this.uiFetch<AndyServerJobStartResponse>(
+      '/api/andy/jobs',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+      signal
+    );
+  }
+
+  async pollInterpretJob(
+    jobId: string,
+    signal?: AbortSignal
+  ): Promise<AndyServerJobPollResponse> {
+    return this.uiFetch<AndyServerJobPollResponse>(
+      `/api/andy/jobs/${encodeURIComponent(jobId)}`,
+      { method: 'GET' },
+      signal
+    );
+  }
+
+  async cancelInterpretJob(
+    jobId: string
+  ): Promise<{ ok: true; jobId: string; status: string }> {
+    return this.uiFetch<{ ok: true; jobId: string; status: string }>(
+      `/api/andy/jobs/${encodeURIComponent(jobId)}/cancel`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+  }
+
+  async runSyncTest(
+    input: {
+      command: string;
+      appContext: AndyInterpretAppContext;
+      timeoutSeconds?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<{ ok: true; requestId: string; output: AndyInterpretOutput }> {
+    return this.uiFetch<{ ok: true; requestId: string; output: AndyInterpretOutput }>(
+      '/api/andy/test-sync',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+      signal
+    );
+  }
+}

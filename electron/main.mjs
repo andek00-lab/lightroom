@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, safeStorage, shell } from 'electron';
 import { execFileSync, spawn } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -619,7 +619,32 @@ async function startEmbeddedBackend(appRoot) {
   process.env.PHOTOCLIP_APP_ROOT = appRoot;
   process.env.PHOTOCLIP_CACHE_DIR = path.join(app.getPath('userData'), 'models-cache');
   process.env.PHOTOCLIP_MCP_DISCOVERY_PATH = getDiscoveryFilePath();
+  process.env.PHOTOCLIP_ANDY_AUTH_PATH = path.join(app.getPath('userData'), 'andy-engine-auth.json');
   process.env.PHOTOCLIP_ENV_PATH = resolveEnvFilePath(appRoot);
+
+  // In-process secret storage bridge for server/andyEngineClient.ts (never exposed to renderer)
+  globalThis.__luminaAndySecretBridge = {
+    isEncryptionAvailable: () => {
+      try {
+        return Boolean(safeStorage?.isEncryptionAvailable?.());
+      } catch {
+        return false;
+      }
+    },
+    encryptString: (plainText) => {
+      if (!safeStorage?.isEncryptionAvailable?.()) {
+        throw new Error('Electron safeStorage encryption is unavailable');
+      }
+      return safeStorage.encryptString(String(plainText)).toString('base64');
+    },
+    decryptString: (cipherBase64) => {
+      if (!safeStorage?.isEncryptionAvailable?.()) {
+        throw new Error('Electron safeStorage encryption is unavailable');
+      }
+      const buf = Buffer.from(String(cipherBase64), 'base64');
+      return safeStorage.decryptString(buf);
+    },
+  };
 
   const serverModulePath = path.join(appRoot, 'dist-electron', 'server.mjs');
   const { startServer } = await import(pathToFileURL(serverModulePath).href);

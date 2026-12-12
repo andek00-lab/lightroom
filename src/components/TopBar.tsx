@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Bot,
   ImagePlus,
   Layers,
   Palette,
@@ -29,10 +30,11 @@ interface TopBarProps {
 const NAV_ITEMS: Array<{
   id: TopBarNavId;
   label: string;
-  icon?: 'import' | 'ai' | 'face' | 'restoration' | 'batch' | 'brand-kit' | 'settings';
+  icon?: 'import' | 'ai' | 'andy' | 'face' | 'restoration' | 'batch' | 'brand-kit' | 'settings';
 }> = [
   { id: 'import', label: 'Import', icon: 'import' },
   { id: 'create-ai', label: 'Stwórz z AI', icon: 'ai' },
+  { id: 'andy-ai', label: 'Andy AI', icon: 'andy' },
   { id: 'presets', label: 'Wywołaj' },
   { id: 'face', label: 'Twarz i cera', icon: 'face' },
   { id: 'restoration', label: 'Renowacja', icon: 'restoration' },
@@ -97,6 +99,11 @@ export const TopBar: React.FC<TopBarProps> = ({
               )}
               {item.icon === 'ai' && (
                 <Wand2
+                  className={`w-3.5 h-3.5 ${isActive ? 'text-[#38BDF8]' : 'text-[#38BDF8]/80'}`}
+                />
+              )}
+              {item.icon === 'andy' && (
+                <Bot
                   className={`w-3.5 h-3.5 ${isActive ? 'text-[#38BDF8]' : 'text-[#38BDF8]/80'}`}
                 />
               )}

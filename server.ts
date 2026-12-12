@@ -7,6 +7,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
 import { attachMcpBridgeHub } from "./server/mcpBridgeHub";
+import { attachAndyEngineRoutes } from "./server/andyEngineRoutes";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -246,6 +247,9 @@ export async function startServer(
   const mcpHub = attachMcpBridgeHub(app, {
     getPort: () => activeBoundPort,
     getAppRoot: () => APP_ROOT,
+  });
+  attachAndyEngineRoutes(app, {
+    uiAuthMiddlewares: mcpHub.uiAuthMiddlewares,
   });
   // Serve ONNX Runtime Web WASM/MJS assets locally for YuNet without external CDNs
   const distOrtDir = path.resolve(APP_ROOT, "dist/ort");

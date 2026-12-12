@@ -34,6 +34,9 @@ jobs:
       - name: Testy integracyjne MCP Bridge i bezpieczenstwa (npm run test:mcp)
         run: npm run test:mcp
 
+      - name: Testy integracyjne Andy AI Engine Bridge (npm run test:andy, Mock Engine)
+        run: npm run test:andy
+
       - name: Zbuduj instalator Windows Setup.exe i Portable.exe
         run: npm run dist:win
 

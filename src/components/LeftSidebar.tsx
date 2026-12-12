@@ -67,10 +67,11 @@ import {
   McpTransportMode,
 } from '../shared/mcpContract';
 import type { McpBridgeRuntimeStatus } from '../engine/mcpBridgeClient';
-import { CharacterReferenceImage, CreateAiPanel } from './CreateAiPanel';
+import { CreateAiPanel, CharacterReferenceImage } from './CreateAiPanel';
 import { RestorationPanel } from './RestorationPanel';
 import { BatchPanel } from './BatchPanel';
 import { BrandKitPanel } from './BrandKitPanel';
+import { AndyAssistantPanel, AndyAssistantPanelProps } from './AndyAssistantPanel';
 import {
   BUILTIN_TEXT_TEMPLATES,
   CANVA_ELEMENTS,
@@ -212,6 +213,8 @@ interface LeftSidebarProps {
   onCopyMcpClientConfig: () => void;
   onToggleApproveCurrentProject: () => void;
   onClearMcpAuditLog: () => void;
+  // Andy AI Assistant (Qwen via Andy AI Engine)
+  andyPanelProps: AndyAssistantPanelProps;
 }
 
 // Crisp mini SVG thumbnail for each Canva element in the Elements browser
@@ -470,6 +473,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onCopyMcpClientConfig,
   onToggleApproveCurrentProject,
   onClearMcpAuditLog,
+  andyPanelProps,
 }) => {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const bgImageInputRef = useRef<HTMLInputElement | null>(null);
@@ -612,6 +616,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             onShowToast={onShowToast}
           />
         )}
+
+        {/* MODULE: ANDY AI (LOKALNY ASYSTENT FOTOGRAFICZNY QWEN) */}
+        {activeModule === 'andy-ai' && <AndyAssistantPanel {...andyPanelProps} />}
 
         {/* MODULE: RENOWACJA ZDJĘĆ I LOKALNE AI */}
         {activeModule === 'restoration' && (

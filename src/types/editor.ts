@@ -1,6 +1,7 @@
 export type LeftModuleId =
   | 'import'
   | 'create-ai'
+  | 'andy-ai'
   | 'presets'
   | 'restoration'
   | 'batch'

@@ -116,12 +116,27 @@ import {
   McpPendingApproval,
   McpTransportMode,
 } from './shared/mcpContract';
-import { LuminaCommandEngine } from './engine/commandEngine';
+import {
+  CommandExecutionError,
+  ExpectedProjectStateGuard,
+  LuminaCommandEngine,
+} from './engine/commandEngine';
 import {
   getDesktopMcpApi,
   McpBridgeClient,
   McpBridgeRuntimeStatus,
 } from './engine/mcpBridgeClient';
+import {
+  AndyCompiledProposal,
+  AndyStatusResponse,
+  AndyWorkflowPhase,
+  buildAndyInterpretAppContext,
+  compileAndyProposal,
+} from './shared/andyEngineContract';
+import {
+  AndyAssistantClient,
+  AndyAssistantRequestError,
+} from './engine/andyAssistantClient';
 
 const STORAGE_KEYS = {
   colors: 'lumina_custom_colors_v1',
@@ -332,6 +347,30 @@ export default function App() {
   const pendingApprovalResolveRef = useRef<((approved: boolean) => void) | null>(null);
   const commandEngineRef = useRef<LuminaCommandEngine | null>(null);
   const mcpBridgeClientRef = useRef<McpBridgeClient | null>(null);
+
+  // Andy AI Engine (local Qwen assistant via RBAC client 'lumina', independent from MCP)
+  const stateRevisionRef = useRef<number>(1);
+  const [andyStatus, setAndyStatus] = useState<AndyStatusResponse | null>(null);
+  const [andyStatusLoading, setAndyStatusLoading] = useState(false);
+  const [andyPhase, setAndyPhase] = useState<AndyWorkflowPhase>('engine-unavailable');
+  const andyPhaseRef = useRef<AndyWorkflowPhase>('engine-unavailable');
+  andyPhaseRef.current = andyPhase;
+  const [andyCommandText, setAndyCommandText] = useState('');
+  const [andyActiveJobId, setAndyActiveJobId] = useState<string | null>(null);
+  const andyActiveJobIdRef = useRef<string | null>(null);
+  andyActiveJobIdRef.current = andyActiveJobId;
+  const [andyQueuePosition, setAndyQueuePosition] = useState<number | null>(null);
+  const [andyProposal, setAndyProposal] = useState<AndyCompiledProposal | null>(null);
+  const [andyClarificationQuestion, setAndyClarificationQuestion] = useState<string | null>(null);
+  const [andyDiagnosticMessage, setAndyDiagnosticMessage] = useState<string | null>(null);
+  const andyClientRef = useRef<AndyAssistantClient | null>(null);
+  if (!andyClientRef.current) {
+    andyClientRef.current = new AndyAssistantClient();
+  }
+  const andyExpectedStateRef = useRef<ExpectedProjectStateGuard | null>(null);
+  const andyJobAbortRef = useRef<AbortController | null>(null);
+  const andyStaleCancelRef = useRef<boolean>(false);
+  const andyApprovalResolveRef = useRef<((approved: boolean) => void) | null>(null);
 
   const showToast = useCallback((text: string, type: 'info' | 'error' = 'info') => {
     setToast({ text, type });
@@ -3211,7 +3250,28 @@ export default function App() {
     guides,
     histogram,
     mcpSettings,
+    historyIndex: historyIdxRef.current,
+    stateRevision: stateRevisionRef.current,
   });
+
+  const prevSnapshot = runtimeSnapshotRef.current;
+  if (
+    prevSnapshot.activeProjectId !== activeProjectId ||
+    prevSnapshot.activePhoto !== activePhoto ||
+    prevSnapshot.activeTemplateId !== activeTemplateId ||
+    prevSnapshot.canvasWidth !== canvasWidth ||
+    prevSnapshot.canvasHeight !== canvasHeight ||
+    prevSnapshot.lightroom !== lightroom ||
+    prevSnapshot.retouch !== retouch ||
+    prevSnapshot.background !== background ||
+    prevSnapshot.layers !== layers ||
+    prevSnapshot.layerGroups !== layerGroups ||
+    prevSnapshot.historyIndex !== historyIdxRef.current
+  ) {
+    stateRevisionRef.current += 1;
+  }
+  const currentStateRevision = stateRevisionRef.current;
+
   runtimeSnapshotRef.current = {
     activeProjectId,
     activePhoto,
@@ -3226,6 +3286,8 @@ export default function App() {
     guides,
     histogram,
     mcpSettings,
+    historyIndex: historyIdxRef.current,
+    stateRevision: currentStateRevision,
   };
 
   const resolvePendingMcpApproval = useCallback((approved: boolean) => {
@@ -3242,6 +3304,7 @@ export default function App() {
         return {
           projectId: cur.activeProjectId,
           projectName: cur.activePhoto?.name ?? 'Projekt Lumina',
+          stateRevision: cur.stateRevision,
           activePhoto: cur.activePhoto ?? null,
           templateId: cur.activeTemplateId,
           canvasWidth: cur.canvasWidth,
@@ -3298,6 +3361,9 @@ export default function App() {
         if (nextStack.length > 35) nextStack.shift();
         historyRef.current = nextStack;
         historyIdxRef.current = nextStack.length - 1;
+        stateRevisionRef.current += 1;
+        cur.historyIndex = historyIdxRef.current;
+        cur.stateRevision = stateRevisionRef.current;
         setHistoryTick((t) => t + 1);
         scheduleAutoSave();
       },
@@ -3312,6 +3378,9 @@ export default function App() {
         runtimeSnapshotRef.current.canvasWidth = target.canvasWidth;
         runtimeSnapshotRef.current.canvasHeight = target.canvasHeight;
         runtimeSnapshotRef.current.activeTemplateId = target.templateId;
+        stateRevisionRef.current += 1;
+        runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
+        runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
         applySnapshot(target);
         setHistoryTick((t) => t + 1);
         return true;
@@ -3327,6 +3396,9 @@ export default function App() {
         runtimeSnapshotRef.current.canvasWidth = target.canvasWidth;
         runtimeSnapshotRef.current.canvasHeight = target.canvasHeight;
         runtimeSnapshotRef.current.activeTemplateId = target.templateId;
+        stateRevisionRef.current += 1;
+        runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
+        runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
         applySnapshot(target);
         setHistoryTick((t) => t + 1);
         return true;
@@ -3337,7 +3409,29 @@ export default function App() {
             resolve(false);
             return;
           }
-          // Cancel any older dangling request cleanly
+          if (pending.source === 'andy') {
+            if (andyApprovalResolveRef.current) {
+              andyApprovalResolveRef.current(false);
+              andyApprovalResolveRef.current = null;
+            }
+            const onAbort = () => {
+              if (andyApprovalResolveRef.current === finish) {
+                andyApprovalResolveRef.current = null;
+              }
+              resolve(false);
+            };
+            const finish = (ok: boolean) => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve(ok);
+            };
+            andyApprovalResolveRef.current = finish;
+            signal?.addEventListener('abort', onAbort, { once: true });
+            andyPhaseRef.current = 'awaiting-approval';
+            setAndyPhase('awaiting-approval');
+            return;
+          }
+
+          // Cancel any older dangling MCP request cleanly
           if (pendingApprovalResolveRef.current) {
             pendingApprovalResolveRef.current(false);
             pendingApprovalResolveRef.current = null;
@@ -3585,6 +3679,485 @@ export default function App() {
     });
   }, [activeProjectId, showToast]);
 
+  const handleRefreshAndyStatus = useCallback(async () => {
+    const client = andyClientRef.current;
+    if (!client) return;
+    setAndyStatusLoading(true);
+    try {
+      const st = await client.getStatus();
+      setAndyStatus(st);
+      setAndyDiagnosticMessage(null);
+      const curPhase = andyPhaseRef.current;
+      if (
+        curPhase === 'engine-unavailable' ||
+        curPhase === 'unauthorized' ||
+        curPhase === 'engine-reachable' ||
+        curPhase === 'ready' ||
+        curPhase === 'error'
+      ) {
+        andyPhaseRef.current = st.connectionState;
+        setAndyPhase(st.connectionState);
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Nie udało się sprawdzić statusu Andy AI Engine.';
+      setAndyDiagnosticMessage(msg);
+      if (
+        andyPhaseRef.current !== 'queued' &&
+        andyPhaseRef.current !== 'processing' &&
+        andyPhaseRef.current !== 'awaiting-approval'
+      ) {
+        andyPhaseRef.current = 'engine-unavailable';
+        setAndyPhase('engine-unavailable');
+      }
+    } finally {
+      setAndyStatusLoading(false);
+    }
+  }, []);
+
+  const handleSaveAndyConfig = useCallback(
+    async (input: {
+      engineUrl?: string;
+      token?: string;
+      clearToken?: boolean;
+      modelId?: string;
+    }) => {
+      const client = andyClientRef.current;
+      if (!client) return;
+      setAndyStatusLoading(true);
+      try {
+        const st = await client.updateConfig(input);
+        setAndyStatus(st);
+        setAndyDiagnosticMessage(null);
+        const curPhase = andyPhaseRef.current;
+        if (
+          curPhase !== 'queued' &&
+          curPhase !== 'processing' &&
+          curPhase !== 'awaiting-approval'
+        ) {
+          andyPhaseRef.current = st.connectionState;
+          setAndyPhase(st.connectionState);
+        }
+        showToast(
+          input.clearToken
+            ? 'Usunięto zapisany token klienta lumina.'
+            : st.connectionState === 'ready'
+              ? 'Połączenie z Andy AI Engine gotowe.'
+              : st.diagnosticMessage
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Nie udało się zapisać konfiguracji Andy AI.';
+        setAndyDiagnosticMessage(msg);
+        showToast(msg, 'error');
+      } finally {
+        setAndyStatusLoading(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleCancelAndy = useCallback(() => {
+    andyStaleCancelRef.current = false;
+    const jobId = andyActiveJobIdRef.current;
+    andyExpectedStateRef.current = null;
+    andyJobAbortRef.current?.abort();
+    andyJobAbortRef.current = null;
+    if (andyApprovalResolveRef.current) {
+      const res = andyApprovalResolveRef.current;
+      andyApprovalResolveRef.current = null;
+      res(false);
+    }
+    if (jobId) {
+      void andyClientRef.current?.cancelInterpretJob(jobId).catch(() => {});
+    }
+    setAndyActiveJobId(null);
+    setAndyQueuePosition(null);
+    setAndyProposal(null);
+    andyPhaseRef.current = 'cancelled';
+    setAndyPhase('cancelled');
+  }, []);
+
+  const handleApproveAndyProposal = useCallback(() => {
+    const resolver = andyApprovalResolveRef.current;
+    if (!resolver) return;
+    andyApprovalResolveRef.current = null;
+    resolver(true);
+  }, []);
+
+  const handleRejectAndyProposal = useCallback(() => {
+    const resolver = andyApprovalResolveRef.current;
+    if (!resolver) return;
+    andyApprovalResolveRef.current = null;
+    resolver(false);
+  }, []);
+
+  const handleInterpretAndy = useCallback(
+    async (commandOverride?: string) => {
+      const client = andyClientRef.current;
+      const engine = commandEngineRef.current;
+      if (!client || !engine) return;
+
+      const text = (commandOverride ?? andyCommandText).trim();
+      if (!text) return;
+
+      const snap = engine.getState();
+      if (!snap.activePhoto) {
+        showToast('Wybierz lub wczytaj zdjęcie przed wysłaniem polecenia do Andy AI.', 'error');
+        return;
+      }
+
+      // Cancel any previous unfinished run cleanly
+      andyJobAbortRef.current?.abort();
+      if (andyApprovalResolveRef.current) {
+        const oldRes = andyApprovalResolveRef.current;
+        andyApprovalResolveRef.current = null;
+        oldRes(false);
+      }
+
+      const ac = new AbortController();
+      andyJobAbortRef.current = ac;
+      andyStaleCancelRef.current = false;
+
+      const expectedState: ExpectedProjectStateGuard = {
+        projectId: snap.projectId,
+        stateRevision: snap.stateRevision ?? stateRevisionRef.current,
+        historyIndex: snap.historyIndex,
+      };
+      andyExpectedStateRef.current = expectedState;
+
+      setAndyProposal(null);
+      setAndyClarificationQuestion(null);
+      setAndyDiagnosticMessage(null);
+      setAndyQueuePosition(null);
+      andyPhaseRef.current = 'queued';
+      setAndyPhase('queued');
+
+      try {
+        const appContext = buildAndyInterpretAppContext({
+          projectId: snap.projectId,
+          projectName: snap.projectName,
+          activePhotoName: snap.activePhoto.name,
+          lightroom: snap.lightroom,
+          canUndo: snap.canUndo,
+          canRedo: snap.canRedo,
+          historyIndex: snap.historyIndex,
+          historyLength: snap.historyLength,
+        });
+
+        const started = await client.submitInterpretJob(
+          {
+            command: text,
+            appContext,
+            timeoutSeconds: 45,
+          },
+          ac.signal
+        );
+
+        if (ac.signal.aborted) return;
+
+        setAndyActiveJobId(started.jobId);
+        andyActiveJobIdRef.current = started.jobId;
+        setAndyQueuePosition(started.queuePosition ?? null);
+        const startPhase: AndyWorkflowPhase =
+          started.status === 'running' ? 'processing' : 'queued';
+        andyPhaseRef.current = startPhase;
+        setAndyPhase(startPhase);
+
+        const deadline = Date.now() + 90_000;
+        let finalPoll: Awaited<ReturnType<AndyAssistantClient['pollInterpretJob']>> | null =
+          null;
+
+        while (!ac.signal.aborted && Date.now() < deadline) {
+          await new Promise<void>((resolve) => {
+            const timer = window.setTimeout(() => {
+              ac.signal.removeEventListener('abort', onAbortWait);
+              resolve();
+            }, 350);
+            const onAbortWait = () => {
+              window.clearTimeout(timer);
+              resolve();
+            };
+            ac.signal.addEventListener('abort', onAbortWait, { once: true });
+          });
+
+          if (ac.signal.aborted) return;
+
+          const live = engine.getState();
+          if (
+            live.projectId !== expectedState.projectId ||
+            (live.stateRevision ?? stateRevisionRef.current) !== expectedState.stateRevision ||
+            live.historyIndex !== expectedState.historyIndex
+          ) {
+            andyStaleCancelRef.current = true;
+            void client.cancelInterpretJob(started.jobId).catch(() => {});
+            andyExpectedStateRef.current = null;
+            setAndyActiveJobId(null);
+            setAndyQueuePosition(null);
+            setAndyProposal(null);
+            andyPhaseRef.current = 'stale';
+            setAndyPhase('stale');
+            return;
+          }
+
+          const poll = await client.pollInterpretJob(started.jobId, ac.signal);
+          if (ac.signal.aborted) return;
+
+          setAndyQueuePosition(poll.queuePosition ?? null);
+          if (poll.status === 'queued') {
+            andyPhaseRef.current = 'queued';
+            setAndyPhase('queued');
+            continue;
+          }
+          if (poll.status === 'running') {
+            andyPhaseRef.current = 'processing';
+            setAndyPhase('processing');
+            continue;
+          }
+          if (poll.status === 'cancelled') {
+            andyExpectedStateRef.current = null;
+            setAndyActiveJobId(null);
+            setAndyQueuePosition(null);
+            const nextP: AndyWorkflowPhase = andyStaleCancelRef.current
+              ? 'stale'
+              : 'cancelled';
+            andyPhaseRef.current = nextP;
+            setAndyPhase(nextP);
+            return;
+          }
+          if (poll.status === 'failed' || poll.status === 'expired') {
+            throw new Error(
+              poll.errorMessage ||
+                'Zadanie interpretacji zakończyło się błędem po stronie Andy AI Engine.'
+            );
+          }
+          if (poll.status === 'completed') {
+            finalPoll = poll;
+            break;
+          }
+        }
+
+        if (ac.signal.aborted) return;
+
+        if (!finalPoll || !finalPoll.output) {
+          throw new Error(
+            'Przekroczono czas oczekiwania na wynik zadania w Andy AI Engine.'
+          );
+        }
+
+        setAndyActiveJobId(null);
+        andyActiveJobIdRef.current = null;
+        setAndyQueuePosition(null);
+
+        const latestBeforeCompile = engine.getState();
+        if (
+          latestBeforeCompile.projectId !== expectedState.projectId ||
+          (latestBeforeCompile.stateRevision ?? stateRevisionRef.current) !==
+            expectedState.stateRevision ||
+          latestBeforeCompile.historyIndex !== expectedState.historyIndex
+        ) {
+          andyExpectedStateRef.current = null;
+          setAndyProposal(null);
+          andyPhaseRef.current = 'stale';
+          setAndyPhase('stale');
+          return;
+        }
+
+        const compiled = compileAndyProposal(
+          finalPoll.output,
+          latestBeforeCompile.lightroom,
+          {
+            canUndo: latestBeforeCompile.canUndo,
+            canRedo: latestBeforeCompile.canRedo,
+          }
+        );
+
+        if (compiled.kind === 'clarification') {
+          andyExpectedStateRef.current = null;
+          setAndyProposal(compiled);
+          setAndyClarificationQuestion(compiled.question);
+          andyPhaseRef.current = 'clarification';
+          setAndyPhase('clarification');
+          return;
+        }
+
+        setAndyProposal(compiled);
+        setAndyClarificationQuestion(null);
+
+        await engine.execute(compiled.tool, compiled.compiledArgs, {
+          source: 'andy',
+          actor: 'Andy AI (Qwen)',
+          requestId: finalPoll.requestId,
+          expectedState,
+          signal: ac.signal,
+        });
+
+        andyExpectedStateRef.current = null;
+        andyPhaseRef.current = 'executed';
+        setAndyPhase('executed');
+        setAndyDiagnosticMessage(null);
+        showToast(
+          compiled.kind === 'history'
+            ? `Wykonano operację historii (${compiled.tool}) przez Andy AI.`
+            : 'Zastosowano korekcję Andy AI (+1 krok Undo).'
+        );
+      } catch (err) {
+        setAndyActiveJobId(null);
+        andyActiveJobIdRef.current = null;
+        setAndyQueuePosition(null);
+
+        if (
+          andyStaleCancelRef.current ||
+          (err instanceof CommandExecutionError && err.code === 'STALE_STATE')
+        ) {
+          andyExpectedStateRef.current = null;
+          setAndyProposal(null);
+          andyPhaseRef.current = 'stale';
+          setAndyPhase('stale');
+          return;
+        }
+
+        if (
+          ac.signal.aborted ||
+          (err instanceof CommandExecutionError && err.code === 'CANCELLED')
+        ) {
+          andyExpectedStateRef.current = null;
+          andyPhaseRef.current = 'cancelled';
+          setAndyPhase('cancelled');
+          return;
+        }
+
+        if (
+          err instanceof CommandExecutionError &&
+          err.code === 'USER_REJECTED'
+        ) {
+          andyExpectedStateRef.current = null;
+          setAndyProposal(null);
+          const fallbackPhase = andyStatus?.connectionState ?? 'ready';
+          andyPhaseRef.current = fallbackPhase;
+          setAndyPhase(fallbackPhase);
+          showToast('Propozycja Andy AI została odrzucona — bez zmian na zdjęciu.');
+          return;
+        }
+
+        andyExpectedStateRef.current = null;
+        andyPhaseRef.current = 'error';
+        setAndyPhase('error');
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Nie udało się wykonać polecenia przez Andy AI Engine.';
+        setAndyDiagnosticMessage(msg);
+        if (
+          err instanceof AndyAssistantRequestError &&
+          (err.code === 'ENGINE_UNAVAILABLE' ||
+            err.code === 'UNAUTHORIZED' ||
+            err.code === 'FORBIDDEN')
+        ) {
+          void handleRefreshAndyStatus();
+        }
+      } finally {
+        if (andyJobAbortRef.current === ac) {
+          andyJobAbortRef.current = null;
+        }
+      }
+    },
+    [andyCommandText, andyStatus?.connectionState, handleRefreshAndyStatus, showToast]
+  );
+
+  const handleRunAndySyncDiagnostic = useCallback(async () => {
+    const client = andyClientRef.current;
+    const engine = commandEngineRef.current;
+    if (!client || !engine) return;
+    const snap = engine.getState();
+    setAndyStatusLoading(true);
+    try {
+      const appContext = buildAndyInterpretAppContext({
+        projectId: snap.projectId,
+        projectName: snap.projectName,
+        activePhotoName: snap.activePhoto?.name ?? null,
+        lightroom: snap.lightroom,
+        canUndo: snap.canUndo,
+        canRedo: snap.canRedo,
+        historyIndex: snap.historyIndex,
+        historyLength: snap.historyLength,
+      });
+      const res = await client.runSyncTest({
+        command: 'Rozjaśnij cienie',
+        appContext,
+        timeoutSeconds: 30,
+      });
+      setAndyDiagnosticMessage(
+        `Test synchroniczny OK (request_id: ${res.requestId}). Intencja: „${res.output.intent}”, propozycji: ${res.output.proposed_actions.length} (zdjęcie niezmodyfikowane).`
+      );
+      showToast('Test diagnostyczny /api/v1/inference zakończony pomyślnie.');
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Test diagnostyczny /api/v1/inference nie powiódł się.';
+      setAndyDiagnosticMessage(msg);
+      showToast(msg, 'error');
+    } finally {
+      setAndyStatusLoading(false);
+    }
+  }, [showToast]);
+
+  // Refresh Andy Engine status when opening the Andy AI module
+  useEffect(() => {
+    if (leftModule === 'andy-ai') {
+      void handleRefreshAndyStatus();
+    } else if (
+      andyPhaseRef.current === 'queued' ||
+      andyPhaseRef.current === 'processing' ||
+      andyPhaseRef.current === 'awaiting-approval'
+    ) {
+      handleCancelAndy();
+    }
+  }, [leftModule, handleRefreshAndyStatus, handleCancelAndy]);
+
+  // Real-time stale state detection when project/photo/adjustments/history change mid-flight
+  useEffect(() => {
+    const phase = andyPhaseRef.current;
+    const expected = andyExpectedStateRef.current;
+    if (
+      !expected ||
+      (phase !== 'queued' &&
+        phase !== 'processing' &&
+        phase !== 'awaiting-approval')
+    ) {
+      return;
+    }
+    if (
+      activeProjectId !== expected.projectId ||
+      currentStateRevision !== expected.stateRevision ||
+      historyIdxRef.current !== expected.historyIndex
+    ) {
+      andyStaleCancelRef.current = true;
+      const activeJob = andyActiveJobIdRef.current;
+      andyExpectedStateRef.current = null;
+      andyJobAbortRef.current?.abort();
+      andyJobAbortRef.current = null;
+      if (andyApprovalResolveRef.current) {
+        const res = andyApprovalResolveRef.current;
+        andyApprovalResolveRef.current = null;
+        res(false);
+      }
+      if (activeJob) {
+        void andyClientRef.current?.cancelInterpretJob(activeJob).catch(() => {});
+      }
+      setAndyActiveJobId(null);
+      setAndyQueuePosition(null);
+      setAndyProposal(null);
+      andyPhaseRef.current = 'stale';
+      setAndyPhase('stale');
+    }
+  }, [activeProjectId, currentStateRevision]);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#121214] text-[#ECECEF] overflow-hidden">
       {/* Top Studio Header (Strict 3-zone contract) */}
@@ -3826,6 +4399,27 @@ export default function App() {
           onCopyMcpClientConfig={handleCopyMcpClientConfig}
           onToggleApproveCurrentProject={handleToggleApproveCurrentProject}
           onClearMcpAuditLog={() => setMcpAuditLog([])}
+          andyPanelProps={{
+            status: andyStatus,
+            statusLoading: andyStatusLoading,
+            phase: andyPhase,
+            commandText: andyCommandText,
+            activeJobId: andyActiveJobId,
+            queuePosition: andyQueuePosition,
+            proposal: andyProposal,
+            clarificationQuestion: andyClarificationQuestion,
+            diagnosticMessage: andyDiagnosticMessage,
+            activeProjectName: activePhoto?.name ?? 'Projekt Lumina',
+            hasActivePhoto: Boolean(activePhoto),
+            onChangeCommandText: setAndyCommandText,
+            onRefreshStatus: handleRefreshAndyStatus,
+            onSaveConfig: handleSaveAndyConfig,
+            onInterpret: handleInterpretAndy,
+            onCancel: handleCancelAndy,
+            onApproveProposal: handleApproveAndyProposal,
+            onRejectProposal: handleRejectAndyProposal,
+            onRunSyncDiagnostic: handleRunAndySyncDiagnostic,
+          }}
         />
 
         {/* Center Real-time Multi-Layer Preview Viewport */}

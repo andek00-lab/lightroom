@@ -1,0 +1,873 @@
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import { hardenDiscoveryFilePermissions } from "./mcpBridgeHub";
+import {
+  ANDY_CAPABILITY_ID,
+  ANDY_CLIENT_APP,
+  ANDY_CONTRACT_VERSION,
+  ANDY_DEFAULT_ENGINE_URL,
+  ANDY_DEFAULT_MODEL_ID,
+  AndyAvailableActionsSchema,
+  AndyEngineInferenceRequestEnvelope,
+  AndyInterpretAppContext,
+  AndyInterpretOutput,
+  AndyInterpretOutputSchema,
+  AndyServerJobPollResponse,
+  AndyServerJobStartResponse,
+  AndyStatusResponse,
+  AndyTokenStorageMode,
+  AndyUiConnectionState,
+} from "../src/shared/andyEngineContract";
+
+interface ElectronSafeStorageBridge {
+  isEncryptionAvailable?: () => boolean;
+  encryptString?: (plainText: string) => string;
+  decryptString?: (cipherBase64: string) => string;
+}
+
+interface PersistedAndyAuthRecord {
+  engineUrl?: string;
+  modelId?: string;
+  encryptedTokenBase64?: string;
+  updatedAt?: string;
+}
+
+export class AndyEngineClientError extends Error {
+  readonly httpStatus: number;
+  readonly code: string;
+
+  constructor(httpStatus: number, code: string, message: string) {
+    super(message);
+    this.name = "AndyEngineClientError";
+    this.httpStatus = httpStatus;
+    this.code = code;
+  }
+}
+
+export function isAllowedEngineUrl(rawUrl: string): { ok: true; normalized: string } | { ok: false; reason: string } {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { ok: false, reason: "Dozwolony jest wyłącznie protokół HTTP/HTTPS." };
+    }
+    const allowNonLoopback = process.env.ANDY_ENGINE_ALLOW_NON_LOOPBACK === "1";
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    if (!allowNonLoopback && !isLoopback) {
+      return {
+        ok: false,
+        reason: "Adres Andy AI Engine musi wskazywać na localhost (127.0.0.1 / localhost).",
+      };
+    }
+    const normalized = `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, "")}`;
+    return { ok: true, normalized };
+  } catch {
+    return { ok: false, reason: "Nieprawidłowy format adresu URL Andy AI Engine." };
+  }
+}
+
+function getSafeStorageBridge(): ElectronSafeStorageBridge | null {
+  const g = globalThis as unknown as {
+    __luminaAndySecretBridge?: ElectronSafeStorageBridge;
+  };
+  return g.__luminaAndySecretBridge ?? null;
+}
+
+function isSafeStorageReady(): boolean {
+  const bridge = getSafeStorageBridge();
+  if (!bridge || typeof bridge.isEncryptionAvailable !== "function") return false;
+  try {
+    return Boolean(bridge.isEncryptionAvailable());
+  } catch {
+    return false;
+  }
+}
+
+function redactSecrets(raw: string, activeToken: string | null): string {
+  let clean = String(raw || "")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"')
+    .replace(/\bandy_[A-Za-z0-9_-]{8,}\b/gi, "[REDACTED_TOKEN]");
+  if (activeToken && activeToken.length >= 4) {
+    clean = clean.split(activeToken).join("[REDACTED]");
+  }
+  return clean;
+}
+
+export interface AndyEngineClientOptions {
+  authFilePath?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export class AndyEngineClient {
+  private engineUrl: string;
+  private modelId: string = ANDY_DEFAULT_MODEL_ID;
+  private token: string | null = null;
+  private storageMode: AndyTokenStorageMode = "none";
+  private readonly authFilePath: string | null;
+  private readonly fetchImpl: typeof fetch;
+  private readonly ownedJobs = new Map<string, { requestId: string; createdAt: number }>();
+
+  constructor(options: AndyEngineClientOptions = {}) {
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.authFilePath =
+      options.authFilePath ??
+      (process.env.PHOTOCLIP_ANDY_AUTH_PATH ? path.resolve(process.env.PHOTOCLIP_ANDY_AUTH_PATH) : null);
+
+    const envUrl = process.env.ANDY_ENGINE_URL?.trim();
+    const urlCheck = envUrl ? isAllowedEngineUrl(envUrl) : null;
+    this.engineUrl = urlCheck && urlCheck.ok ? urlCheck.normalized : ANDY_DEFAULT_ENGINE_URL;
+
+    this.loadInitialCredentials();
+  }
+
+  private loadInitialCredentials(): void {
+    const envToken = process.env.ANDY_ENGINE_TOKEN?.trim();
+    if (envToken) {
+      this.token = envToken;
+      this.storageMode = "env";
+    }
+
+    if (!this.authFilePath || !fs.existsSync(this.authFilePath)) {
+      return;
+    }
+
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.authFilePath, "utf8")) as PersistedAndyAuthRecord;
+      if (raw.engineUrl && !process.env.ANDY_ENGINE_URL) {
+        const check = isAllowedEngineUrl(raw.engineUrl);
+        if (check.ok) this.engineUrl = check.normalized;
+      }
+      if (raw.modelId && typeof raw.modelId === "string" && raw.modelId.trim()) {
+        this.modelId = raw.modelId.trim();
+      }
+      if (!this.token && raw.encryptedTokenBase64 && isSafeStorageReady()) {
+        const bridge = getSafeStorageBridge();
+        if (bridge?.decryptString) {
+          const decrypted = bridge.decryptString(raw.encryptedTokenBase64).trim();
+          if (decrypted) {
+            this.token = decrypted;
+            this.storageMode = "safeStorage";
+          }
+        }
+      }
+    } catch {
+      // Never leak or crash on unreadable auth file
+    }
+  }
+
+  private persistConfigToDisk(): void {
+    if (!this.authFilePath) return;
+    try {
+      const dir = path.dirname(this.authFilePath);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const record: PersistedAndyAuthRecord = {
+        engineUrl: this.engineUrl,
+        modelId: this.modelId,
+        updatedAt: new Date().toISOString(),
+      };
+      // ONLY store encrypted token when Electron safeStorage encryption is confirmed available
+      if (this.token && this.storageMode === "safeStorage" && isSafeStorageReady()) {
+        const bridge = getSafeStorageBridge();
+        if (bridge?.encryptString) {
+          record.encryptedTokenBase64 = bridge.encryptString(this.token);
+        }
+      }
+      fs.writeFileSync(this.authFilePath, JSON.stringify(record, null, 2), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      hardenDiscoveryFilePermissions(this.authFilePath);
+    } catch {
+      // Ignore disk write issues cleanly
+    }
+  }
+
+  updateConfig(input: {
+    engineUrl?: string;
+    token?: string;
+    clearToken?: boolean;
+    modelId?: string;
+  }): void {
+    if (typeof input.engineUrl === "string" && input.engineUrl.trim()) {
+      const check = isAllowedEngineUrl(input.engineUrl);
+      if (!check.ok) {
+        throw new AndyEngineClientError(400, "INVALID_ENGINE_URL", check.reason);
+      }
+      this.engineUrl = check.normalized;
+    }
+
+    if (typeof input.modelId === "string" && input.modelId.trim()) {
+      this.modelId = input.modelId.trim();
+    }
+
+    if (input.clearToken) {
+      this.token = null;
+      this.storageMode = "none";
+    } else if (typeof input.token === "string") {
+      const cleanToken = input.token.trim();
+      if (!cleanToken) {
+        throw new AndyEngineClientError(400, "INVALID_TOKEN", "Token Bearer nie może być pusty.");
+      }
+      this.token = cleanToken;
+      if (isSafeStorageReady()) {
+        this.storageMode = "safeStorage";
+      } else {
+        this.storageMode = "memory-only";
+      }
+    }
+
+    this.persistConfigToDisk();
+  }
+
+  private async requestJson(
+    endpointPath: string,
+    init: {
+      method: "GET" | "POST";
+      body?: unknown;
+      requireAuth?: boolean;
+      timeoutMs?: number;
+    }
+  ): Promise<{ status: number; ok: boolean; data: Record<string, unknown> | null; rawText: string }> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? 10000);
+    const headers: Record<string, string> = {
+      "X-Client-App": ANDY_CLIENT_APP,
+    };
+    if (init.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (init.requireAuth !== false && this.token) {
+      headers["Authorization"] = `Bearer ${this.token}`;
+    }
+
+    try {
+      const resp = await this.fetchImpl(`${this.engineUrl}${endpointPath}`, {
+        method: init.method,
+        headers,
+        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+        signal: controller.signal,
+      });
+      const rawText = await resp.text();
+      let data: Record<string, unknown> | null = null;
+      if (rawText) {
+        try {
+          const parsed = JSON.parse(rawText);
+          if (parsed && typeof parsed === "object") {
+            data = parsed as Record<string, unknown>;
+          }
+        } catch {
+          data = null;
+        }
+      }
+      return { status: resp.status, ok: resp.ok, data, rawText };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const safeMsg = redactSecrets(msg, this.token);
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw new AndyEngineClientError(504, "ENGINE_TIMEOUT", "Przekroczono limit czasu połączenia z Andy AI Engine.");
+      }
+      throw new AndyEngineClientError(
+        503,
+        "ENGINE_UNREACHABLE",
+        `Andy AI Engine nie odpowiada pod adresem ${this.engineUrl} (${safeMsg}).`
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private mapHttpFailure(
+    status: number,
+    data: Record<string, unknown> | null,
+    contextLabel: string
+  ): AndyEngineClientError {
+    const detail =
+      typeof data?.detail === "string"
+        ? data.detail
+        : typeof data?.message === "string"
+          ? data.message
+          : typeof (data?.error as Record<string, unknown> | undefined)?.message === "string"
+            ? String((data?.error as Record<string, unknown>).message)
+            : "";
+    const safeDetail = redactSecrets(detail, this.token);
+
+    if (status === 401) {
+      return new AndyEngineClientError(
+        401,
+        "UNAUTHORIZED",
+        "Brak lub nieprawidłowy token Bearer dla klienta lumina w Andy AI Engine (HTTP 401)."
+      );
+    }
+    if (status === 403) {
+      return new AndyEngineClientError(
+        403,
+        "FORBIDDEN",
+        `Brak uprawnień RBAC klienta lumina w Andy AI Engine (HTTP 403)${safeDetail ? `: ${safeDetail}` : "."}`
+      );
+    }
+    if (status === 404 || status === 410) {
+      return new AndyEngineClientError(
+        status,
+        "JOB_OR_RESULT_EXPIRED",
+        `Zadanie lub wynik wygasł albo nie istnieje w Andy AI Engine (HTTP ${status}).`
+      );
+    }
+    if (status === 422) {
+      return new AndyEngineClientError(
+        422,
+        "VALIDATION_ERROR",
+        `Błąd kontraktu lub niepoprawne dane żądania (HTTP 422)${safeDetail ? `: ${safeDetail}` : "."}`
+      );
+    }
+    if (status === 429) {
+      return new AndyEngineClientError(
+        429,
+        "RATE_OR_QUEUE_LIMIT",
+        "Przekroczono limit równoległych zadań lub kolejkę Andy AI Engine (HTTP 429, max_active_jobs=1)."
+      );
+    }
+    if (status === 503) {
+      return new AndyEngineClientError(
+        503,
+        "SERVICE_UNAVAILABLE",
+        `Model lub usługa Andy AI Engine jest chwilowo niedostępna (HTTP 503)${safeDetail ? `: ${safeDetail}` : "."}`
+      );
+    }
+    return new AndyEngineClientError(
+      status >= 400 ? status : 502,
+      "ENGINE_ERROR",
+      `Błąd Andy AI Engine podczas ${contextLabel} (HTTP ${status})${safeDetail ? `: ${safeDetail}` : "."}`
+    );
+  }
+
+  async getStatus(): Promise<AndyStatusResponse> {
+    const base: AndyStatusResponse = {
+      engineUrl: this.engineUrl,
+      clientApp: ANDY_CLIENT_APP,
+      contractVersion: ANDY_CONTRACT_VERSION,
+      modelId: this.modelId,
+      capabilityId: ANDY_CAPABILITY_ID,
+      tokenConfigured: Boolean(this.token),
+      storageMode: this.storageMode,
+      safeStorageAvailable: isSafeStorageReady(),
+      connectionState: "engine-unavailable",
+      engineVersion: null,
+      healthOk: false,
+      readyOk: false,
+      authValid: false,
+      capabilityAllowed: false,
+      modelReady: false,
+      resolvedModelId: null,
+      diagnosticMessage: "Sprawdzanie połączenia z Andy AI Engine...",
+      lastCheckedAt: new Date().toISOString(),
+    };
+
+    try {
+      const health = await this.requestJson("/health", { method: "GET", requireAuth: false, timeoutMs: 4000 });
+      const healthStatus = String(health.data?.status ?? "").toLowerCase();
+      base.healthOk = health.ok && (healthStatus === "" || healthStatus === "ok" || healthStatus === "healthy" || health.data?.ok === true);
+    } catch (err) {
+      base.connectionState = "engine-unavailable";
+      base.diagnosticMessage = err instanceof Error ? redactSecrets(err.message, this.token) : "Andy AI Engine nie odpowiada.";
+      return base;
+    }
+
+    try {
+      const ready = await this.requestJson("/ready", { method: "GET", requireAuth: false, timeoutMs: 4000 });
+      const readyFlag = ready.data?.ready;
+      const readyStatus = String(ready.data?.status ?? "").toLowerCase();
+      base.readyOk = ready.ok && (readyFlag === true || readyStatus === "ready" || readyStatus === "ok");
+    } catch {
+      base.readyOk = false;
+    }
+
+    if (!this.token) {
+      base.connectionState = "unauthorized";
+      base.diagnosticMessage =
+        "Engine jest osiągalny, ale nie skonfigurowano tokenu Bearer dla klienta lumina.";
+      return base;
+    }
+
+    // Verify /api/v1/info with Bearer token
+    const info = await this.requestJson("/api/v1/info", { method: "GET", timeoutMs: 5000 });
+    if (info.status === 401) {
+      base.connectionState = "unauthorized";
+      base.authValid = false;
+      base.diagnosticMessage = "Odrzucono token Bearer klienta lumina (HTTP 401).";
+      return base;
+    }
+    if (info.status === 403) {
+      base.connectionState = "engine-reachable";
+      base.authValid = true;
+      base.diagnosticMessage = "Token rozpoznany, ale brak uprawnień odczytu /api/v1/info (HTTP 403).";
+      return base;
+    }
+    if (!info.ok) {
+      base.connectionState = "engine-reachable";
+      base.diagnosticMessage = `Engine zwrócił HTTP ${info.status} dla /api/v1/info.`;
+      return base;
+    }
+
+    base.authValid = true;
+    base.engineVersion =
+      typeof info.data?.version === "string"
+        ? info.data.version
+        : typeof info.data?.engine_version === "string"
+          ? info.data.engine_version
+          : null;
+
+    // Verify /api/v1/capabilities
+    const caps = await this.requestJson("/api/v1/capabilities", { method: "GET", timeoutMs: 5000 });
+    if (caps.status === 401) {
+      base.connectionState = "unauthorized";
+      base.authValid = false;
+      base.diagnosticMessage = "Nieautoryzowany dostęp do /api/v1/capabilities (HTTP 401).";
+      return base;
+    }
+    if (caps.status === 403) {
+      base.connectionState = "engine-reachable";
+      base.diagnosticMessage = "Brak uprawnień capabilities:read dla klienta lumina (HTTP 403).";
+      return base;
+    }
+    if (caps.ok && caps.data) {
+      base.capabilityAllowed = this.extractCapabilityAllowed(caps.data, ANDY_CAPABILITY_ID);
+    }
+
+    // Verify /api/v1/routing/resolve — confirm specific model readiness (not just /health or /ready)
+    const routing = await this.requestJson("/api/v1/routing/resolve", {
+      method: "POST",
+      timeoutMs: 6000,
+      body: {
+        contract_version: ANDY_CONTRACT_VERSION,
+        client_app: ANDY_CLIENT_APP,
+        capability_id: ANDY_CAPABILITY_ID,
+        requested_model_id: this.modelId,
+      },
+    });
+
+    if (routing.status === 401) {
+      base.connectionState = "unauthorized";
+      base.authValid = false;
+      base.diagnosticMessage = "Nieautoryzowany dostęp do /api/v1/routing/resolve (HTTP 401).";
+      return base;
+    }
+    if (routing.status === 403) {
+      base.connectionState = "engine-reachable";
+      base.diagnosticMessage = `Klient lumina nie ma uprawnień do ${ANDY_CAPABILITY_ID} lub routing:resolve (HTTP 403).`;
+      return base;
+    }
+
+    if (routing.ok && routing.data) {
+      const resolved =
+        typeof routing.data.resolved_model_id === "string"
+          ? routing.data.resolved_model_id
+          : typeof routing.data.model_id === "string"
+            ? routing.data.model_id
+            : this.modelId;
+      const availableFlag =
+        routing.data.available !== false &&
+        routing.data.allowed !== false &&
+        String(routing.data.status ?? "available").toLowerCase() !== "unavailable";
+      base.resolvedModelId = resolved;
+      base.modelReady = Boolean(availableFlag);
+      if (!base.capabilityAllowed && routing.data.allowed === true) {
+        base.capabilityAllowed = true;
+      }
+    }
+
+    const readyAll = base.healthOk && base.readyOk && base.authValid && base.capabilityAllowed && base.modelReady;
+    base.connectionState = readyAll ? "ready" : "engine-reachable";
+
+    if (readyAll) {
+      base.diagnosticMessage = `Połączono z Andy AI Engine ${base.engineVersion ?? ""} · model ${base.resolvedModelId ?? this.modelId} gotowy.`;
+    } else if (!base.capabilityAllowed) {
+      base.diagnosticMessage = `Engine osiągalny, ale capability ${ANDY_CAPABILITY_ID} nie jest dostępne dla klienta lumina.`;
+    } else if (!base.modelReady) {
+      base.diagnosticMessage = `Engine osiągalny, lecz model ${this.modelId} nie jest gotowy w routing/resolve.`;
+    } else {
+      base.diagnosticMessage = "Engine osiągalny, trwa oczekiwanie na pełną gotowość (/ready).";
+    }
+
+    return base;
+  }
+
+  private extractCapabilityAllowed(data: Record<string, unknown>, targetCap: string): boolean {
+    const list = Array.isArray(data.capabilities)
+      ? data.capabilities
+      : Array.isArray(data.items)
+        ? data.items
+        : null;
+    if (list) {
+      for (const item of list) {
+        if (typeof item === "string" && item === targetCap) return true;
+        if (item && typeof item === "object") {
+          const obj = item as Record<string, unknown>;
+          const id = obj.capability_id ?? obj.id ?? obj.name;
+          if (id === targetCap) {
+            return obj.available !== false && obj.enabled !== false && obj.allowed !== false && String(obj.status ?? "").toUpperCase() !== "UNAVAILABLE";
+          }
+        }
+      }
+      return false;
+    }
+    const mapObj =
+      data.capabilities && typeof data.capabilities === "object"
+        ? (data.capabilities as Record<string, unknown>)
+        : data;
+    const entry = mapObj[targetCap];
+    if (entry && typeof entry === "object") {
+      const obj = entry as Record<string, unknown>;
+      return obj.available !== false && obj.enabled !== false && obj.allowed !== false && String(obj.status ?? "").toUpperCase() !== "UNAVAILABLE";
+    }
+    return Boolean(entry);
+  }
+
+  buildInterpretEnvelope(
+    command: string,
+    appContext: AndyInterpretAppContext,
+    timeoutSeconds = 90,
+    requestId = `andy-${crypto.randomUUID()}`
+  ): AndyEngineInferenceRequestEnvelope {
+    return {
+      contract_version: ANDY_CONTRACT_VERSION,
+      request_id: requestId,
+      client_app: ANDY_CLIENT_APP,
+      capability_id: ANDY_CAPABILITY_ID,
+      requested_model_id: this.modelId,
+      timeout_seconds: timeoutSeconds,
+      payload: {
+        command,
+        app_context: appContext,
+        available_actions: AndyAvailableActionsSchema,
+        think: false,
+      },
+    };
+  }
+
+  private assertConfiguredToken(): void {
+    if (!this.token) {
+      throw new AndyEngineClientError(
+        401,
+        "UNAUTHORIZED",
+        "Brak tokenu Bearer dla klienta lumina. Wprowadź token w panelu Andy AI."
+      );
+    }
+  }
+
+  private validateAndParseEnvelopeOutput(
+    container: Record<string, unknown>,
+    expectedRequestId: string,
+    modeLabel: string
+  ): AndyInterpretOutput {
+    if (container.success !== true) {
+      const errObj = container.error as Record<string, unknown> | undefined;
+      const msg =
+        (typeof errObj?.message === "string" && errObj.message) ||
+        (typeof container.error_message === "string" && container.error_message) ||
+        (typeof container.detail === "string" && container.detail) ||
+        `Zadanie Engine (${modeLabel}) zakończyło się niepowodzeniem.`;
+      throw new AndyEngineClientError(502, "ENGINE_INFERENCE_FAILED", redactSecrets(msg, this.token));
+    }
+
+    if (container.contract_version !== ANDY_CONTRACT_VERSION) {
+      throw new AndyEngineClientError(
+        502,
+        "CONTRACT_MISMATCH",
+        `Niezgodna wersja kontraktu odpowiedzi Engine (${String(container.contract_version ?? "brak")} zamiast ${ANDY_CONTRACT_VERSION}).`
+      );
+    }
+
+    if (container.request_id !== expectedRequestId) {
+      throw new AndyEngineClientError(
+        502,
+        "REQUEST_ID_MISMATCH",
+        "Odpowiedź Engine zawiera niezgodny identyfikator request_id."
+      );
+    }
+
+    if (container.capability_id !== ANDY_CAPABILITY_ID) {
+      throw new AndyEngineClientError(
+        502,
+        "CAPABILITY_MISMATCH",
+        `Niezgodne capability_id w odpowiedzi Engine (${String(container.capability_id ?? "brak")}).`
+      );
+    }
+
+    let rawOutput: unknown = container.output;
+    if (typeof rawOutput === "string") {
+      try {
+        rawOutput = JSON.parse(rawOutput);
+      } catch {
+        throw new AndyEngineClientError(
+          502,
+          "INVALID_MODEL_JSON",
+          "Model zwrócił niepoprawny JSON w polu output."
+        );
+      }
+    }
+
+    const parsed = AndyInterpretOutputSchema.safeParse(rawOutput);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      throw new AndyEngineClientError(
+        502,
+        "INVALID_OUTPUT_SCHEMA",
+        `Odpowiedź modelu nie przeszła ścisłej walidacji (${issue?.path.join(".") || "output"}: ${issue?.message || "błąd schematu"}).`
+      );
+    }
+
+    return parsed.data;
+  }
+
+  async submitInterpretJob(params: {
+    command: string;
+    appContext: AndyInterpretAppContext;
+    timeoutSeconds?: number;
+  }): Promise<AndyServerJobStartResponse> {
+    this.assertConfiguredToken();
+    const envelope = this.buildInterpretEnvelope(
+      params.command,
+      params.appContext,
+      params.timeoutSeconds ?? 90
+    );
+
+    const res = await this.requestJson("/api/v1/jobs", {
+      method: "POST",
+      body: envelope,
+      timeoutMs: 12000,
+    });
+
+    if (!res.ok || !res.data) {
+      throw this.mapHttpFailure(res.status, res.data, "wysyłania zadania interpretacji");
+    }
+
+    const jobId =
+      typeof res.data.job_id === "string"
+        ? res.data.job_id
+        : typeof res.data.id === "string"
+          ? res.data.id
+          : "";
+    if (!jobId) {
+      throw new AndyEngineClientError(
+        502,
+        "INVALID_JOB_RESPONSE",
+        "Andy AI Engine nie zwrócił identyfikatora job_id."
+      );
+    }
+
+    if (
+      typeof res.data.request_id === "string" &&
+      res.data.request_id !== envelope.request_id
+    ) {
+      throw new AndyEngineClientError(
+        502,
+        "REQUEST_ID_MISMATCH",
+        "Engine zwrócił niezgodny request_id przy tworzeniu zadania."
+      );
+    }
+
+    this.ownedJobs.set(jobId, {
+      requestId: envelope.request_id,
+      createdAt: Date.now(),
+    });
+    if (this.ownedJobs.size > 200) {
+      const oldest = this.ownedJobs.keys().next().value;
+      if (oldest) this.ownedJobs.delete(oldest);
+    }
+
+    const rawStatus = String(res.data.status ?? "queued").toLowerCase();
+    const queuePosition =
+      typeof res.data.queue_position === "number" ? res.data.queue_position : null;
+
+    return {
+      ok: true,
+      jobId,
+      requestId: envelope.request_id,
+      status: rawStatus,
+      queuePosition,
+    };
+  }
+
+  async pollInterpretJob(jobId: string): Promise<AndyServerJobPollResponse> {
+    this.assertConfiguredToken();
+    const owned = this.ownedJobs.get(jobId);
+    if (!owned) {
+      throw new AndyEngineClientError(
+        403,
+        "JOB_NOT_OWNED",
+        "Odmówiono dostępu do zadania nienależącego do klienta lumina."
+      );
+    }
+
+    const statusRes = await this.requestJson(`/api/v1/jobs/${encodeURIComponent(jobId)}`, {
+      method: "GET",
+      timeoutMs: 8000,
+    });
+
+    if (!statusRes.ok || !statusRes.data) {
+      throw this.mapHttpFailure(statusRes.status, statusRes.data, "odczytu statusu zadania");
+    }
+
+    const rawState = String(statusRes.data.status ?? "queued").toLowerCase();
+    const queuePosition =
+      typeof statusRes.data.queue_position === "number" ? statusRes.data.queue_position : null;
+
+    if (rawState === "queued" || rawState === "pending") {
+      return {
+        ok: true,
+        jobId,
+        requestId: owned.requestId,
+        status: "queued",
+        queuePosition,
+      };
+    }
+
+    if (rawState === "running" || rawState === "processing" || rawState === "in_progress") {
+      return {
+        ok: true,
+        jobId,
+        requestId: owned.requestId,
+        status: "running",
+        queuePosition,
+      };
+    }
+
+    if (rawState === "cancelled" || rawState === "canceled") {
+      return {
+        ok: true,
+        jobId,
+        requestId: owned.requestId,
+        status: "cancelled",
+      };
+    }
+
+    if (rawState === "expired") {
+      return {
+        ok: true,
+        jobId,
+        requestId: owned.requestId,
+        status: "expired",
+        errorCode: "JOB_EXPIRED",
+        errorMessage: "Wynik zadania w Andy AI Engine wygasł.",
+      };
+    }
+
+    if (rawState === "failed" || rawState === "error") {
+      const msg =
+        typeof statusRes.data.error_message === "string"
+          ? statusRes.data.error_message
+          : typeof statusRes.data.error === "string"
+            ? statusRes.data.error
+            : "Zadanie w Andy AI Engine zakończyło się błędem.";
+      return {
+        ok: true,
+        jobId,
+        requestId: owned.requestId,
+        status: "failed",
+        errorCode: "JOB_FAILED",
+        errorMessage: redactSecrets(msg, this.token),
+      };
+    }
+
+    // Completed / succeeded — verify result_available and fetch /api/v1/jobs/{job_id}/result
+    if (statusRes.data.result_available === false) {
+      return {
+        ok: true,
+        jobId,
+        requestId: owned.requestId,
+        status: "expired",
+        errorCode: "RESULT_UNAVAILABLE",
+        errorMessage: "Zadanie zakończyło się, ale wynik nie jest dostępny (result_available=false).",
+      };
+    }
+
+    const resultRes = await this.requestJson(`/api/v1/jobs/${encodeURIComponent(jobId)}/result`, {
+      method: "GET",
+      timeoutMs: 10000,
+    });
+    if (!resultRes.ok || !resultRes.data) {
+      throw this.mapHttpFailure(resultRes.status, resultRes.data, "pobierania wyniku zadania");
+    }
+
+    const parsedOutput = this.validateAndParseEnvelopeOutput(
+      resultRes.data,
+      owned.requestId,
+      "async-job"
+    );
+
+    return {
+      ok: true,
+      jobId,
+      requestId: owned.requestId,
+      status: "completed",
+      output: parsedOutput,
+    };
+  }
+
+  async cancelInterpretJob(jobId: string): Promise<{ ok: true; jobId: string; status: string }> {
+    this.assertConfiguredToken();
+    if (!this.ownedJobs.has(jobId)) {
+      throw new AndyEngineClientError(
+        403,
+        "JOB_NOT_OWNED",
+        "Anulowanie odrzucone: zadanie nie należy do klienta lumina."
+      );
+    }
+
+    const cancelRes = await this.requestJson(
+      `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
+      {
+        method: "POST",
+        body: {},
+        timeoutMs: 6000,
+      }
+    );
+
+    if (!cancelRes.ok) {
+      throw this.mapHttpFailure(cancelRes.status, cancelRes.data, "anulowania zadania");
+    }
+
+    return {
+      ok: true,
+      jobId,
+      status: String(cancelRes.data?.status ?? "cancelled").toLowerCase(),
+    };
+  }
+
+  async runSyncInterpretTest(params: {
+    command: string;
+    appContext: AndyInterpretAppContext;
+    timeoutSeconds?: number;
+  }): Promise<{ ok: true; requestId: string; output: AndyInterpretOutput }> {
+    this.assertConfiguredToken();
+    const envelope = this.buildInterpretEnvelope(
+      params.command,
+      params.appContext,
+      params.timeoutSeconds ?? 60
+    );
+
+    const res = await this.requestJson("/api/v1/inference", {
+      method: "POST",
+      body: envelope,
+      timeoutMs: (params.timeoutSeconds ?? 60) * 1000 + 2000,
+    });
+
+    if (!res.ok || !res.data) {
+      throw this.mapHttpFailure(res.status, res.data, "inferencji synchronicznej");
+    }
+
+    const output = this.validateAndParseEnvelopeOutput(
+      res.data,
+      envelope.request_id,
+      "sync-inference"
+    );
+
+    return {
+      ok: true,
+      requestId: envelope.request_id,
+      output,
+    };
+  }
+}

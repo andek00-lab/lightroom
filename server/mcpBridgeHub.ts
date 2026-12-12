@@ -32,6 +32,7 @@ export interface McpBridgeHubHandle {
   cleanup: () => void;
   setEnabled: (enabled: boolean) => void;
   getUiToken: () => string;
+  uiAuthMiddlewares: Array<(req: Request, res: Response, next: NextFunction) => unknown>;
   getStatus: () => {
     bridgeEnabled: boolean;
     connectedClients: number;
@@ -701,6 +702,7 @@ export function attachMcpBridgeHub(
     cleanup,
     setEnabled,
     getUiToken: () => uiSessionToken,
+    uiAuthMiddlewares: [requireUiOriginAndLoopback, requireUiHeaderAndToken],
     getStatus: () => {
       const discoveryFileExists = fs.existsSync(discoveryPath);
       return {
