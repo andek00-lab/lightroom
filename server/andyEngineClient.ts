@@ -9,10 +9,12 @@ import {
   ANDY_DEFAULT_ENGINE_URL,
   ANDY_DEFAULT_MODEL_ID,
   AndyAvailableActionsSchema,
+  AndyDiagnosticReport,
   AndyEngineInferenceRequestEnvelope,
+  AndyEngineOutputMetrics,
+  AndyEngineOutputMetricsSchema,
   AndyInterpretAppContext,
   AndyInterpretOutput,
-  AndyInterpretOutputSchema,
   AndyJobDescriptorResponseSchema,
   AndyJobResultResponseSchema,
   AndyRoutingResolveRequest,
@@ -21,6 +23,7 @@ import {
   AndyStatusResponse,
   AndyTokenStorageMode,
   evaluateRoutingReadiness,
+  separateAndyOutputAndMetrics,
 } from "../src/shared/andyEngineContract";
 
 interface ElectronSafeStorageBridge {
@@ -39,12 +42,26 @@ interface PersistedAndyAuthRecord {
 export class AndyEngineClientError extends Error {
   readonly httpStatus: number;
   readonly code: string;
+  readonly zodErrors?: string[];
+  readonly diagnosticReport?: AndyDiagnosticReport | null;
 
-  constructor(httpStatus: number, code: string, message: string) {
+  constructor(
+    httpStatus: number,
+    code: string,
+    message: string,
+    zodErrors?: string[],
+    diagnosticReport?: AndyDiagnosticReport | null
+  ) {
     super(message);
     this.name = "AndyEngineClientError";
     this.httpStatus = httpStatus;
     this.code = code;
+    if (zodErrors && zodErrors.length > 0) {
+      this.zodErrors = zodErrors;
+    }
+    if (diagnosticReport !== undefined) {
+      this.diagnosticReport = diagnosticReport;
+    }
   }
 }
 
@@ -107,12 +124,60 @@ function isSafeStorageReady(): boolean {
 function redactSecrets(raw: string, activeToken: string | null): string {
   let clean = String(raw || "")
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
-    .replace(/"token"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"')
+    .replace(/"(?:token|raw_token|new_token|authorization|secret|password)"\s*:\s*"[^"]*"/gi, '"token":"[REDACTED]"')
     .replace(/\bandy_[A-Za-z0-9_-]{8,}\b/gi, "[REDACTED_TOKEN]");
   if (activeToken && activeToken.length >= 4) {
     clean = clean.split(activeToken).join("[REDACTED]");
   }
   return clean;
+}
+
+const SENSITIVE_DIAGNOSTIC_KEYS = new Set([
+  "authorization",
+  "auth",
+  "headers",
+  "token",
+  "raw_token",
+  "new_token",
+  "secret",
+  "password",
+  "image_base64",
+  "image_path",
+  "file_path",
+  "filename",
+  "active_photo_name",
+  "project_name",
+  "project_id",
+]);
+
+function sanitizeValueForDiagnostics(val: unknown, activeToken: string | null, depth = 0): unknown {
+  if (depth > 12) return "[TRUNCATED]";
+  if (val === null || val === undefined) return val;
+  if (typeof val === "string") {
+    let s = redactSecrets(val, activeToken);
+    s = s.replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, "[REDACTED_IMAGE]");
+    s = s.replace(/[A-Za-z]:\\[^\s"'`]+/g, "[REDACTED_PATH]");
+    s = s.replace(/(?:\/(?:Users|home|var|tmp|mnt|app)\/[^\s"'`]+)/g, "[REDACTED_PATH]");
+    return s;
+  }
+  if (typeof val === "number" || typeof val === "boolean") {
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizeValueForDiagnostics(item, activeToken, depth + 1));
+  }
+  if (typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (SENSITIVE_DIAGNOSTIC_KEYS.has(k.toLowerCase())) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = sanitizeValueForDiagnostics(v, activeToken, depth + 1);
+      }
+    }
+    return out;
+  }
+  return String(val);
 }
 
 export interface AndyEngineClientOptions {
@@ -129,9 +194,17 @@ export class AndyEngineClient {
   private readonly fetchImpl: typeof fetch;
   private readonly ownedJobs = new Map<
     string,
-    { requestId: string; modelId: string; createdAt: number }
+    {
+      requestId: string;
+      modelId: string;
+      payload: AndyEngineInferenceRequestEnvelope["payload"];
+      createdAt: number;
+    }
   >();
   private inferenceConfirmed = false;
+  // Disabled by default and strictly in-memory (never persisted to disk)
+  private diagnosticsEnabled = false;
+  private lastDiagnosticReport: AndyDiagnosticReport | null = null;
 
   constructor(options: AndyEngineClientOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -213,22 +286,28 @@ export class AndyEngineClient {
     token?: string;
     clearToken?: boolean;
     modelId?: string;
+    diagnosticsEnabled?: boolean;
   }): void {
+    let shouldPersist = false;
+
     if (typeof input.engineUrl === "string" && input.engineUrl.trim()) {
       const check = isAllowedEngineUrl(input.engineUrl);
       if (!check.ok) {
         throw new AndyEngineClientError(400, "INVALID_ENGINE_URL", check.reason);
       }
       this.engineUrl = check.normalized;
+      shouldPersist = true;
     }
 
     if (typeof input.modelId === "string" && input.modelId.trim()) {
       this.modelId = input.modelId.trim();
+      shouldPersist = true;
     }
 
     if (input.clearToken) {
       this.token = null;
       this.storageMode = "none";
+      shouldPersist = true;
     } else if (typeof input.token === "string") {
       const cleanToken = input.token.trim();
       if (!cleanToken) {
@@ -240,9 +319,24 @@ export class AndyEngineClient {
       } else {
         this.storageMode = "memory-only";
       }
+      shouldPersist = true;
     }
 
-    this.persistConfigToDisk();
+    if (typeof input.diagnosticsEnabled === "boolean") {
+      this.diagnosticsEnabled = input.diagnosticsEnabled;
+      if (!this.diagnosticsEnabled) {
+        this.lastDiagnosticReport = null;
+      }
+    }
+
+    if (shouldPersist) {
+      this.persistConfigToDisk();
+    }
+  }
+
+  getLastDiagnosticReport(): AndyDiagnosticReport | null {
+    if (!this.diagnosticsEnabled) return null;
+    return this.lastDiagnosticReport;
   }
 
   private async requestJson(
@@ -395,6 +489,7 @@ export class AndyEngineClient {
       tokenConfigured: Boolean(this.token),
       storageMode: this.storageMode,
       safeStorageAvailable: isSafeStorageReady(),
+      diagnosticsEnabled: this.diagnosticsEnabled,
       connectionState: "engine-unavailable",
       engineVersion: null,
       healthOk: false,
@@ -612,6 +707,54 @@ export class AndyEngineClient {
     }
   }
 
+  private buildSanitizedDiagnosticReport(params: {
+    source: "async-job" | "sync-inference";
+    requestId: string;
+    jobId: string | null;
+    capabilityId: string;
+    modelId: string | null;
+    deviceUsed: string | null;
+    durationMs: number | null;
+    payload: AndyEngineInferenceRequestEnvelope["payload"];
+    rawOutput: unknown;
+    metrics: AndyEngineOutputMetrics | null;
+    zodErrors: string[];
+    validationPassed: boolean;
+    errorCode: string | null;
+    errorMessage: string | null;
+  }): AndyDiagnosticReport {
+    const sanitizedReport: AndyDiagnosticReport = {
+      capturedAt: new Date().toISOString(),
+      source: params.source,
+      request_id: String(sanitizeValueForDiagnostics(params.requestId, this.token)),
+      job_id: params.jobId ? String(sanitizeValueForDiagnostics(params.jobId, this.token)) : null,
+      capability_id: String(sanitizeValueForDiagnostics(params.capabilityId, this.token)),
+      model_id: params.modelId ? String(sanitizeValueForDiagnostics(params.modelId, this.token)) : null,
+      device_used: params.deviceUsed
+        ? String(sanitizeValueForDiagnostics(params.deviceUsed, this.token))
+        : null,
+      duration_ms: typeof params.durationMs === "number" && Number.isFinite(params.durationMs) ? params.durationMs : null,
+      payload: {
+        command: String(sanitizeValueForDiagnostics(params.payload.command, this.token)),
+        app_context: String(sanitizeValueForDiagnostics(params.payload.app_context, this.token)),
+        available_actions: sanitizeValueForDiagnostics(params.payload.available_actions, this.token),
+      },
+      output: sanitizeValueForDiagnostics(params.rawOutput, this.token),
+      metrics: params.metrics
+        ? (sanitizeValueForDiagnostics(params.metrics, this.token) as AndyEngineOutputMetrics)
+        : null,
+      zodErrors: params.zodErrors.map((e) => redactSecrets(e, this.token)),
+      validationPassed: params.validationPassed,
+      errorCode: params.errorCode,
+      errorMessage: params.errorMessage ? redactSecrets(params.errorMessage, this.token) : null,
+    };
+
+    if (this.diagnosticsEnabled) {
+      this.lastDiagnosticReport = sanitizedReport;
+    }
+    return sanitizedReport;
+  }
+
   private validateAndParseEnvelopeOutput(
     container: Record<string, unknown>,
     expected: {
@@ -619,8 +762,66 @@ export class AndyEngineClient {
       modelId: string;
       jobId?: string;
     },
-    modeLabel: string
-  ): AndyInterpretOutput {
+    modeLabel: "async-job" | "sync-inference",
+    requestPayload: AndyEngineInferenceRequestEnvelope["payload"]
+  ): {
+    output: AndyInterpretOutput;
+    metrics: AndyEngineOutputMetrics | null;
+    diagnosticReport: AndyDiagnosticReport | null;
+  } {
+    let rawOutputForDiag: unknown = container.output;
+    if (typeof rawOutputForDiag === "string") {
+      try {
+        rawOutputForDiag = JSON.parse(rawOutputForDiag);
+      } catch {
+        // Keep unparsed string for diagnostic visibility
+      }
+    }
+
+    const containerMetricsCandidate =
+      container.metrics && typeof container.metrics === "object" && !Array.isArray(container.metrics)
+        ? AndyEngineOutputMetricsSchema.safeParse(container.metrics)
+        : null;
+    const outputMetricsCandidate =
+      rawOutputForDiag && typeof rawOutputForDiag === "object" && !Array.isArray(rawOutputForDiag)
+        ? AndyEngineOutputMetricsSchema.safeParse((rawOutputForDiag as Record<string, unknown>).metrics)
+        : null;
+    const extractedMetrics: AndyEngineOutputMetrics | null =
+      outputMetricsCandidate?.success
+        ? outputMetricsCandidate.data
+        : containerMetricsCandidate?.success
+          ? containerMetricsCandidate.data
+          : null;
+
+    const failWithDiag = (
+      code: string,
+      message: string,
+      zodErrors: string[] = []
+    ): never => {
+      const diag = this.diagnosticsEnabled
+        ? this.buildSanitizedDiagnosticReport({
+            source: modeLabel,
+            requestId: String(container.request_id ?? expected.requestId),
+            jobId:
+              typeof container.job_id === "string"
+                ? container.job_id
+                : (expected.jobId ?? null),
+            capabilityId: String(container.capability_id ?? ANDY_CAPABILITY_ID),
+            modelId: typeof container.model_id === "string" ? container.model_id : null,
+            deviceUsed: typeof container.device_used === "string" ? container.device_used : null,
+            durationMs: typeof container.duration_ms === "number" ? container.duration_ms : null,
+            payload: requestPayload,
+            rawOutput: rawOutputForDiag,
+            metrics: extractedMetrics,
+            zodErrors,
+            validationPassed: false,
+            errorCode: code,
+            errorMessage: message,
+          })
+        : null;
+      throw new AndyEngineClientError(502, code, message, zodErrors, diag);
+    };
+
     if (container.success !== true) {
       const errObj = container.error as Record<string, unknown> | undefined;
       const msg =
@@ -628,44 +829,39 @@ export class AndyEngineClient {
         (typeof container.error_message === "string" && container.error_message) ||
         (typeof container.detail === "string" && container.detail) ||
         `Zadanie Engine (${modeLabel}) zakończyło się niepowodzeniem.`;
-      throw new AndyEngineClientError(502, "ENGINE_INFERENCE_FAILED", redactSecrets(msg, this.token));
+      failWithDiag("ENGINE_INFERENCE_FAILED", redactSecrets(msg, this.token));
     }
 
     if (container.contract_version !== ANDY_CONTRACT_VERSION) {
-      throw new AndyEngineClientError(
-        502,
+      failWithDiag(
         "CONTRACT_MISMATCH",
         `Niezgodna wersja kontraktu odpowiedzi Engine (${String(container.contract_version ?? "brak")} zamiast ${ANDY_CONTRACT_VERSION}).`
       );
     }
 
     if (container.request_id !== expected.requestId) {
-      throw new AndyEngineClientError(
-        502,
+      failWithDiag(
         "REQUEST_ID_MISMATCH",
         "Odpowiedź Engine zawiera niezgodny identyfikator request_id."
       );
     }
 
     if (expected.jobId !== undefined && container.job_id !== expected.jobId) {
-      throw new AndyEngineClientError(
-        502,
+      failWithDiag(
         "JOB_ID_MISMATCH",
         `Odpowiedź Engine zawiera niezgodny identyfikator job_id (${String(container.job_id ?? "brak")} zamiast ${expected.jobId}).`
       );
     }
 
     if (container.capability_id !== ANDY_CAPABILITY_ID) {
-      throw new AndyEngineClientError(
-        502,
+      failWithDiag(
         "CAPABILITY_MISMATCH",
         `Niezgodne capability_id w odpowiedzi Engine (${String(container.capability_id ?? "brak")}).`
       );
     }
 
     if (container.model_id !== expected.modelId) {
-      throw new AndyEngineClientError(
-        502,
+      failWithDiag(
         "MODEL_ID_MISMATCH",
         `Niezgodny model_id w odpowiedzi Engine (${String(container.model_id ?? "brak")} zamiast ${expected.modelId}).`
       );
@@ -676,25 +872,52 @@ export class AndyEngineClient {
       try {
         rawOutput = JSON.parse(rawOutput);
       } catch {
-        throw new AndyEngineClientError(
-          502,
+        return failWithDiag(
           "INVALID_MODEL_JSON",
-          "Model zwrócił niepoprawny JSON w polu output."
+          "Model zwrócił niepoprawny JSON w polu output.",
+          ["output: Niepoprawna składnia JSON w odpowiedzi tekstowej modelu."]
         );
       }
     }
 
-    const parsed = AndyInterpretOutputSchema.safeParse(rawOutput);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      throw new AndyEngineClientError(
-        502,
+    const separated = separateAndyOutputAndMetrics(rawOutput);
+    if (separated.ok === false) {
+      const joinedIssues = separated.zodErrors.join(" | ");
+      return failWithDiag(
         "INVALID_OUTPUT_SCHEMA",
-        `Odpowiedź modelu nie przeszła ścisłej walidacji (${issue?.path.join(".") || "output"}: ${issue?.message || "błąd schematu"}).`
+        `Odpowiedź modelu nie przeszła ścisłej walidacji (${joinedIssues}).`,
+        separated.zodErrors
       );
     }
 
-    return parsed.data;
+    const finalMetrics = separated.metrics ?? extractedMetrics;
+    const diagSuccess = this.diagnosticsEnabled
+      ? this.buildSanitizedDiagnosticReport({
+          source: modeLabel,
+          requestId: String(container.request_id),
+          jobId:
+            typeof container.job_id === "string"
+              ? container.job_id
+              : (expected.jobId ?? null),
+          capabilityId: String(container.capability_id),
+          modelId: String(container.model_id),
+          deviceUsed: typeof container.device_used === "string" ? container.device_used : null,
+          durationMs: typeof container.duration_ms === "number" ? container.duration_ms : null,
+          payload: requestPayload,
+          rawOutput: rawOutputForDiag,
+          metrics: finalMetrics,
+          zodErrors: [],
+          validationPassed: true,
+          errorCode: null,
+          errorMessage: null,
+        })
+      : null;
+
+    return {
+      output: separated.output,
+      metrics: finalMetrics,
+      diagnosticReport: diagSuccess,
+    };
   }
 
   async submitInterpretJob(params: {
@@ -747,6 +970,7 @@ export class AndyEngineClient {
     this.ownedJobs.set(jobId, {
       requestId: envelope.request_id,
       modelId: envelope.requested_model_id,
+      payload: envelope.payload,
       createdAt: Date.now(),
     });
     if (this.ownedJobs.size > 200) {
@@ -903,10 +1127,33 @@ export class AndyEngineClient {
     // 3. Validate external JobResultResponse contract
     const jobResultParsed = AndyJobResultResponseSchema.safeParse(resultRes.data);
     if (!jobResultParsed.success) {
+      const outerZodErrors = jobResultParsed.error.issues.map(
+        (iss) => `${iss.path.join(".") || "JobResultResponse"}: ${iss.message}`
+      );
+      const diag = this.diagnosticsEnabled
+        ? this.buildSanitizedDiagnosticReport({
+            source: "async-job",
+            requestId: owned.requestId,
+            jobId,
+            capabilityId: ANDY_CAPABILITY_ID,
+            modelId: owned.modelId,
+            deviceUsed: null,
+            durationMs: null,
+            payload: owned.payload,
+            rawOutput: resultRes.data,
+            metrics: null,
+            zodErrors: outerZodErrors,
+            validationPassed: false,
+            errorCode: "INVALID_JOB_RESULT_CONTRACT",
+            errorMessage: "Odpowiedź /api/v1/jobs/{job_id}/result nie spełnia kontraktu JobResultResponse.",
+          })
+        : null;
       throw new AndyEngineClientError(
         502,
         "INVALID_JOB_RESULT_CONTRACT",
-        "Odpowiedź /api/v1/jobs/{job_id}/result nie spełnia kontraktu JobResultResponse (brak job, result_available lub result)."
+        `Odpowiedź /api/v1/jobs/{job_id}/result nie spełnia kontraktu JobResultResponse (${outerZodErrors.join(" | ")}).`,
+        outerZodErrors,
+        diag
       );
     }
 
@@ -948,22 +1195,43 @@ export class AndyEngineClient {
 
     // 5. Require non-null result
     if (jobResult.result === null) {
+      const diag = this.diagnosticsEnabled
+        ? this.buildSanitizedDiagnosticReport({
+            source: "async-job",
+            requestId: owned.requestId,
+            jobId,
+            capabilityId: ANDY_CAPABILITY_ID,
+            modelId: owned.modelId,
+            deviceUsed: null,
+            durationMs: null,
+            payload: owned.payload,
+            rawOutput: null,
+            metrics: null,
+            zodErrors: ["result: wartość null mimo result_available=true"],
+            validationPassed: false,
+            errorCode: "EMPTY_JOB_RESULT",
+            errorMessage: "Engine zgłosił result_available=true, ale pole result ma wartość null.",
+          })
+        : null;
       throw new AndyEngineClientError(
         502,
         "EMPTY_JOB_RESULT",
-        "Engine zgłosił result_available=true, ale pole result ma wartość null."
+        "Engine zgłosił result_available=true, ale pole result ma wartość null.",
+        ["result: wartość null mimo result_available=true"],
+        diag
       );
     }
 
     // 6-7. Validate nested InferenceExecuteResponse (success, contract_version, request_id, job_id, capability_id, model_id)
-    const parsedOutput = this.validateAndParseEnvelopeOutput(
+    const validated = this.validateAndParseEnvelopeOutput(
       jobResult.result as Record<string, unknown>,
       {
         requestId: owned.requestId,
         jobId,
         modelId: owned.modelId,
       },
-      "async-job"
+      "async-job",
+      owned.payload
     );
 
     // 8. Mark inferenceConfirmed ONLY after complete validation success
@@ -976,7 +1244,9 @@ export class AndyEngineClient {
       status: "completed",
       modelId: jobResult.result.model_id,
       deviceUsed: jobResult.result.device_used ?? null,
-      output: parsedOutput,
+      output: validated.output,
+      metrics: validated.metrics,
+      diagnosticReport: validated.diagnosticReport,
     };
   }
 
@@ -1014,7 +1284,13 @@ export class AndyEngineClient {
     command: string;
     appContext: AndyInterpretAppContext;
     timeoutSeconds?: number;
-  }): Promise<{ ok: true; requestId: string; output: AndyInterpretOutput }> {
+  }): Promise<{
+    ok: true;
+    requestId: string;
+    output: AndyInterpretOutput;
+    metrics: AndyEngineOutputMetrics | null;
+    diagnosticReport: AndyDiagnosticReport | null;
+  }> {
     this.assertConfiguredToken();
     const envelope = this.buildInterpretEnvelope(
       params.command,
@@ -1032,20 +1308,23 @@ export class AndyEngineClient {
       throw this.mapHttpFailure(res.status, res.data, "inferencji synchronicznej");
     }
 
-    const output = this.validateAndParseEnvelopeOutput(
+    const validated = this.validateAndParseEnvelopeOutput(
       res.data,
       {
         requestId: envelope.request_id,
         modelId: envelope.requested_model_id,
       },
-      "sync-inference"
+      "sync-inference",
+      envelope.payload
     );
     this.inferenceConfirmed = true;
 
     return {
       ok: true,
       requestId: envelope.request_id,
-      output,
+      output: validated.output,
+      metrics: validated.metrics,
+      diagnosticReport: validated.diagnosticReport,
     };
   }
 }

@@ -12,6 +12,7 @@ const ConfigUpdateSchema = z
     token: z.string().trim().min(1).max(512).optional(),
     clearToken: z.boolean().optional(),
     modelId: z.string().trim().min(1).max(160).optional(),
+    diagnosticsEnabled: z.boolean().optional(),
   })
   .strict();
 
@@ -48,6 +49,45 @@ const AppContextInputSchema = z
           })
           .strict(),
         prohibited_in_v1: z.array(z.string()),
+        response_format: z
+          .object({
+            contract: z.literal("text.interpret_command"),
+            return_only_json: z.literal(true),
+            required_top_level_fields: z.array(z.string()),
+            action_item_shape: z
+              .object({
+                required_fields: z.array(z.string()),
+                forbidden_field_aliases: z.array(z.string()),
+              })
+              .strict(),
+            allowed_action_names: z.array(z.enum(["apply_adjustments", "undo", "redo"])),
+            executed_must_be: z.literal(false),
+            strict_note: z.string(),
+          })
+          .strict(),
+        examples: z.array(
+          z
+            .object({
+              command: z.string(),
+              response: z
+                .object({
+                  intent: z.string(),
+                  needs_clarification: z.literal(false),
+                  clarification_question: z.null(),
+                  proposed_actions: z.array(
+                    z
+                      .object({
+                        name: z.enum(["apply_adjustments", "undo", "redo"]),
+                        arguments: z.record(z.string(), z.unknown()),
+                      })
+                      .strict()
+                  ),
+                  executed: z.literal(false),
+                })
+                .strict(),
+            })
+            .strict()
+        ),
         rules: z.array(z.string()),
       })
       .strict(),
@@ -81,6 +121,10 @@ function sendAndyError(res: Response, err: unknown) {
       error: {
         code: err.code,
         message: err.message,
+        ...(err.zodErrors ? { zodErrors: err.zodErrors } : {}),
+        ...(err.diagnosticReport !== undefined
+          ? { diagnosticReport: err.diagnosticReport }
+          : {}),
       },
     });
   }
@@ -218,6 +262,14 @@ export function attachAndyEngineRoutes(
     } catch (err) {
       return sendAndyError(res, err);
     }
+  });
+
+  // 7. Retrieve last in-memory sanitized pre-Zod diagnostic report (only when diagnosticsEnabled=true)
+  app.get("/api/andy/diagnostic", ...guard, async (_req, res) => {
+    return res.json({
+      ok: true,
+      report: client.getLastDiagnosticReport(),
+    });
   });
 
   return client;

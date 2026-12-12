@@ -1,4 +1,6 @@
 import {
+  AndyDiagnosticReport,
+  AndyEngineOutputMetrics,
   AndyInterpretAppContext,
   AndyInterpretOutput,
   AndyServerJobPollResponse,
@@ -10,12 +12,22 @@ import { getDesktopMcpApi } from './mcpBridgeClient';
 export class AndyAssistantRequestError extends Error {
   readonly code: string;
   readonly httpStatus: number;
+  readonly zodErrors?: string[];
+  readonly diagnosticReport?: AndyDiagnosticReport | null;
 
-  constructor(httpStatus: number, code: string, message: string) {
+  constructor(
+    httpStatus: number,
+    code: string,
+    message: string,
+    zodErrors?: string[],
+    diagnosticReport?: AndyDiagnosticReport | null
+  ) {
     super(message);
     this.name = 'AndyAssistantRequestError';
     this.httpStatus = httpStatus;
     this.code = code;
+    this.zodErrors = zodErrors;
+    this.diagnosticReport = diagnosticReport;
   }
 }
 
@@ -101,7 +113,20 @@ export class AndyAssistantClient {
           : typeof parsed?.error === 'string'
             ? parsed.error
             : `Błąd komunikacji z lokalnym serwerem Lumina (HTTP ${resp.status}).`;
-      throw new AndyAssistantRequestError(resp.status, code, msg);
+      const zodErrors = Array.isArray(errObj?.zodErrors)
+        ? (errObj?.zodErrors as unknown[]).filter((x): x is string => typeof x === 'string')
+        : undefined;
+      const diagnosticReport =
+        errObj && 'diagnosticReport' in errObj
+          ? ((errObj.diagnosticReport as AndyDiagnosticReport | null) ?? null)
+          : undefined;
+      throw new AndyAssistantRequestError(
+        resp.status,
+        code,
+        msg,
+        zodErrors,
+        diagnosticReport
+      );
     }
 
     return (parsed ?? {}) as T;
@@ -117,6 +142,7 @@ export class AndyAssistantClient {
       token?: string;
       clearToken?: boolean;
       modelId?: string;
+      diagnosticsEnabled?: boolean;
     },
     signal?: AbortSignal
   ): Promise<AndyStatusResponse> {
@@ -178,13 +204,35 @@ export class AndyAssistantClient {
       timeoutSeconds?: number;
     },
     signal?: AbortSignal
-  ): Promise<{ ok: true; requestId: string; output: AndyInterpretOutput }> {
-    return this.uiFetch<{ ok: true; requestId: string; output: AndyInterpretOutput }>(
+  ): Promise<{
+    ok: true;
+    requestId: string;
+    output: AndyInterpretOutput;
+    metrics?: AndyEngineOutputMetrics | null;
+    diagnosticReport?: AndyDiagnosticReport | null;
+  }> {
+    return this.uiFetch<{
+      ok: true;
+      requestId: string;
+      output: AndyInterpretOutput;
+      metrics?: AndyEngineOutputMetrics | null;
+      diagnosticReport?: AndyDiagnosticReport | null;
+    }>(
       '/api/andy/test-sync',
       {
         method: 'POST',
         body: JSON.stringify(input),
       },
+      signal
+    );
+  }
+
+  async getLastDiagnosticReport(
+    signal?: AbortSignal
+  ): Promise<{ ok: true; report: AndyDiagnosticReport | null }> {
+    return this.uiFetch<{ ok: true; report: AndyDiagnosticReport | null }>(
+      '/api/andy/diagnostic',
+      { method: 'GET' },
       signal
     );
   }

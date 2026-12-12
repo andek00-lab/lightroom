@@ -146,7 +146,7 @@ interface MockJobRecord {
 }
 
 async function main() {
-  console.log("=== LUMINA-ANDY-01-FIX-02 Test Suite [MOCK ENGINE / PYDANTIC CONTRACT — NO LIVE GPU] ===");
+  console.log("=== LUMINA-ANDY-01-FIX-02 + FIX-03 Test Suite [MOCK ENGINE / PYDANTIC CONTRACT — NO LIVE GPU] ===");
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lumina-andy-fix-test-"));
   const discoveryPath = path.join(tmpDir, "mcp-bridge.json");
@@ -1180,6 +1180,247 @@ mcp_allowed = false
     onApprovalRequestedHook = null;
     assert.equal(lightroom.exposure, -0.4);
 
+    // === LUMINA-ANDY-01-FIX-03 TESTS (1..9) ===
+    // Verify diagnostics are OFF by default and GET /api/andy/diagnostic returns null
+    const defaultStatusForDiag = await (
+      await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })
+    ).json();
+    assert.equal(defaultStatusForDiag.diagnosticsEnabled, false, "Diagnostics must default to false");
+    const defaultDiagRes = await (
+      await fetch(`${luminaBaseUrl}/api/andy/diagnostic`, { headers: uiHeaders })
+    ).json();
+    assert.equal(defaultDiagRes.report, null, "Diagnostic report must be null when diagnostics are OFF");
+
+    // Verify app_context sent to Engine includes response_format and Examples A, B, C
+    const appCtxMeta = parsedCtx.semantic_instructions as Record<string, unknown>;
+    const respFormat = appCtxMeta.response_format as Record<string, unknown>;
+    assert.equal(respFormat.contract, "text.interpret_command");
+    assert.deepEqual(respFormat.allowed_action_names, ["apply_adjustments", "undo", "redo"]);
+    const examplesList = appCtxMeta.examples as Array<{ command: string; response: Record<string, unknown> }>;
+    assert.ok(Array.isArray(examplesList) && examplesList.length === 3);
+    assert.equal(examplesList[0].command, "Ustaw ekspozycję na 0.5 EV.");
+    assert.equal(examplesList[1].command, "Rozjaśnij cienie i ociepl zdjęcie.");
+    assert.equal(examplesList[2].command, "Cofnij ostatnią zmianę.");
+
+    // Enable optional session diagnostics (RAM-only)
+    const diagOnStatus = await (
+      await fetch(`${luminaBaseUrl}/api/andy/config`, {
+        method: "POST",
+        headers: uiHeaders,
+        body: JSON.stringify({ diagnosticsEnabled: true }),
+      })
+    ).json();
+    assert.equal(diagOnStatus.diagnosticsEnabled, true);
+
+    const runInvalidOutputExpect502 = async (
+      label: string,
+      command: string,
+      badOutput: unknown
+    ) => {
+      nextMockOutput = badOutput;
+      const start = await (
+        await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
+          method: "POST",
+          headers: uiHeaders,
+          body: JSON.stringify({ command, appContext: makeContext() }),
+        })
+      ).json();
+      await fetch(`${luminaBaseUrl}/api/andy/jobs/${start.jobId}`, { headers: uiHeaders });
+      const finalResp = await fetch(`${luminaBaseUrl}/api/andy/jobs/${start.jobId}`, {
+        headers: uiHeaders,
+      });
+      nextMockOutput = null;
+      assert.equal(finalResp.status, 502, `${label}: expected HTTP 502`);
+      const errBody = (await finalResp.json()) as {
+        error?: { code?: string; zodErrors?: string[]; diagnosticReport?: Record<string, unknown> };
+      };
+      assert.equal(errBody.error?.code, "INVALID_OUTPUT_SCHEMA", `${label}: expected INVALID_OUTPUT_SCHEMA`);
+      assert.ok(
+        Array.isArray(errBody.error?.zodErrors) && errBody.error!.zodErrors!.length >= 1,
+        `${label}: expected non-empty zodErrors`
+      );
+      return errBody.error!;
+    };
+
+    // Snapshot state BEFORE FIX-03 tests to verify Test 9 (zero mutation on rejected outputs)
+    const lrSnapshotBefore = JSON.stringify(lightroom);
+    const historyLenBefore = history.length;
+    const historyIdxBefore = historyIdx;
+    const revBefore = stateRevision;
+
+    // FIX-03 Test 1: Valid output with Engine technical metrics -> PASS, metrics separated
+    nextMockOutput = {
+      intent: "Ustawienie ekspozycji",
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [
+        {
+          name: "apply_adjustments",
+          arguments: { mode: "set", exposure: 0.5 },
+        },
+      ],
+      executed: false,
+      metrics: {
+        prompt_eval_count: 512,
+        eval_count: 64,
+        total_duration_ns: 4820000000,
+        load_duration_ns: 110000000,
+        eval_duration_ns: 3100000000,
+      },
+    };
+    const validMetricsJob = await (
+      await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
+        method: "POST",
+        headers: uiHeaders,
+        body: JSON.stringify({ command: "Ustaw ekspozycję na 0.5 EV.", appContext: makeContext() }),
+      })
+    ).json();
+    await fetch(`${luminaBaseUrl}/api/andy/jobs/${validMetricsJob.jobId}`, { headers: uiHeaders });
+    const validMetricsPoll = await (
+      await fetch(`${luminaBaseUrl}/api/andy/jobs/${validMetricsJob.jobId}`, { headers: uiHeaders })
+    ).json();
+    assert.equal(validMetricsPoll.status, "completed");
+    assert.equal("metrics" in validMetricsPoll.output, false, "metrics must be separated from output");
+    assert.equal(validMetricsPoll.metrics?.eval_count, 64);
+    assert.equal(validMetricsPoll.diagnosticReport?.validationPassed, true);
+    assert.equal(validMetricsPoll.diagnosticReport?.zodErrors?.length, 0);
+
+    // Sync endpoint also separates metrics cleanly
+    const validSyncMetrics = await (
+      await fetch(`${luminaBaseUrl}/api/andy/test-sync`, {
+        method: "POST",
+        headers: uiHeaders,
+        body: JSON.stringify({ command: "Ustaw ekspozycję na 0.5 EV.", appContext: makeContext() }),
+      })
+    ).json();
+    nextMockOutput = null;
+    assert.equal(validSyncMetrics.ok, true);
+    assert.equal("metrics" in validSyncMetrics.output, false);
+    assert.equal(validSyncMetrics.metrics?.prompt_eval_count, 512);
+
+    // FIX-03 Test 2: Unknown tool name -> FAIL
+    const errUnknownTool = await runInvalidOutputExpect502("UnknownToolName", "Test", {
+      intent: "Ekspozycja",
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [{ name: "set_exposure", arguments: { mode: "set", exposure: 0.5 } }],
+      executed: false,
+    });
+    assert.ok(errUnknownTool.zodErrors!.some((e) => e.includes("proposed_actions.0")));
+
+    // FIX-03 Test 3: Missing name -> FAIL
+    await runInvalidOutputExpect502("MissingName", "Test", {
+      intent: "Ekspozycja",
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [{ arguments: { mode: "set", exposure: 0.5 } }],
+      executed: false,
+    });
+
+    // FIX-03 Test 4: action instead of name -> FAIL
+    await runInvalidOutputExpect502("ActionInsteadOfName", "Test", {
+      intent: "Ekspozycja",
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [{ action: "apply_adjustments", arguments: { mode: "set", exposure: 0.5 } }],
+      executed: false,
+    });
+
+    // FIX-03 Test 5: Missing arguments -> FAIL
+    await runInvalidOutputExpect502("MissingArguments", "Test", {
+      intent: "Ekspozycja",
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [{ name: "apply_adjustments" }],
+      executed: false,
+    });
+
+    // FIX-03 Test 6: Unknown adjustment parameter -> FAIL
+    await runInvalidOutputExpect502("UnknownAdjustmentParam", "Test", {
+      intent: "Nieznany suwak",
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", unknown_slider: 10 } }],
+      executed: false,
+    });
+
+    // FIX-03 Test 7: Out-of-bounds value -> FAIL (both Engine output schema and compiler)
+    await runInvalidOutputExpect502("OutOfBoundsExposure", "Test", {
+      intent: "Poza zakresem",
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "set", exposure: 99 } }],
+      executed: false,
+    });
+
+    // FIX-03 Test 8: Diagnostic report completeness & secret/PII/file/image sanitization + RAM-only
+    await runInvalidOutputExpect502("SanitizationCheck", "Ustaw ekspozycję na 0.5 EV.", {
+      intent: "Test sanityzacji C:\\Users\\Andrzej\\Desktop\\Portret_Test.jpg",
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [
+        {
+          name: "bad_tool",
+          arguments: {
+            token: VALID_TOKEN,
+            preview: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+          },
+        },
+      ],
+      metrics: { eval_count: 19 },
+      executed: false,
+    });
+    const diagReportRes = await (
+      await fetch(`${luminaBaseUrl}/api/andy/diagnostic`, { headers: uiHeaders })
+    ).json();
+    const diagReport = diagReportRes.report as Record<string, unknown>;
+    assert.ok(diagReport, "Diagnostic report must be present when enabled");
+    assert.equal(typeof diagReport.request_id, "string");
+    assert.equal(typeof diagReport.job_id, "string");
+    assert.equal(diagReport.capability_id, ANDY_CAPABILITY_ID);
+    assert.equal(diagReport.model_id, ANDY_DEFAULT_MODEL_ID);
+    assert.equal(diagReport.device_used, "cuda:0");
+    assert.equal(typeof diagReport.duration_ms, "number");
+    const diagPayload = diagReport.payload as Record<string, unknown>;
+    assert.equal(diagPayload.command, "Ustaw ekspozycję na 0.5 EV.");
+    assert.equal(typeof diagPayload.app_context, "string");
+    assert.ok(Array.isArray(diagPayload.available_actions));
+    assert.ok("output" in diagReport);
+    assert.deepEqual(diagReport.metrics, { eval_count: 19 });
+    assert.ok(Array.isArray(diagReport.zodErrors) && (diagReport.zodErrors as string[]).length >= 1);
+
+    const diagSerialized = JSON.stringify(diagReport);
+    assert.equal(diagSerialized.includes(VALID_TOKEN), false, "Diagnostic report must never contain Bearer token");
+    assert.equal(diagSerialized.includes("Portret_Test.jpg"), false, "Diagnostic report must never contain photo filename");
+    assert.equal(diagSerialized.includes("Sesja Andy Test"), false, "Diagnostic report must never contain project name");
+    assert.equal(diagSerialized.includes("data:image/"), false, "Diagnostic report must never contain base64 image data");
+    assert.equal(diagSerialized.includes("Users\\Andrzej"), false, "Diagnostic report must scrub local file paths");
+
+    const diskAuthContent = fs.readFileSync(authPath, "utf8");
+    assert.equal(diskAuthContent.includes("diagnosticsEnabled"), false, "Diagnostics must never persist to disk");
+    assert.equal(diskAuthContent.includes("diagnosticReport"), false, "Diagnostic reports must never persist to disk");
+
+    // Toggling diagnostics OFF clears the in-memory report immediately
+    const diagOffStatus = await (
+      await fetch(`${luminaBaseUrl}/api/andy/config`, {
+        method: "POST",
+        headers: uiHeaders,
+        body: JSON.stringify({ diagnosticsEnabled: false }),
+      })
+    ).json();
+    assert.equal(diagOffStatus.diagnosticsEnabled, false);
+    const diagClearedRes = await (
+      await fetch(`${luminaBaseUrl}/api/andy/diagnostic`, { headers: uiHeaders })
+    ).json();
+    assert.equal(diagClearedRes.report, null);
+
+    // FIX-03 Test 9: Zero mutation of lightroom, history, or revision across all rejected responses
+    assert.equal(JSON.stringify(lightroom), lrSnapshotBefore, "Rejected outputs must NEVER mutate lightroom");
+    assert.equal(history.length, historyLenBefore, "Rejected outputs must NEVER add undo history");
+    assert.equal(historyIdx, historyIdxBefore, "Rejected outputs must NEVER move history index");
+    assert.equal(stateRevision, revBefore, "Rejected outputs must NEVER bump stateRevision");
+    console.log("[MOCK PASS] FIX-03 (1..9): separacja metrics, przykłady Qwen A/B/C, pełne błędy Zod, diagnostyka RAM bez sekretów/PII/plików, zero mutacji po odrzuceniu");
+
     // 16 & 20: Offline 503 + UI works
     await new Promise<void>((resolve) => mockEngineServer.close(() => resolve()));
     const offlineJob = await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
@@ -1196,7 +1437,7 @@ mcp_allowed = false
     assert.equal(mcpStatus.bridgeEnabled, false);
     assert.equal(MCP_TOOL_NAMES.length, 8);
     assert.ok(auditLog.length >= 4);
-    console.log("[MOCK PASS] Wszystkie scenariusze regresji (1..20) oraz 12/12 testów negatywnych FIX-08 ZALICZONE.");
+    console.log("[MOCK PASS] Wszystkie scenariusze regresji (1..20), 12/12 testów negatywnych FIX-08 oraz 9/9 testów FIX-03 ZALICZONE.");
   } finally {
     delete (globalThis as Record<string, unknown>).__luminaAndySecretBridge;
     await new Promise<void>((resolve) => luminaServer.close(() => resolve()));

@@ -1,4 +1,4 @@
-# LUMINA-ANDY-01-FIX-02 — Macierz scenariuszy testowych (20 regresji + 12 FIX-08 + 9 FIX-02)
+# LUMINA-ANDY-01-FIX-02 + FIX-03 — Macierz scenariuszy testowych (20 regresji + 12 FIX-08 + 9 FIX-02 + 9 FIX-03)
 
 Legenda statusów:
 - **IMPLEMENTED** — zaimplementowane w kodzie i zweryfikowane statycznie.
@@ -51,3 +51,12 @@ Legenda statusów:
 | F2-7 | Niezgodny `job_id` w zagnieżdżonym `result` -> `FAIL` (502 `JOB_ID_MISMATCH`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | F2-8 | Niezgodny `model_id` lub `capability_id` w zagnieżdżonym `result` -> `FAIL` (502 `MODEL_ID_MISMATCH` / `CAPABILITY_MISMATCH`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | F2-9 | Status `TIMED_OUT` z `GET /api/v1/jobs/{job_id}` -> obsłużony jako `timed_out` (`JOB_TIMED_OUT`) bez próby pobrania `/result` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F3-1 | Poprawna odpowiedź z metadanymi `output.metrics` -> `PASS`, separacja `metrics` bez `.passthrough()` i bez `z.any()` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F3-2 | Nieznana nazwa narzędzia (`name: "set_exposure"`) -> odrzucone (`502 INVALID_OUTPUT_SCHEMA`), pełna lista `zodErrors` | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F3-3 | Brak pola `name` w `proposed_actions[0]` -> odrzucone | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F3-4 | Pole `action` zamiast `name` w `proposed_actions[0]` -> odrzucone | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F3-5 | Brak obiektu `arguments` w `proposed_actions[0]` -> odrzucone | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F3-6 | Nieznany parametr korekcji (`unknown_slider`) -> odrzucone | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F3-7 | Wartość poza zakresem (`exposure: 99`) -> odrzucone | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F3-8 | Diagnostyka pre-Zod: domyślnie wyłączona (`false`), włączona tylko w RAM (brak zapisu na dysk), raport z 12 polami i wszystkimi `zodErrors` bez tokenów, nagłówków, PII, nazw plików/ścieżek i obrazów | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| F3-9 | Zero mutacji `lightroom`, historii Undo/Redo oraz `stateRevision` po odrzuceniu nieprawidłowej odpowiedzi | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |

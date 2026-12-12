@@ -128,6 +128,7 @@ import {
 } from './engine/mcpBridgeClient';
 import {
   AndyCompiledProposal,
+  AndyDiagnosticReport,
   AndyStatusResponse,
   AndyWorkflowPhase,
   buildAndyInterpretAppContext,
@@ -363,6 +364,10 @@ export default function App() {
   const [andyProposal, setAndyProposal] = useState<AndyCompiledProposal | null>(null);
   const [andyClarificationQuestion, setAndyClarificationQuestion] = useState<string | null>(null);
   const [andyDiagnosticMessage, setAndyDiagnosticMessage] = useState<string | null>(null);
+  const [andyDiagnosticsEnabled, setAndyDiagnosticsEnabled] = useState(false);
+  const [andyDiagnosticReport, setAndyDiagnosticReport] = useState<AndyDiagnosticReport | null>(
+    null
+  );
   const andyClientRef = useRef<AndyAssistantClient | null>(null);
   if (!andyClientRef.current) {
     andyClientRef.current = new AndyAssistantClient();
@@ -3686,6 +3691,10 @@ export default function App() {
     try {
       const st = await client.getStatus();
       setAndyStatus(st);
+      setAndyDiagnosticsEnabled(Boolean(st.diagnosticsEnabled));
+      if (!st.diagnosticsEnabled) {
+        setAndyDiagnosticReport(null);
+      }
       setAndyDiagnosticMessage(null);
       const curPhase = andyPhaseRef.current;
       if (
@@ -3730,6 +3739,10 @@ export default function App() {
       try {
         const st = await client.updateConfig(input);
         setAndyStatus(st);
+        setAndyDiagnosticsEnabled(Boolean(st.diagnosticsEnabled));
+        if (!st.diagnosticsEnabled) {
+          setAndyDiagnosticReport(null);
+        }
         setAndyDiagnosticMessage(null);
         const curPhase = andyPhaseRef.current;
         if (
@@ -3756,6 +3769,34 @@ export default function App() {
         showToast(msg, 'error');
       } finally {
         setAndyStatusLoading(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleToggleAndyDiagnostics = useCallback(
+    async (enabled: boolean) => {
+      const client = andyClientRef.current;
+      if (!client) return;
+      try {
+        const st = await client.updateConfig({ diagnosticsEnabled: enabled });
+        setAndyStatus(st);
+        const active = Boolean(st.diagnosticsEnabled);
+        setAndyDiagnosticsEnabled(active);
+        if (!active) {
+          setAndyDiagnosticReport(null);
+        } else {
+          const diag = await client.getLastDiagnosticReport().catch(() => null);
+          if (diag?.ok) {
+            setAndyDiagnosticReport(diag.report ?? null);
+          }
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Nie udało się zmienić ustawienia diagnostyki Andy AI.';
+        showToast(msg, 'error');
       }
     },
     [showToast]
@@ -3950,6 +3991,10 @@ export default function App() {
           );
         }
 
+        if (finalPoll.diagnosticReport !== undefined) {
+          setAndyDiagnosticReport(finalPoll.diagnosticReport ?? null);
+        }
+
         setAndyActiveJobId(null);
         andyActiveJobIdRef.current = null;
         setAndyQueuePosition(null);
@@ -4053,7 +4098,20 @@ export default function App() {
           err instanceof Error
             ? err.message
             : 'Nie udało się wykonać polecenia przez Andy AI Engine.';
-        setAndyDiagnosticMessage(msg);
+        if (err instanceof AndyAssistantRequestError) {
+          if (err.diagnosticReport !== undefined) {
+            setAndyDiagnosticReport(err.diagnosticReport ?? null);
+          }
+          const zodDetails =
+            err.zodErrors && err.zodErrors.length > 0
+              ? `\nBłędy walidacji Zod (${err.zodErrors.length}):\n${err.zodErrors
+                  .map((zErr, idx) => `${idx + 1}. ${zErr}`)
+                  .join('\n')}`
+              : '';
+          setAndyDiagnosticMessage(`${msg}${zodDetails}`);
+        } else {
+          setAndyDiagnosticMessage(msg);
+        }
         if (
           err instanceof AndyAssistantRequestError &&
           (err.code === 'ENGINE_UNAVAILABLE' ||
@@ -4090,6 +4148,9 @@ export default function App() {
         appContext,
         timeoutSeconds: 30,
       });
+      if (res.diagnosticReport !== undefined) {
+        setAndyDiagnosticReport(res.diagnosticReport ?? null);
+      }
       setAndyStatus((prev) => (prev ? { ...prev, inferenceConfirmed: true } : prev));
       setAndyDiagnosticMessage(
         `Test synchroniczny OK (request_id: ${res.requestId}). Intencja: „${res.output.intent}”, propozycji: ${res.output.proposed_actions.length} (zdjęcie niezmodyfikowane).`
@@ -4100,7 +4161,20 @@ export default function App() {
         err instanceof Error
           ? err.message
           : 'Test diagnostyczny /api/v1/inference nie powiódł się.';
-      setAndyDiagnosticMessage(msg);
+      if (err instanceof AndyAssistantRequestError) {
+        if (err.diagnosticReport !== undefined) {
+          setAndyDiagnosticReport(err.diagnosticReport ?? null);
+        }
+        const zodDetails =
+          err.zodErrors && err.zodErrors.length > 0
+            ? `\nBłędy walidacji Zod (${err.zodErrors.length}):\n${err.zodErrors
+                .map((zErr, idx) => `${idx + 1}. ${zErr}`)
+                .join('\n')}`
+            : '';
+        setAndyDiagnosticMessage(`${msg}${zodDetails}`);
+      } else {
+        setAndyDiagnosticMessage(msg);
+      }
       showToast(msg, 'error');
     } finally {
       setAndyStatusLoading(false);
@@ -4409,11 +4483,14 @@ export default function App() {
             proposal: andyProposal,
             clarificationQuestion: andyClarificationQuestion,
             diagnosticMessage: andyDiagnosticMessage,
+            diagnosticsEnabled: andyDiagnosticsEnabled,
+            diagnosticReport: andyDiagnosticReport,
             activeProjectName: activePhoto?.name ?? 'Projekt Lumina',
             hasActivePhoto: Boolean(activePhoto),
             onChangeCommandText: setAndyCommandText,
             onRefreshStatus: handleRefreshAndyStatus,
             onSaveConfig: handleSaveAndyConfig,
+            onToggleDiagnostics: handleToggleAndyDiagnostics,
             onInterpret: handleInterpretAndy,
             onCancel: handleCancelAndy,
             onApproveProposal: handleApproveAndyProposal,

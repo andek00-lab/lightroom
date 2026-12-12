@@ -85,6 +85,13 @@ export const AndyProposedActionSchema = z.discriminatedUnion('name', [
 
 export type AndyProposedAction = z.infer<typeof AndyProposedActionSchema>;
 
+export const AndyEngineOutputMetricsSchema = z.record(
+  z.string().min(1).max(80),
+  z.union([z.number().finite(), z.string().max(300), z.boolean(), z.null()])
+);
+
+export type AndyEngineOutputMetrics = z.infer<typeof AndyEngineOutputMetricsSchema>;
+
 export const AndyInterpretOutputSchema = z
   .object({
     intent: z.string().trim().min(1).max(500),
@@ -95,13 +102,60 @@ export const AndyInterpretOutputSchema = z
   })
   .strict();
 
+export const AndyEngineInterpretOutputWithMetricsSchema = AndyInterpretOutputSchema
+  .extend({
+    metrics: AndyEngineOutputMetricsSchema.optional(),
+  })
+  .strict();
+
 export type AndyInterpretOutput = z.infer<typeof AndyInterpretOutputSchema>;
+
+export function separateAndyOutputAndMetrics(rawOutput: unknown):
+  | {
+      ok: true;
+      output: AndyInterpretOutput;
+      metrics: AndyEngineOutputMetrics | null;
+    }
+  | {
+      ok: false;
+      zodErrors: string[];
+      metrics: AndyEngineOutputMetrics | null;
+    } {
+  const rawMetricsCandidate =
+    rawOutput && typeof rawOutput === 'object' && !Array.isArray(rawOutput)
+      ? (rawOutput as Record<string, unknown>).metrics
+      : undefined;
+  const parsedMetricsOnly = AndyEngineOutputMetricsSchema.safeParse(rawMetricsCandidate);
+  const extractedMetrics = parsedMetricsOnly.success ? parsedMetricsOnly.data : null;
+
+  const parsed = AndyEngineInterpretOutputWithMetricsSchema.safeParse(rawOutput);
+  if (!parsed.success) {
+    const zodErrors = parsed.error.issues.map((iss) => {
+      const pathStr = iss.path.length > 0 ? iss.path.join('.') : 'output';
+      return `${pathStr}: ${iss.message}`;
+    });
+    return {
+      ok: false,
+      zodErrors: zodErrors.length > 0 ? zodErrors : ['output: Nieznany błąd walidacji schematu.'],
+      metrics: extractedMetrics,
+    };
+  }
+
+  const { metrics, ...proposalOnly } = parsed.data;
+  // Double-check separated operation proposal against strict AndyInterpretOutputSchema
+  const cleanProposal = AndyInterpretOutputSchema.parse(proposalOnly);
+  return {
+    ok: true,
+    output: cleanProposal,
+    metrics: metrics ?? null,
+  };
+}
 
 export const AndyAvailableActionsSchema = [
   {
     name: 'apply_adjustments' as const,
     description:
-      'Modyfikuje parametry wywoływania zdjęcia (bez resetu całego zestawu). Użyj mode="set" do ustawienia wartości docelowej lub mode="delta" do zmiany względnej.',
+      'Modyfikuje parametry suwaków zdjęcia. W proposed_actions pole name MUSI mieć dosłownie wartość "apply_adjustments", a parametry korekcji muszą znajdować się w obiekcie arguments (z mode="set" lub mode="delta", bez pola reset).',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -126,15 +180,31 @@ export const AndyAvailableActionsSchema = [
   },
   {
     name: 'undo' as const,
-    description: 'Cofa ostatnią operację w historii projektu.',
+    description:
+      'Cofa ostatnią operację w historii projektu. W proposed_actions użyj dosłownie {"name": "undo", "arguments": {}}. ',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
   },
   {
     name: 'redo' as const,
-    description: 'Ponawia ostatnio cofniętą operację w historii projektu.',
+    description:
+      'Ponawia ostatnio cofniętą operację w historii projektu. W proposed_actions użyj dosłownie {"name": "redo", "arguments": {}}. ',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
   },
 ];
+
+export interface AndyPromptExample {
+  command: string;
+  response: {
+    intent: string;
+    needs_clarification: false;
+    clarification_question: null;
+    proposed_actions: Array<{
+      name: 'apply_adjustments' | 'undo' | 'redo';
+      arguments: Record<string, unknown>;
+    }>;
+    executed: false;
+  };
+}
 
 export interface AndyInterpretAppContext {
   current_adjustments: Record<NumericAdjustmentKey, number> & {
@@ -159,6 +229,19 @@ export interface AndyInterpretAppContext {
       verified_in: string;
     };
     prohibited_in_v1: string[];
+    response_format: {
+      contract: 'text.interpret_command';
+      return_only_json: true;
+      required_top_level_fields: string[];
+      action_item_shape: {
+        required_fields: string[];
+        forbidden_field_aliases: string[];
+      };
+      allowed_action_names: Array<'apply_adjustments' | 'undo' | 'redo'>;
+      executed_must_be: false;
+      strict_note: string;
+    };
+    examples: AndyPromptExample[];
     rules: string[];
   };
 }
@@ -214,7 +297,84 @@ export function buildAndyInterpretAppContext(params: {
         verified_in: 'src/engine/imageProcessing.ts:904-913',
       },
       prohibited_in_v1: ['reset'],
+      response_format: {
+        contract: 'text.interpret_command',
+        return_only_json: true,
+        required_top_level_fields: [
+          'intent',
+          'needs_clarification',
+          'clarification_question',
+          'proposed_actions',
+          'executed',
+        ],
+        action_item_shape: {
+          required_fields: ['name', 'arguments'],
+          forbidden_field_aliases: ['action', 'tool', 'parameters', 'args'],
+        },
+        allowed_action_names: ['apply_adjustments', 'undo', 'redo'],
+        executed_must_be: false,
+        strict_note:
+          'Zwróć wyłącznie poprawny JSON kontraktu text.interpret_command (nie myl ze strukturą text.tool_call). Każdy element proposed_actions MUSI zawierać dokładnie pola "name" i "arguments". Pole "name" MUSI być wyłącznie jednym z: "apply_adjustments", "undo", "redo" — NIGDY nie wpisuj nazwy suwaka (np. "exposure", "shadows") jako "name", ani nie używaj pola "action" zamiast "name".',
+      },
+      examples: [
+        {
+          command: 'Ustaw ekspozycję na 0.5 EV.',
+          response: {
+            intent: 'Ustawienie ekspozycji',
+            needs_clarification: false,
+            clarification_question: null,
+            proposed_actions: [
+              {
+                name: 'apply_adjustments',
+                arguments: {
+                  mode: 'set',
+                  exposure: 0.5,
+                },
+              },
+            ],
+            executed: false,
+          },
+        },
+        {
+          command: 'Rozjaśnij cienie i ociepl zdjęcie.',
+          response: {
+            intent: 'Korekcja cieni i temperatury',
+            needs_clarification: false,
+            clarification_question: null,
+            proposed_actions: [
+              {
+                name: 'apply_adjustments',
+                arguments: {
+                  mode: 'delta',
+                  shadows: 20,
+                  temperature: 8,
+                },
+              },
+            ],
+            executed: false,
+          },
+        },
+        {
+          command: 'Cofnij ostatnią zmianę.',
+          response: {
+            intent: 'Cofnięcie operacji',
+            needs_clarification: false,
+            clarification_question: null,
+            proposed_actions: [
+              {
+                name: 'undo',
+                arguments: {},
+              },
+            ],
+            executed: false,
+          },
+        },
+      ],
       rules: [
+        'Zwracaj wyłącznie wymagany JSON bez komentarzy i markdown.',
+        'Każdy obiekt w proposed_actions musi mieć dokładnie "name" ("apply_adjustments" | "undo" | "redo") oraz "arguments".',
+        'Dla korekcji suwaków zawsze używaj name="apply_adjustments" oraz umieszczaj parametry w obiekcie arguments (z mode="set" albo mode="delta").',
+        'Dla cofania/ponawiania używaj name="undo" lub name="redo" oraz pustego obiektu arguments={}.',
         'Nie mieszaj undo/redo z apply_adjustments w jednej odpowiedzi; ustaw needs_clarification=true i poproś o wybór jednej operacji.',
         'Jeśli polecenie jest niejednoznaczne lub brakuje wartości dla trybu set, ustaw needs_clarification=true i zadaj pytanie po polsku.',
         'Zawsze zwracaj executed=false.',
@@ -754,6 +914,28 @@ export type AndyWorkflowPhase =
 
 export type AndyTokenStorageMode = 'safeStorage' | 'env' | 'memory-only' | 'none';
 
+export interface AndyDiagnosticReport {
+  capturedAt: string;
+  source: 'async-job' | 'sync-inference';
+  request_id: string;
+  job_id: string | null;
+  capability_id: string;
+  model_id: string | null;
+  device_used: string | null;
+  duration_ms: number | null;
+  payload: {
+    command: string;
+    app_context: string;
+    available_actions: unknown;
+  };
+  output: unknown;
+  metrics: AndyEngineOutputMetrics | null;
+  zodErrors: string[];
+  validationPassed: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
 export interface AndyStatusResponse {
   engineUrl: string;
   clientApp: typeof ANDY_CLIENT_APP;
@@ -763,6 +945,7 @@ export interface AndyStatusResponse {
   tokenConfigured: boolean;
   storageMode: AndyTokenStorageMode;
   safeStorageAvailable: boolean;
+  diagnosticsEnabled: boolean;
   connectionState: AndyUiConnectionState;
   engineVersion: string | null;
   healthOk: boolean;
@@ -797,6 +980,8 @@ export interface AndyServerJobPollResponse {
   modelId?: string;
   deviceUsed?: string | null;
   output?: AndyInterpretOutput;
+  metrics?: AndyEngineOutputMetrics | null;
+  diagnosticReport?: AndyDiagnosticReport | null;
   errorCode?: string;
   errorMessage?: string;
 }

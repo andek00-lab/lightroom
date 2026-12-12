@@ -5,6 +5,8 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
+  FileText,
   KeyRound,
   Loader2,
   Play,
@@ -19,6 +21,7 @@ import {
   ANDY_DEFAULT_ENGINE_URL,
   ANDY_DEFAULT_MODEL_ID,
   AndyCompiledProposal,
+  AndyDiagnosticReport,
   AndyStatusResponse,
   AndyWorkflowPhase,
 } from '../shared/andyEngineContract';
@@ -33,6 +36,8 @@ export interface AndyAssistantPanelProps {
   proposal: AndyCompiledProposal | null;
   clarificationQuestion: string | null;
   diagnosticMessage: string | null;
+  diagnosticsEnabled: boolean;
+  diagnosticReport: AndyDiagnosticReport | null;
   activeProjectName: string;
   hasActivePhoto: boolean;
   onChangeCommandText: (value: string) => void;
@@ -43,6 +48,7 @@ export interface AndyAssistantPanelProps {
     clearToken?: boolean;
     modelId?: string;
   }) => Promise<void>;
+  onToggleDiagnostics: (enabled: boolean) => Promise<void>;
   onInterpret: (commandOverride?: string) => void;
   onCancel: () => void;
   onApproveProposal: () => void;
@@ -154,11 +160,14 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
   proposal,
   clarificationQuestion,
   diagnosticMessage,
+  diagnosticsEnabled,
+  diagnosticReport,
   activeProjectName,
   hasActivePhoto,
   onChangeCommandText,
   onRefreshStatus,
   onSaveConfig,
+  onToggleDiagnostics,
   onInterpret,
   onCancel,
   onApproveProposal,
@@ -166,6 +175,9 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
   onRunSyncDiagnostic,
 }) => {
   const [configOpen, setConfigOpen] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [copiedDiag, setCopiedDiag] = useState(false);
   const [urlInput, setUrlInput] = useState(status?.engineUrl || ANDY_DEFAULT_ENGINE_URL);
   const [tokenInput, setTokenInput] = useState('');
   const [modelInput, setModelInput] = useState(status?.modelId || ANDY_DEFAULT_MODEL_ID);
@@ -302,7 +314,7 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
         </div>
 
         {(diagnosticMessage || status?.diagnosticMessage) && (
-          <div className="p-2 rounded bg-[#0E1016] border border-[#222533] text-[10px] text-[#CBD5E1] leading-relaxed">
+          <div className="p-2 rounded bg-[#0E1016] border border-[#222533] text-[10px] text-[#CBD5E1] leading-relaxed whitespace-pre-wrap break-words">
             {diagnosticMessage || status?.diagnosticMessage}
           </div>
         )}
@@ -634,6 +646,197 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
           )}
         </div>
       )}
+
+      {/* Optional Pre-Zod Diagnostics Section (Default OFF, Memory-only, Never Persisted) */}
+      <div className="rounded-lg bg-[#131317] border border-[#282832] overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setDiagOpen((v) => !v)}
+          className="w-full px-3 py-2 flex items-center justify-between text-[11px] font-medium text-[#D4D4D8] hover:text-white hover:bg-[#191920] cursor-pointer"
+        >
+          <span className="flex items-center gap-1.5">
+            <FileText className="w-3.5 h-3.5 text-[#38BDF8]" />
+            <span>Diagnostyka Andy AI</span>
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span
+              className={`text-[9.5px] font-mono-num ${
+                diagnosticsEnabled ? 'text-[#4ADE80]' : 'text-[#71717A]'
+              }`}
+            >
+              {diagnosticsEnabled ? 'Aktywna (RAM)' : 'Wyłączona'}
+            </span>
+            {diagOpen ? (
+              <ChevronUp className="w-3.5 h-3.5 text-[#71717A]" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-[#71717A]" />
+            )}
+          </span>
+        </button>
+
+        {diagOpen && (
+          <div className="p-3 pt-2 border-t border-[#22222B] space-y-2.5">
+            <label className="flex items-start gap-2 text-[10.5px] text-[#D4D4D8] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={diagnosticsEnabled}
+                disabled={diagBusy}
+                onChange={async (e) => {
+                  const next = e.target.checked;
+                  setDiagBusy(true);
+                  try {
+                    await onToggleDiagnostics(next);
+                  } finally {
+                    setDiagBusy(false);
+                  }
+                }}
+                className="mt-0.5 accent-[#38BDF8]"
+              />
+              <span>
+                Zbieraj diagnostykę żądania i surowej odpowiedzi Engine przed walidacją Zod (tylko w pamięci sesji, bez zapisu na dysk, bez tokenów i danych osobowych).
+              </span>
+            </label>
+
+            {!diagnosticsEnabled ? (
+              <p className="text-[10px] text-[#71717A]">
+                Diagnostyka jest domyślnie wyłączona. Włącz opcję powyżej, a następnie uruchom polecenie lub test synchroniczny, aby obejrzeć i skopiować raport.
+              </p>
+            ) : !diagnosticReport ? (
+              <p className="text-[10px] text-[#93C5FD]">
+                Diagnostyka włączona (tylko pamięć RAM). Wyślij polecenie albo uruchom test diagnostyczny, aby przechwycić następny raport Engine.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-x-2 gap-y-1 p-2 rounded bg-[#0E0E12] border border-[#24242E] text-[10px]">
+                  <span className="text-[#8E8E98]">request_id:</span>
+                  <span className="text-right font-mono-num text-[#E4E4E7] break-all">
+                    {diagnosticReport.request_id}
+                  </span>
+
+                  <span className="text-[#8E8E98]">job_id:</span>
+                  <span className="text-right font-mono-num text-[#E4E4E7] break-all">
+                    {diagnosticReport.job_id ?? '—'}
+                  </span>
+
+                  <span className="text-[#8E8E98]">capability_id:</span>
+                  <span className="text-right font-mono-num text-[#7DD3FC]">
+                    {diagnosticReport.capability_id}
+                  </span>
+
+                  <span className="text-[#8E8E98]">model_id:</span>
+                  <span className="text-right font-mono-num text-[#E4E4E7] break-all">
+                    {diagnosticReport.model_id ?? '—'}
+                  </span>
+
+                  <span className="text-[#8E8E98]">device_used:</span>
+                  <span className="text-right font-mono-num text-[#E4E4E7]">
+                    {diagnosticReport.device_used ?? '—'}
+                  </span>
+
+                  <span className="text-[#8E8E98]">duration_ms:</span>
+                  <span className="text-right font-mono-num text-[#E4E4E7]">
+                    {diagnosticReport.duration_ms !== null ? `${diagnosticReport.duration_ms} ms` : '—'}
+                  </span>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-[#CBD5E1]">
+                    payload.command:
+                  </div>
+                  <pre className="p-2 rounded bg-[#0E0E12] border border-[#24242E] text-[9.5px] font-mono-num text-[#E4E4E7] whitespace-pre-wrap break-words max-h-24 overflow-y-auto">
+                    {diagnosticReport.payload.command}
+                  </pre>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-[#CBD5E1]">
+                    Wszystkie błędy walidacji Zod ({diagnosticReport.zodErrors.length}):
+                  </div>
+                  {diagnosticReport.zodErrors.length === 0 ? (
+                    <div className="p-2 rounded bg-[#052E16]/40 border border-[#166534] text-[10px] text-[#4ADE80]">
+                      Walidacja Zod zakończona sukcesem (0 błędów).
+                    </div>
+                  ) : (
+                    <ul className="p-2 rounded bg-[#2B1418]/70 border border-[#7F1D1D] text-[9.5px] font-mono-num text-[#FECACA] space-y-1 max-h-32 overflow-y-auto">
+                      {diagnosticReport.zodErrors.map((zErr, i) => (
+                        <li key={`${i}-${zErr}`} className="break-words">
+                          {i + 1}. {zErr}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-[#CBD5E1]">
+                    Surowe output (przed Zod):
+                  </div>
+                  <pre className="p-2 rounded bg-[#0E0E12] border border-[#24242E] text-[9.5px] font-mono-num text-[#FDE68A] whitespace-pre-wrap break-words max-h-36 overflow-y-auto">
+                    {JSON.stringify(diagnosticReport.output, null, 2)}
+                  </pre>
+                </div>
+
+                {diagnosticReport.metrics && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-semibold text-[#CBD5E1]">
+                      Metadane techniczne Engine (metrics):
+                    </div>
+                    <pre className="p-2 rounded bg-[#0E0E12] border border-[#24242E] text-[9.5px] font-mono-num text-[#93C5FD] whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
+                      {JSON.stringify(diagnosticReport.metrics, null, 2)}
+                    </pre>
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-[#CBD5E1]">
+                    payload.available_actions:
+                  </div>
+                  <pre className="p-2 rounded bg-[#0E0E12] border border-[#24242E] text-[9.5px] font-mono-num text-[#A1A1AA] whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
+                    {JSON.stringify(diagnosticReport.payload.available_actions, null, 2)}
+                  </pre>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-[#CBD5E1]">
+                    payload.app_context:
+                  </div>
+                  <pre className="p-2 rounded bg-[#0E0E12] border border-[#24242E] text-[9.5px] font-mono-num text-[#A1A1AA] whitespace-pre-wrap break-words max-h-32 overflow-y-auto">
+                    {diagnosticReport.payload.app_context}
+                  </pre>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(
+                        JSON.stringify(diagnosticReport, null, 2)
+                      );
+                      setCopiedDiag(true);
+                      window.setTimeout(() => setCopiedDiag(false), 2500);
+                    } catch {
+                      setCopiedDiag(false);
+                    }
+                  }}
+                  className="w-full py-1.5 px-2.5 rounded bg-[#181C26] hover:bg-[#202736] border border-[#2D384F] text-[10.5px] font-medium text-[#93C5FD] flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {copiedDiag ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-[#4ADE80]" />
+                      <span className="text-[#4ADE80]">Skopiowano raport diagnostyczny</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Kopiuj raport diagnostyczny Andy AI</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Offline / Isolation reassurance */}
       <p className="text-[10px] leading-relaxed text-[#71717A]">
