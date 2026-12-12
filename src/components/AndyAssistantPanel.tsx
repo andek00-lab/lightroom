@@ -58,11 +58,12 @@ export interface AndyAssistantPanelProps {
 }
 
 const EXAMPLE_COMMANDS = [
-  'Rozjaśnij cienie',
   'Ociepl zdjęcie',
-  'Ustaw ekspozycję na 0,5 EV',
-  'Zwiększ ekspozycję o 0,3 EV',
-  'Dodaj lekką ciemną winietę -25',
+  'Lekko rozjaśnij zdjęcie',
+  'Usuń głębokie cienie',
+  'Popraw zdjęcie',
+  'Dodaj delikatną winietę',
+  'Ustaw ekspozycję na -0,5 EV',
 ];
 
 function getPhaseBadge(
@@ -477,9 +478,12 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
           value={commandText}
           onChange={(e) => onChangeCommandText(e.target.value)}
           disabled={isInferring || isWaitingApproval}
-          placeholder="Np. Rozjaśnij cienie i lekko ociepl zdjęcie albo Ustaw ekspozycję na 0,5 EV"
+          placeholder="Opisz efekt po polsku, np. Ociepl zdjęcie, Usuń głębokie cienie, Popraw zdjęcie albo Ustaw ekspozycję na -0,5 EV"
           className="w-full px-2.5 py-2 rounded-md bg-[#0E0E12] border border-[#2C2C36] text-[11.5px] text-white placeholder-[#52525B] focus:outline-none focus:border-[#3B82F6] resize-none disabled:opacity-60"
         />
+        <p className="text-[9.5px] text-[#71717A] leading-snug">
+          Andy dobiera parametry na podstawie histogramu, ekspozycji i ustawień edytora (bez wysyłania zdjęcia).
+        </p>
 
         <div className="flex flex-wrap gap-1">
           {EXAMPLE_COMMANDS.map((example) => (

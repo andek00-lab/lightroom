@@ -29,7 +29,7 @@
 
 ## 2. Koperta żądania (`AndyEngineInferenceRequestEnvelope`)
 
-Pole `payload.app_context` jest obowiązkowo przekazywane jako **zserializowany ciąg znaków JSON (`string`)** zgodny z `OllamaAdapter`, i nie zawiera nazw projektów, identyfikatorów projektów ani nazw plików zdjęć.
+Pole `payload.app_context` jest obowiązkowo przekazywane jako **zserializowany ciąg znaków JSON (`string`)** zgodny z `OllamaAdapter`, i nie zawiera nazw projektów, identyfikatorów projektów, nazw plików zdjęć ani bajtów obrazu.
 
 ```json
 {
@@ -40,8 +40,8 @@ Pole `payload.app_context` jest obowiązkowo przekazywane jako **zserializowany 
   "requested_model_id": "qwen3.5-9b-heretic",
   "timeout_seconds": 45,
   "payload": {
-    "command": "Rozjaśnij cienie i lekko ociepl zdjęcie",
-    "app_context": "{\"current_adjustments\":{\"exposure\":0,\"shadows\":0,\"vignette\":0,\"blackAndWhite\":false},\"adjustment_bounds\":{\"exposure\":{\"min\":-5,\"max\":5,\"step\":0.05,\"label\":\"Ekspozycja (EV)\"}},\"history\":{\"can_undo\":false,\"can_redo\":false,\"history_index\":0,\"history_length\":1},\"semantic_instructions\":{\"language\":\"pl\",\"vignette_direction\":{\"negative\":\"Wartość ujemna (-100..-1) przyciemnia narożniki i brzegi kadru.\",\"positive\":\"Wartość dodatnia (1..100) rozjaśnia narożniki i brzegi kadru.\",\"verified_in\":\"src/engine/imageProcessing.ts:904-913\"},\"prohibited_in_v1\":[\"reset\"]}}",
+    "command": "Ociepl zdjęcie",
+    "app_context": "{\"current_adjustments\":{\"exposure\":0,\"shadows\":0,\"vignette\":0,\"blackAndWhite\":false},\"photography_context\":{\"analysis_scope\":\"histogram_and_metadata_only\",\"image_attached\":false,\"histogram_summary\":{\"available\":true,\"avg_brightness_pct\":33.2,\"shadow_clipping_pct\":4.1,\"highlight_clipping_pct\":0.0,\"dark_pixels_pct\":61.5,\"midtone_pixels_pct\":31.0,\"bright_pixels_pct\":7.5,\"tonal_balance\":\"underexposed\",\"color_balance_hint\":\"cool_cast\"},\"composition\":{\"width\":1600,\"height\":1066,\"orientation\":\"landscape\",\"template_id\":\"original\",\"has_background_cutout\":false,\"layer_count\":1,\"studio_lights_count\":0,\"adjustment_masks_count\":0},\"face_detection\":{\"detected\":false,\"face_count\":0,\"primary_face_coverage_pct\":null,\"retouch_enabled\":false}},\"adjustment_bounds\":{\"exposure\":{\"min\":-5,\"max\":5,\"step\":0.05,\"label\":\"Ekspozycja (EV)\"}},\"history\":{\"can_undo\":false,\"can_redo\":false,\"history_index\":0,\"history_length\":1},\"semantic_instructions\":{\"language\":\"pl\",\"assistant_role\":\"autonomous_photography_assistant\",\"v1_executable_tools\":[\"apply_adjustments\",\"undo\",\"redo\"]}}",
     "available_actions": [
       { "name": "apply_adjustments", "parameters": { "...": "bez pola reset" } },
       { "name": "undo", "parameters": { "type": "object", "additionalProperties": false, "properties": {} } },
@@ -52,12 +52,18 @@ Pole `payload.app_context` jest obowiązkowo przekazywane jako **zserializowany 
 }
 ```
 
-> **Parametry generacji (Zadanie 4 / FIX-03)**: `payload.think: false` jest zachowane. Dodatkowe pola generacji (np. `temperature`, `max_tokens`/`num_predict`) **nie zostały dodane w ciemno**, ponieważ źródła `AndyAIEngine/src/andy_engine/adapters/ollama/adapter.py` znajdują się w prywatnym repozytorium niedostępnym z kontenera, a przekazanie niezweryfikowanego pola do modelu Pydantic z `extra="forbid"` mogłoby wywołać błąd `422 extra_forbidden`. Włączenie jawnych parametrów generacji wymaga weryfikacji `adapter.py` na laptopie docelowym.
+> **Parametry generacji (Zadanie 4 / FIX-03)**: `payload.think: false` jest zachowane. Dodatkowe pola generacji (np. `temperature`, `max_tokens`/`num_predict`) **nie zostały dodane w ciemno**, ponieważ źródła `AndyAIEngine/src/andy_engine/adapters/ollama/adapter.py` znajdują się w prywatnym repozytorium niedostępnym z kontenera, a przekazanie niezweryfikowanego pola do modelu Pydantic z `extra="forbid"` mogłoby wywołać błąd `422 extra_forbidden`.
 
-### Rozszerzenie `semantic_instructions` (FIX-03)
-Obiekt `app_context.semantic_instructions` przekazuje ponadto:
-- `response_format`: definicję wymaganego kontraktu `text.interpret_command` (rozróżnienie od `text.tool_call`), dokładne wymagane pola elementu `proposed_actions` (`name` + `arguments`), listę dozwolonych nazw (`["apply_adjustments", "undo", "redo"]`) oraz zakaz wpisywania nazw suwaków jako `name` i używania aliasu `action`.
-- `examples`: 3 dokładne przykłady JSON (Przykład A: *„Ustaw ekspozycję na 0.5 EV.”*, Przykład B: *„Rozjaśnij cienie i ociepl zdjęcie.”*, Przykład C: *„Cofnij ostatnią zmianę.”*).
+### Rozszerzenie `app_context` dla trybu autonomicznego asystenta (`LUMINA-ANDY-02`)
+- `photography_context` (`analysis_scope: "histogram_and_metadata_only"`, `image_attached: false`):
+  - `histogram_summary`: średnia jasność `%`, clipping cieni/świateł `%`, rozkład tonów ciemnych/średnich/jasnych `%`, klasyfikacja `tonal_balance` (`underexposed` | `balanced` | `overexposed` | `high_contrast` | `low_contrast` | `unknown`) oraz `color_balance_hint` (`neutral` | `warm_cast` | `cool_cast` | `unknown`) wyliczane bezpośrednio z 64-kubełkowego histogramu (`computeHistogram()`).
+  - `composition`: wymiary płótna, orientacja (`portrait` | `landscape` | `square`), `template_id`, `has_background_cutout`, `layer_count`, `studio_lights_count`, `adjustment_masks_count`.
+  - `face_detection`: `detected`, `face_count`, `primary_face_coverage_pct`, `retouch_enabled`.
+- `semantic_instructions`:
+  - `assistant_role: "autonomous_photography_assistant"`, `v1_executable_tools: ["apply_adjustments", "undo", "redo"]`.
+  - `decision_policy`: zakaz pytania o liczby przy poleceniach opisowych (`qualitative_commands`), dokładność przy poleceniach liczbowych (`numeric_commands`), obsługa `undo`/`redo`, `needs_clarification=true` wyłącznie przy sprzeczności lub wyjściu poza v1 oraz `vision_honesty_rule` przy `image_attached=false`.
+  - `intensity_scale`: wytyczne dla określeń `subtle` (*lekko/delikatnie*), `moderate` (*standard*) oraz `strong` (*mocniej/wyraźnie*).
+  - `response_format` + `examples` (6 przykładów autonomicznych: *„Ociepl zdjęcie.”*, *„Usuń głębokie cienie.”*, *„Kolory są zbyt intensywne.”*, *„Dodaj delikatną winietę.”*, *„Ustaw ekspozycję na -0,5 EV.”*, *„Cofnij ostatnią zmianę.”*).
 
 ---
 

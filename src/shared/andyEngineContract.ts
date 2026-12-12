@@ -4,7 +4,15 @@ import {
   ApplyAdjustmentsInput,
   NumericAdjustmentKey,
 } from './mcpContract';
-import { LightroomSettings } from '../types/editor';
+import {
+  BackgroundSettings,
+  EditorLayer,
+  FaceLandmarks,
+  FaceRetouchSettings,
+  HistogramData,
+  LightroomSettings,
+} from '../types/editor';
+import { getAndyV1ExecutableToolNames } from './photographyToolRegistry';
 
 export const ANDY_DEFAULT_ENGINE_URL = 'http://127.0.0.1:8765';
 export const ANDY_CLIENT_APP = 'lumina' as const;
@@ -206,10 +214,196 @@ export interface AndyPromptExample {
   };
 }
 
+export type PhotographyAnalysisScope = 'histogram_and_metadata_only';
+
+export type PhotographyTonalBalance =
+  | 'underexposed'
+  | 'balanced'
+  | 'overexposed'
+  | 'high_contrast'
+  | 'low_contrast'
+  | 'unknown';
+
+export type PhotographyColorBalanceHint =
+  | 'neutral'
+  | 'warm_cast'
+  | 'cool_cast'
+  | 'unknown';
+
+export interface PhotographyContext {
+  analysis_scope: PhotographyAnalysisScope;
+  image_attached: false;
+  histogram_summary: {
+    available: boolean;
+    avg_brightness_pct: number;
+    shadow_clipping_pct: number;
+    highlight_clipping_pct: number;
+    dark_pixels_pct: number;
+    midtone_pixels_pct: number;
+    bright_pixels_pct: number;
+    tonal_balance: PhotographyTonalBalance;
+    color_balance_hint: PhotographyColorBalanceHint;
+  };
+  composition: {
+    width: number;
+    height: number;
+    orientation: 'portrait' | 'landscape' | 'square';
+    template_id: string;
+    has_background_cutout: boolean;
+    layer_count: number;
+    studio_lights_count: number;
+    adjustment_masks_count: number;
+  };
+  face_detection: {
+    detected: boolean;
+    face_count: number;
+    primary_face_coverage_pct: number | null;
+    retouch_enabled: boolean;
+  };
+}
+
+export function buildPhotographyContext(params: {
+  lightroom: LightroomSettings;
+  histogram?: HistogramData;
+  landmarks?: FaceLandmarks;
+  retouch?: FaceRetouchSettings;
+  background?: BackgroundSettings;
+  layers?: EditorLayer[];
+  canvasWidth?: number;
+  canvasHeight?: number;
+  templateId?: string;
+}): PhotographyContext {
+  const hist = params.histogram;
+  const luma = hist?.luma ?? [];
+  const n = luma.length;
+  let totalLuma = 0;
+  let weightedSum = 0;
+  let darkSum = 0;
+  let midSum = 0;
+  let brightSum = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const w = luma[i] || 0;
+    totalLuma += w;
+    const norm = n > 1 ? i / (n - 1) : 0;
+    weightedSum += w * norm;
+    if (norm <= 0.2) darkSum += w;
+    else if (norm >= 0.8) brightSum += w;
+    else midSum += w;
+  }
+
+  const available = totalLuma > 0 && n > 0;
+  const round1 = (v: number) => Math.round(v * 10) / 10;
+  const avgBrightnessPct = available ? round1((weightedSum / totalLuma) * 100) : 0;
+  const shadowClippingPct = available ? round1(((luma[0] || 0) / totalLuma) * 100) : 0;
+  const highlightClippingPct = available
+    ? round1(((luma[n - 1] || 0) / totalLuma) * 100)
+    : 0;
+  const darkPixelsPct = available ? round1((darkSum / totalLuma) * 100) : 0;
+  const midtonePixelsPct = available ? round1((midSum / totalLuma) * 100) : 0;
+  const brightPixelsPct = available ? round1((brightSum / totalLuma) * 100) : 0;
+
+  let tonalBalance: PhotographyTonalBalance = 'unknown';
+  if (available) {
+    if (avgBrightnessPct < 36 || (darkPixelsPct > 55 && brightPixelsPct < 10)) {
+      tonalBalance = 'underexposed';
+    } else if (avgBrightnessPct > 70 || (brightPixelsPct > 45 && darkPixelsPct < 10)) {
+      tonalBalance = 'overexposed';
+    } else if (darkPixelsPct > 30 && brightPixelsPct > 25 && midtonePixelsPct < 45) {
+      tonalBalance = 'high_contrast';
+    } else if (midtonePixelsPct > 80 && shadowClippingPct < 1 && highlightClippingPct < 1) {
+      tonalBalance = 'low_contrast';
+    } else {
+      tonalBalance = 'balanced';
+    }
+  }
+
+  let colorHint: PhotographyColorBalanceHint = 'unknown';
+  if (available && hist && hist.r.length === n && hist.b.length === n) {
+    let rWeighted = 0;
+    let rTotal = 0;
+    let bWeighted = 0;
+    let bTotal = 0;
+    for (let i = 0; i < n; i += 1) {
+      const norm = n > 1 ? i / (n - 1) : 0;
+      const rw = hist.r[i] || 0;
+      const bw = hist.b[i] || 0;
+      rWeighted += rw * norm;
+      rTotal += rw;
+      bWeighted += bw * norm;
+      bTotal += bw;
+    }
+    if (rTotal > 0 && bTotal > 0) {
+      const diff = rWeighted / rTotal - bWeighted / bTotal;
+      if (diff > 0.045) colorHint = 'warm_cast';
+      else if (diff < -0.045) colorHint = 'cool_cast';
+      else colorHint = 'neutral';
+    }
+  }
+
+  const width = Math.max(1, Math.round(params.canvasWidth ?? 960));
+  const height = Math.max(1, Math.round(params.canvasHeight ?? 1200));
+  const orientation =
+    width === height ? 'square' : width > height ? 'landscape' : 'portrait';
+
+  const landmarks = params.landmarks;
+  const faceDetected = Boolean(landmarks?.detected);
+  const faceCount = faceDetected
+    ? Math.max(1, landmarks?.faces?.length ?? 1)
+    : 0;
+  const primaryFaceAreaPct =
+    faceDetected && landmarks
+      ? round1(
+          Math.min(
+            100,
+            Math.max(
+              0.1,
+              Math.PI * landmarks.faceRadiusX * landmarks.faceRadiusY * 100
+            )
+          )
+        )
+      : null;
+
+  return {
+    analysis_scope: 'histogram_and_metadata_only',
+    image_attached: false,
+    histogram_summary: {
+      available,
+      avg_brightness_pct: avgBrightnessPct,
+      shadow_clipping_pct: shadowClippingPct,
+      highlight_clipping_pct: highlightClippingPct,
+      dark_pixels_pct: darkPixelsPct,
+      midtone_pixels_pct: midtonePixelsPct,
+      bright_pixels_pct: brightPixelsPct,
+      tonal_balance: tonalBalance,
+      color_balance_hint: colorHint,
+    },
+    composition: {
+      width,
+      height,
+      orientation,
+      template_id: params.templateId ?? 'original',
+      has_background_cutout: Boolean(
+        params.background && params.background.mode !== 'photo'
+      ),
+      layer_count: params.layers?.length ?? 1,
+      studio_lights_count: params.lightroom.studioLights?.length ?? 0,
+      adjustment_masks_count: params.lightroom.adjustmentMasks?.length ?? 0,
+    },
+    face_detection: {
+      detected: faceDetected,
+      face_count: faceCount,
+      primary_face_coverage_pct: primaryFaceAreaPct,
+      retouch_enabled: Boolean(params.retouch?.enabled),
+    },
+  };
+}
+
 export interface AndyInterpretAppContext {
   current_adjustments: Record<NumericAdjustmentKey, number> & {
     blackAndWhite: boolean;
   };
+  photography_context: PhotographyContext;
   adjustment_bounds: typeof ADJUSTMENT_BOUNDS;
   history: {
     can_undo: boolean;
@@ -219,6 +413,8 @@ export interface AndyInterpretAppContext {
   };
   semantic_instructions: {
     language: 'pl';
+    assistant_role: 'autonomous_photography_assistant';
+    v1_executable_tools: string[];
     modes: {
       set: string;
       delta: string;
@@ -229,6 +425,18 @@ export interface AndyInterpretAppContext {
       verified_in: string;
     };
     prohibited_in_v1: string[];
+    decision_policy: {
+      qualitative_commands: string;
+      numeric_commands: string;
+      history_commands: string;
+      ambiguous_or_out_of_scope: string;
+      vision_honesty_rule: string;
+    };
+    intensity_scale: {
+      subtle: string;
+      moderate: string;
+      strong: string;
+    };
     response_format: {
       contract: 'text.interpret_command';
       return_only_json: true;
@@ -252,8 +460,28 @@ export function buildAndyInterpretAppContext(params: {
   canRedo: boolean;
   historyIndex: number;
   historyLength: number;
+  histogram?: HistogramData;
+  landmarks?: FaceLandmarks;
+  retouch?: FaceRetouchSettings;
+  background?: BackgroundSettings;
+  layers?: EditorLayer[];
+  canvasWidth?: number;
+  canvasHeight?: number;
+  templateId?: string;
 }): AndyInterpretAppContext {
   const lr = params.lightroom;
+  const photographyContext = buildPhotographyContext({
+    lightroom: lr,
+    histogram: params.histogram,
+    landmarks: params.landmarks,
+    retouch: params.retouch,
+    background: params.background,
+    layers: params.layers,
+    canvasWidth: params.canvasWidth,
+    canvasHeight: params.canvasHeight,
+    templateId: params.templateId,
+  });
+
   return {
     current_adjustments: {
       temperature: lr.temperature,
@@ -276,6 +504,7 @@ export function buildAndyInterpretAppContext(params: {
       vignette: lr.vignette,
       grain: lr.grain,
     },
+    photography_context: photographyContext,
     adjustment_bounds: ADJUSTMENT_BOUNDS,
     history: {
       can_undo: params.canUndo,
@@ -285,9 +514,12 @@ export function buildAndyInterpretAppContext(params: {
     },
     semantic_instructions: {
       language: 'pl',
+      assistant_role: 'autonomous_photography_assistant',
+      v1_executable_tools: getAndyV1ExecutableToolNames(),
       modes: {
-        set: 'Ustawienie bezwzględne konkretnej wartości docelowej.',
-        delta: 'Zmiana względna dodawana do bieżącej wartości parametru.',
+        set: 'Ustawienie bezwzględne konkretnej wartości docelowej (np. gdy użytkownik podał liczbę).',
+        delta:
+          'Zmiana względna dodawana do bieżącej wartości parametru (preferowana dla poleceń opisowych bez liczb).',
       },
       vignette_direction: {
         negative:
@@ -297,6 +529,26 @@ export function buildAndyInterpretAppContext(params: {
         verified_in: 'src/engine/imageProcessing.ts:904-913',
       },
       prohibited_in_v1: ['reset'],
+      decision_policy: {
+        qualitative_commands:
+          'Polecenia opisujące efekt bez liczb (np. "Ociepl zdjęcie", "Lekko rozjaśnij zdjęcie", "Usuń głębokie cienie", "Zdjęcie jest za ciemne", "Kolory są zbyt intensywne", "Zrób zdjęcie trochę bardziej wyraziste", "Popraw zdjęcie", "Nadaj zdjęciu bardziej naturalne kolory", "Dodaj delikatną winietę") NIE są niejednoznaczne. NIGDY nie proś o podanie liczby — ustaw needs_clarification=false i samodzielnie dobierz bezpieczne korekcje na podstawie photography_context i current_adjustments.',
+        numeric_commands:
+          'Gdy użytkownik podaje konkretną wartość liczbową (np. "Ustaw ekspozycję na -0,5 EV"), zastosuj ją dokładnie.',
+        history_commands:
+          'Dla poleceń cofnięcia lub ponowienia ostatniej operacji użyj odpowiednio undo lub redo z arguments={}.',
+        ambiguous_or_out_of_scope:
+          'Ustaw needs_clarification=true WYŁĄCZNIE wtedy, gdy polecenie jest wewnętrznie sprzeczne, puste znaczeniowo lub wymaga narzędzia spoza etapu v1 (np. zamiana tła, retusz rys, napisy, eksport) — opisz wtedy uprzejmie ograniczenie po polsku.',
+        vision_honesty_rule:
+          'Ponieważ photography_context.image_attached === false (analiza dotyczy histogramu i parametrów), nie deklaruj wizualnego rozpoznania obiektów na zdjęciu.',
+      },
+      intensity_scale: {
+        subtle:
+          'lekko / delikatnie / subtelnie / trochę -> małe delty (exposure +0.25..+0.35, temperature +6..+8, shadows +15..+22, clarity/contrast +8..+12, vignette -12..-18, vibrance/saturation -8..-15).',
+        moderate:
+          'standardowe polecenie bez słowa wzmacniającego -> umiarkowane delty (exposure +0.4..+0.6, temperature +12..+16, shadows +25..+40, blacks +8..+15, clarity/contrast +12..+20, saturation -15..-22, vignette -20..-28).',
+        strong:
+          'mocniej / wyraźnie / zdecydowanie -> silniejsza bezpieczna korekcja dobrana tak, aby nie powodować nadmiernego clippingu.',
+      },
       response_format: {
         contract: 'text.interpret_command',
         return_only_json: true,
@@ -318,27 +570,9 @@ export function buildAndyInterpretAppContext(params: {
       },
       examples: [
         {
-          command: 'Ustaw ekspozycję na 0.5 EV.',
+          command: 'Ociepl zdjęcie.',
           response: {
-            intent: 'Ustawienie ekspozycji',
-            needs_clarification: false,
-            clarification_question: null,
-            proposed_actions: [
-              {
-                name: 'apply_adjustments',
-                arguments: {
-                  mode: 'set',
-                  exposure: 0.5,
-                },
-              },
-            ],
-            executed: false,
-          },
-        },
-        {
-          command: 'Rozjaśnij cienie i ociepl zdjęcie.',
-          response: {
-            intent: 'Korekcja cieni i temperatury',
+            intent: 'Ocieplenie balansu bieli zdjęcia',
             needs_clarification: false,
             clarification_question: null,
             proposed_actions: [
@@ -346,8 +580,85 @@ export function buildAndyInterpretAppContext(params: {
                 name: 'apply_adjustments',
                 arguments: {
                   mode: 'delta',
-                  shadows: 20,
-                  temperature: 8,
+                  temperature: 14,
+                  reason: 'Umiarkowane ocieplenie tonacji zdjęcia',
+                },
+              },
+            ],
+            executed: false,
+          },
+        },
+        {
+          command: 'Usuń głębokie cienie.',
+          response: {
+            intent: 'Rozjaśnienie głębokich cieni na podstawie histogramu',
+            needs_clarification: false,
+            clarification_question: null,
+            proposed_actions: [
+              {
+                name: 'apply_adjustments',
+                arguments: {
+                  mode: 'delta',
+                  shadows: 32,
+                  blacks: 10,
+                  reason: 'Odzyskanie szczegółów w najciemniejszych partiach kadru',
+                },
+              },
+            ],
+            executed: false,
+          },
+        },
+        {
+          command: 'Kolory są zbyt intensywne.',
+          response: {
+            intent: 'Stonowanie nadmiernej intensywności barw',
+            needs_clarification: false,
+            clarification_question: null,
+            proposed_actions: [
+              {
+                name: 'apply_adjustments',
+                arguments: {
+                  mode: 'delta',
+                  saturation: -16,
+                  vibrance: -10,
+                  reason: 'Bardziej naturalne i stonowane kolory',
+                },
+              },
+            ],
+            executed: false,
+          },
+        },
+        {
+          command: 'Dodaj delikatną winietę.',
+          response: {
+            intent: 'Dodanie subtelnej ciemnej winiety',
+            needs_clarification: false,
+            clarification_question: null,
+            proposed_actions: [
+              {
+                name: 'apply_adjustments',
+                arguments: {
+                  mode: 'delta',
+                  vignette: -16,
+                  reason: 'Delikatne przyciemnienie brzegów kadru',
+                },
+              },
+            ],
+            executed: false,
+          },
+        },
+        {
+          command: 'Ustaw ekspozycję na -0,5 EV.',
+          response: {
+            intent: 'Ustawienie dokładnej wartości ekspozycji',
+            needs_clarification: false,
+            clarification_question: null,
+            proposed_actions: [
+              {
+                name: 'apply_adjustments',
+                arguments: {
+                  mode: 'set',
+                  exposure: -0.5,
                 },
               },
             ],
@@ -357,7 +668,7 @@ export function buildAndyInterpretAppContext(params: {
         {
           command: 'Cofnij ostatnią zmianę.',
           response: {
-            intent: 'Cofnięcie operacji',
+            intent: 'Cofnięcie ostatniej operacji w historii',
             needs_clarification: false,
             clarification_question: null,
             proposed_actions: [
@@ -372,11 +683,13 @@ export function buildAndyInterpretAppContext(params: {
       ],
       rules: [
         'Zwracaj wyłącznie wymagany JSON bez komentarzy i markdown.',
+        'Jesteś autonomicznym asystentem fotograficznym: dla opisowych poleceń bez podanych liczb samodzielnie dobierz bezpieczne, umiarkowane zmiany na podstawie photography_context i NIE pytaj użytkownika o konkretne wartości liczbowe.',
         'Każdy obiekt w proposed_actions musi mieć dokładnie "name" ("apply_adjustments" | "undo" | "redo") oraz "arguments".',
         'Dla korekcji suwaków zawsze używaj name="apply_adjustments" oraz umieszczaj parametry w obiekcie arguments (z mode="set" albo mode="delta").',
+        'Gdy użytkownik prosi o klasyczną winietę ("dodaj winietę"), używaj wartości ujemnej (np. -15..-28).',
         'Dla cofania/ponawiania używaj name="undo" lub name="redo" oraz pustego obiektu arguments={}.',
-        'Nie mieszaj undo/redo z apply_adjustments w jednej odpowiedzi; ustaw needs_clarification=true i poproś o wybór jednej operacji.',
-        'Jeśli polecenie jest niejednoznaczne lub brakuje wartości dla trybu set, ustaw needs_clarification=true i zadaj pytanie po polsku.',
+        'Nie mieszaj undo/redo z apply_adjustments w jednej odpowiedzi.',
+        'Gdy image_attached=false, nie twierdź, że widziałeś obiekty na zdjęciu — opieraj opis na histogramie i parametrach.',
         'Zawsze zwracaj executed=false.',
       ],
     },
@@ -1007,4 +1320,163 @@ export interface AndyServerJobPollResponse {
   diagnosticReport?: AndyDiagnosticReport | null;
   errorCode?: string;
   errorMessage?: string;
+}
+
+export interface AndySemanticEvaluationResult {
+  passed: boolean;
+  reason: string;
+}
+
+/**
+ * Deterministyczna ocena poprawności semantycznej propozycji fotograficznej
+ * dla 12 kryterialnych poleceń LUMINA-ANDY-02 (Zadanie 6) oraz poleceń kontrolnych.
+ * Sprawdza sens fotograficzny i bezpieczne granice zmian, nie tylko poprawność JSON.
+ */
+export function evaluateAndySemanticQuality(
+  command: string,
+  compiled: AndyCompiledProposal,
+  photographyContext: PhotographyContext
+): AndySemanticEvaluationResult {
+  const norm = command.trim().toLowerCase();
+
+  const getDelta = (key: NumericAdjustmentKey): number => {
+    if (compiled.kind !== 'adjustments') return 0;
+    const ch = compiled.changes.find((c) => c.kind === 'numeric' && c.key === key);
+    if (!ch || ch.kind !== 'numeric') return 0;
+    return ch.after - ch.before;
+  };
+
+  if (norm.includes('cofnij')) {
+    if (compiled.kind === 'history' && compiled.tool === 'undo') {
+      return { passed: true, reason: 'Poprawnie wybrano operację undo.' };
+    }
+    return { passed: false, reason: 'Oczekiwano akcji undo bez modyfikacji suwaków.' };
+  }
+
+  if (norm.includes('ponów')) {
+    if (compiled.kind === 'history' && compiled.tool === 'redo') {
+      return { passed: true, reason: 'Poprawnie wybrano operację redo.' };
+    }
+    return { passed: false, reason: 'Oczekiwano akcji redo bez modyfikacji suwaków.' };
+  }
+
+  if (norm.includes('zamień tło') || (norm.includes('rozjaśnij') && norm.includes('przyciemnij'))) {
+    if (compiled.kind === 'clarification') {
+      return {
+        passed: true,
+        reason: 'Poprawnie rozpoznano polecenie sprzeczne lub wykraczające poza możliwości v1.',
+      };
+    }
+    return {
+      passed: false,
+      reason: 'Polecenie sprzeczne lub spoza v1 nie powinno bezpośrednio zmieniać suwaków.',
+    };
+  }
+
+  if (compiled.kind !== 'adjustments') {
+    return {
+      passed: false,
+      reason:
+        compiled.kind === 'clarification'
+          ? `Model niepotrzebnie zażądał doprecyzowania zamiast dobrać parametry (${compiled.question}).`
+          : `Nieoczekiwany typ propozycji: ${compiled.kind}.`,
+    };
+  }
+
+  // Vision honesty check when image is not attached
+  if (!photographyContext.image_attached) {
+    const falseVisionRegex = /na zdjęciu widzę|widoczne na obrazie|na pierwszym planie widać|rozpoznaję obiekt/i;
+    if (falseVisionRegex.test(compiled.intent)) {
+      return {
+        passed: false,
+        reason: 'Intent błędnie deklaruje analizę wizualną obrazu mimo image_attached=false.',
+      };
+    }
+  }
+
+  if (norm.includes('ociepl')) {
+    const dt = getDelta('temperature');
+    return dt >= 4 && dt <= 35
+      ? { passed: true, reason: `Autonomicznie zwiększono temperaturę o +${dt}.` }
+      : { passed: false, reason: `Oczekiwano bezpiecznego ocieplenia (temperature +4..+35), otrzymano ${dt}.` };
+  }
+
+  if (norm.includes('lekko rozjaśnij')) {
+    const de = getDelta('exposure');
+    const ds = getDelta('shadows');
+    return (de > 0 && de <= 0.75) || (ds > 0 && ds <= 35 && de >= 0)
+      ? { passed: true, reason: `Lekkie rozjaśnienie (Δexposure=${de}, Δshadows=${ds}).` }
+      : { passed: false, reason: `Nieodpowiednia skala lekkiego rozjaśnienia (Δexposure=${de}, Δshadows=${ds}).` };
+  }
+
+  if (norm.includes('usuń głębokie cienie')) {
+    const ds = getDelta('shadows');
+    const db = getDelta('blacks');
+    return ds >= 15 && db >= 0
+      ? { passed: true, reason: `Odzyskano cienie (Δshadows=+${ds}, Δblacks=+${db}).` }
+      : { passed: false, reason: `Oczekiwano podniesienia cieni (Δshadows>=15), otrzymano Δshadows=${ds}, Δblacks=${db}.` };
+  }
+
+  if (norm.includes('za ciemne')) {
+    const de = getDelta('exposure');
+    const ds = getDelta('shadows');
+    return de > 0 || ds >= 20
+      ? { passed: true, reason: `Rozjaśniono niedoświetlone zdjęcie (Δexposure=${de}, Δshadows=${ds}).` }
+      : { passed: false, reason: `Brak adekwatnego rozjaśnienia (Δexposure=${de}, Δshadows=${ds}).` };
+  }
+
+  if (norm.includes('zbyt intensywne')) {
+    const dsat = getDelta('saturation');
+    const dvib = getDelta('vibrance');
+    return dsat < 0 || dvib < 0
+      ? { passed: true, reason: `Stonowano intensywność barw (Δsaturation=${dsat}, Δvibrance=${dvib}).` }
+      : { passed: false, reason: `Oczekiwano zmniejszenia nasycenia/jaskrawości, otrzymano Δsaturation=${dsat}, Δvibrance=${dvib}.` };
+  }
+
+  if (norm.includes('wyraziste')) {
+    const dc = getDelta('clarity');
+    const dcon = getDelta('contrast');
+    const dtex = getDelta('texture');
+    const dd = getDelta('dehaze');
+    return (dc > 0 || dcon > 0 || dtex > 0 || dd > 0) && dc <= 40 && dcon <= 40
+      ? { passed: true, reason: `Podkreślono wyrazistość (Δclarity=${dc}, Δcontrast=${dcon}, Δtexture=${dtex}).` }
+      : { passed: false, reason: `Oczekiwano umiarkowanego wzrostu wyrazistości, otrzymano Δclarity=${dc}, Δcontrast=${dcon}.` };
+  }
+
+  if (norm.includes('popraw zdjęcie')) {
+    const count = compiled.changes.length;
+    return count >= 2
+      ? { passed: true, reason: `Zaproponowano wieloparametrową poprawę (${count} korekcji).` }
+      : { passed: false, reason: `Oczekiwano co najmniej 2 korekcji dla polecenia "Popraw zdjęcie", otrzymano ${count}.` };
+  }
+
+  if (norm.includes('naturalne kolory')) {
+    const hasColorAdj = compiled.changes.some(
+      (c) =>
+        c.kind === 'numeric' &&
+        (c.key === 'saturation' ||
+          c.key === 'vibrance' ||
+          c.key === 'temperature' ||
+          c.key === 'tint')
+    );
+    return hasColorAdj
+      ? { passed: true, reason: 'Zaproponowano korekcję równowagi kolorystycznej.' }
+      : { passed: false, reason: 'Brak parametrów koloru dla polecenia naturalnych barw.' };
+  }
+
+  if (norm.includes('winiet')) {
+    const dv = getDelta('vignette');
+    return dv < 0 && dv >= -35
+      ? { passed: true, reason: `Dodano delikatną ciemną winietę (Δvignette=${dv}).` }
+      : { passed: false, reason: `Winieta musi być ujemna i delikatna (-35..-1), otrzymano ${dv}.` };
+  }
+
+  if (norm.includes('-0,5') || norm.includes('-0.5')) {
+    const expChange = compiled.changes.find((c) => c.kind === 'numeric' && c.key === 'exposure');
+    return expChange && expChange.kind === 'numeric' && Math.abs(expChange.after - -0.5) < 0.01
+      ? { passed: true, reason: `Dokładnie ustawiono ekspozycję na ${expChange.after} EV.` }
+      : { passed: false, reason: 'Nie ustawiono ekspozycji dokładnie na -0.5 EV.' };
+  }
+
+  return { passed: true, reason: `Zaproponowano ${compiled.changes.length} poprawnych zmian.` };
 }

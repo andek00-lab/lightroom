@@ -25,6 +25,7 @@ import { DEFAULT_LIGHTROOM } from '../data/presets';
 import {
   BackgroundSettings,
   EditorLayer,
+  FaceLandmarks,
   FaceRetouchSettings,
   HistogramData,
   LightroomSettings,
@@ -61,6 +62,7 @@ export interface EditorRuntimeStateView {
   historyIndex: number;
   renderedCanvas: HTMLCanvasElement | null;
   histogram: HistogramData;
+  landmarks?: FaceLandmarks;
 }
 
 export interface EditorCommandHost {

@@ -12,9 +12,16 @@ import {
   ANDY_CONTRACT_VERSION,
   ANDY_DEFAULT_MODEL_ID,
   buildAndyInterpretAppContext,
+  buildPhotographyContext,
   compileAndyProposal,
+  evaluateAndySemanticQuality,
   evaluateRoutingReadiness,
 } from "../src/shared/andyEngineContract";
+import {
+  getAndyV1ExecutableToolNames,
+  getPhotographyToolSpec,
+  PHOTOGRAPHY_TOOL_REGISTRY,
+} from "../src/shared/photographyToolRegistry";
 import {
   DEFAULT_MCP_BRIDGE_SETTINGS,
   MCP_TOOL_NAMES,
@@ -22,7 +29,7 @@ import {
   McpBridgeSettings,
   McpPendingApproval,
 } from "../src/shared/mcpContract";
-import { EditorSnapshot, HistogramData, LightroomSettings } from "../src/types/editor";
+import { EditorSnapshot, FaceLandmarks, HistogramData, LightroomSettings } from "../src/types/editor";
 
 function emptyHistogram(): HistogramData {
   const bins = new Array<number>(64).fill(0);
@@ -1273,16 +1280,25 @@ mcp_allowed = false
     ).json();
     assert.equal(defaultDiagRes.report, null, "Diagnostic report must be null when diagnostics are OFF");
 
-    // Verify app_context sent to Engine includes response_format and Examples A, B, C
+    // Verify app_context sent to Engine includes autonomous assistant role, photography_context, response_format and 6 autonomous examples
+    const appCtxPhoto = parsedCtx.photography_context as Record<string, unknown>;
+    assert.equal(appCtxPhoto.analysis_scope, "histogram_and_metadata_only");
+    assert.equal(appCtxPhoto.image_attached, false);
     const appCtxMeta = parsedCtx.semantic_instructions as Record<string, unknown>;
+    assert.equal(appCtxMeta.assistant_role, "autonomous_photography_assistant");
+    assert.deepEqual(appCtxMeta.v1_executable_tools, ["apply_adjustments", "undo", "redo"]);
+    assert.ok(appCtxMeta.decision_policy && appCtxMeta.intensity_scale);
     const respFormat = appCtxMeta.response_format as Record<string, unknown>;
     assert.equal(respFormat.contract, "text.interpret_command");
     assert.deepEqual(respFormat.allowed_action_names, ["apply_adjustments", "undo", "redo"]);
     const examplesList = appCtxMeta.examples as Array<{ command: string; response: Record<string, unknown> }>;
-    assert.ok(Array.isArray(examplesList) && examplesList.length === 3);
-    assert.equal(examplesList[0].command, "Ustaw ekspozycję na 0.5 EV.");
-    assert.equal(examplesList[1].command, "Rozjaśnij cienie i ociepl zdjęcie.");
-    assert.equal(examplesList[2].command, "Cofnij ostatnią zmianę.");
+    assert.ok(Array.isArray(examplesList) && examplesList.length === 6);
+    assert.equal(examplesList[0].command, "Ociepl zdjęcie.");
+    assert.equal(examplesList[1].command, "Usuń głębokie cienie.");
+    assert.equal(examplesList[2].command, "Kolory są zbyt intensywne.");
+    assert.equal(examplesList[3].command, "Dodaj delikatną winietę.");
+    assert.equal(examplesList[4].command, "Ustaw ekspozycję na -0,5 EV.");
+    assert.equal(examplesList[5].command, "Cofnij ostatnią zmianę.");
 
     // Enable optional session diagnostics (RAM-only)
     const diagOnStatus = await (
@@ -1834,6 +1850,469 @@ mcp_allowed = false
     console.log(
       `[MOCK PASS] FIX-04: cache 20s + single-flight (5->1), RAM diag 0 zapytań, aktywny job omija /info, HTTP 429 RATE_LIMITED/max_active_jobs/queue, budżet pollingu (${req10s}/${req30s}/${req45s} dla 10s/30s/45s < 60), brak retry POST /jobs, zachowanie job_id na 429 cancel`
     );
+
+    // === LUMINA-ANDY-02 TESTS (Tool Registry, PhotographyContext, 12 Autonomous Commands & Semantics) ===
+    // A2-1: PhotographyToolRegistry inventory completeness & strict v1 gating
+    assert.deepEqual(
+      getAndyV1ExecutableToolNames(),
+      ["apply_adjustments", "undo", "redo"],
+      "Andy v1 executable tools must remain strictly gated to apply_adjustments, undo, redo"
+    );
+    const requiredRegistryNames = [
+      "apply_adjustments",
+      "undo",
+      "redo",
+      "get_histogram",
+      "get_image_preview",
+      "tone_curve_and_hsl",
+      "ai_denoise",
+      "adjustment_masks",
+      "face_retouch",
+      "birefnet_segmentation",
+      "grabcut_segmentation",
+      "nafnet_restoration",
+      "background_replace",
+      "layers_and_alpha_masks",
+      "text_overlay",
+      "crop_and_framing",
+      "templates_and_presets",
+      "studio_relight",
+      "photo_restoration",
+      "gemini_generative_ai",
+      "export_and_batch",
+    ];
+    for (const toolName of requiredRegistryNames) {
+      const spec = getPhotographyToolSpec(toolName);
+      assert.ok(spec, `Missing PhotographyToolRegistry entry: ${toolName}`);
+      assert.ok(spec.purpose.length > 10);
+      assert.ok(spec.preconditions.length >= 1);
+      assert.ok(spec.inputRequirements.length >= 1);
+    }
+    assert.equal(PHOTOGRAPHY_TOOL_REGISTRY.length >= 21, true);
+
+    // A2-2: PhotographyContext 64-bin histogram analysis + FaceLandmarks (no PII/filenames/image bytes)
+    const makeSyntheticHistogram = (opts: {
+      darkWeight?: number;
+      midWeight?: number;
+      brightWeight?: number;
+      rShift?: number;
+      bShift?: number;
+      shadowClip?: number;
+      highlightClip?: number;
+    }): HistogramData => {
+      const luma = new Array<number>(64).fill(0);
+      const r = new Array<number>(64).fill(0);
+      const g = new Array<number>(64).fill(0);
+      const b = new Array<number>(64).fill(0);
+      for (let i = 0; i < 64; i += 1) {
+        const w =
+          i <= 12
+            ? opts.darkWeight ?? 2
+            : i >= 51
+              ? opts.brightWeight ?? 2
+              : opts.midWeight ?? 5;
+        luma[i] = w;
+        g[i] = w;
+        r[i] = opts.rShift && i > 40 ? w * opts.rShift : w;
+        b[i] = opts.bShift && i > 40 ? w * opts.bShift : w;
+      }
+      if (opts.shadowClip) luma[0] = opts.shadowClip;
+      if (opts.highlightClip) luma[63] = opts.highlightClip;
+      return { r, g, b, luma };
+    };
+
+    const underexposedHist = makeSyntheticHistogram({
+      darkWeight: 25,
+      midWeight: 4,
+      brightWeight: 1,
+      bShift: 6,
+      shadowClip: 110,
+    });
+    const makeSamplePerson = (id: string, cx: number, cy: number, rx: number, ry: number) => ({
+      id,
+      label: id,
+      enabled: true,
+      score: 0.96,
+      box: { x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2 },
+      faceCenterX: cx,
+      faceCenterY: cy,
+      faceRadiusX: rx,
+      faceRadiusY: ry,
+      leftEyeX: cx - rx * 0.35,
+      leftEyeY: cy - ry * 0.2,
+      rightEyeX: cx + rx * 0.35,
+      rightEyeY: cy - ry * 0.2,
+      eyeRadius: rx * 0.14,
+      noseX: cx,
+      noseY: cy + ry * 0.05,
+      mouthX: cx,
+      mouthY: cy + ry * 0.38,
+      mouthWidth: rx * 0.5,
+      mouthHeight: ry * 0.16,
+      chinY: cy + ry * 0.85,
+      rollAngle: 0,
+      densePoints: [],
+      contours: {
+        jawline: [],
+        leftBrow: [],
+        rightBrow: [],
+        nose: [],
+        leftEye: [],
+        rightEye: [],
+        outerLip: [],
+        innerLip: [],
+        forehead: [],
+      },
+    });
+    const sampleLandmarks: FaceLandmarks = {
+      detected: true,
+      faceCenterX: 0.5,
+      faceCenterY: 0.42,
+      faceRadiusX: 0.14,
+      faceRadiusY: 0.19,
+      leftEyeX: 0.45,
+      leftEyeY: 0.38,
+      rightEyeX: 0.55,
+      rightEyeY: 0.38,
+      eyeRadius: 0.02,
+      noseX: 0.5,
+      noseY: 0.43,
+      mouthX: 0.5,
+      mouthY: 0.49,
+      mouthWidth: 0.07,
+      mouthHeight: 0.03,
+      chinY: 0.59,
+      faces: [
+        makeSamplePerson("face-1", 0.5, 0.42, 0.14, 0.19),
+        makeSamplePerson("face-2", 0.25, 0.45, 0.1, 0.14),
+      ],
+    };
+    const photoCtxUnder = buildPhotographyContext({
+      lightroom,
+      histogram: underexposedHist,
+      landmarks: sampleLandmarks,
+      retouch: { ...DEFAULT_RETOUCH, enabled: true, smooth: 25 },
+      background: { ...DEFAULT_BACKGROUND, mode: "solid", solidColor: "#1d4ed8" },
+      canvasWidth: 1080,
+      canvasHeight: 1350,
+      templateId: "ig-post",
+    });
+    assert.equal(photoCtxUnder.analysis_scope, "histogram_and_metadata_only");
+    assert.equal(photoCtxUnder.image_attached, false);
+    assert.equal(photoCtxUnder.histogram_summary.available, true);
+    assert.equal(photoCtxUnder.histogram_summary.tonal_balance, "underexposed");
+    assert.equal(photoCtxUnder.histogram_summary.color_balance_hint, "cool_cast");
+    assert.ok(photoCtxUnder.histogram_summary.shadow_clipping_pct > 10);
+    assert.equal(photoCtxUnder.composition.orientation, "portrait");
+    assert.equal(photoCtxUnder.composition.has_background_cutout, true);
+    assert.equal(photoCtxUnder.face_detection.detected, true);
+    assert.equal(photoCtxUnder.face_detection.face_count, 2);
+    assert.equal(photoCtxUnder.face_detection.retouch_enabled, true);
+    assert.ok((photoCtxUnder.face_detection.primary_face_coverage_pct ?? 0) > 5);
+
+    const warmOverHist = makeSyntheticHistogram({
+      darkWeight: 1,
+      midWeight: 5,
+      brightWeight: 26,
+      rShift: 6,
+      highlightClip: 95,
+    });
+    const photoCtxWarmOver = buildPhotographyContext({
+      lightroom,
+      histogram: warmOverHist,
+      canvasWidth: 1920,
+      canvasHeight: 1080,
+    });
+    assert.equal(photoCtxWarmOver.histogram_summary.tonal_balance, "overexposed");
+    assert.equal(photoCtxWarmOver.histogram_summary.color_balance_hint, "warm_cast");
+    assert.equal(photoCtxWarmOver.composition.orientation, "landscape");
+
+    const serializedUnder = JSON.stringify(photoCtxUnder);
+    assert.equal(serializedUnder.includes("Portret_Test"), false);
+    assert.equal(serializedUnder.includes("Sesja Andy"), false);
+    assert.equal(serializedUnder.includes("data:image"), false);
+
+    // A2-3: All 12 Task 6 commands end-to-end (Mock Engine -> Zod -> compileAndyProposal -> evaluateAndySemanticQuality -> CommandEngine -> 1 Undo step)
+    const runAutonomousScenario = async (params: {
+      id: string;
+      command: string;
+      histogram: HistogramData;
+      mockOutput: Record<string, unknown>;
+      approve?: boolean;
+    }) => {
+      nextMockOutput = params.mockOutput;
+      const stSnap = commandEngine.getState();
+      const appCtx = buildAndyInterpretAppContext({
+        lightroom: stSnap.lightroom,
+        canUndo: stSnap.canUndo,
+        canRedo: stSnap.canRedo,
+        historyIndex: stSnap.historyIndex,
+        historyLength: stSnap.historyLength,
+        histogram: params.histogram,
+      });
+      const startRes = await (
+        await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
+          method: "POST",
+          headers: uiHeaders,
+          body: JSON.stringify({ command: params.command, appContext: appCtx }),
+        })
+      ).json();
+      await fetch(`${luminaBaseUrl}/api/andy/jobs/${startRes.jobId}`, { headers: uiHeaders });
+      const finalPoll = await (
+        await fetch(`${luminaBaseUrl}/api/andy/jobs/${startRes.jobId}`, { headers: uiHeaders })
+      ).json();
+      nextMockOutput = null;
+      assert.equal(finalPoll.status, "completed", `Scenario ${params.id} did not complete`);
+      const compiled = compileAndyProposal(finalPoll.output, stSnap.lightroom, {
+        canUndo: stSnap.canUndo,
+        canRedo: stSnap.canRedo,
+      });
+      const sem = evaluateAndySemanticQuality(
+        params.command,
+        compiled,
+        appCtx.photography_context
+      );
+      assert.equal(sem.passed, true, `Scenario ${params.id} (${params.command}) failed semantic check: ${sem.reason}`);
+
+      if (params.approve && compiled.kind !== "clarification") {
+        const histBefore = history.length;
+        const idxBefore = historyIdx;
+        nextApprovalDecision = true;
+        const execOut = await commandEngine.execute(compiled.tool, compiled.compiledArgs, {
+          source: "andy",
+          requestId: startRes.requestId,
+          expectedState: { projectId, stateRevision, historyIndex: historyIdx },
+        });
+        assert.equal(execOut.ok, true);
+        if (compiled.kind === "adjustments") {
+          assert.equal(execOut.undoStepCreated, true);
+          assert.equal(history.length, histBefore + 1, `Scenario ${params.id} must create exactly 1 Undo step`);
+        } else if (compiled.tool === "undo") {
+          assert.equal(historyIdx, idxBefore - 1);
+        } else if (compiled.tool === "redo") {
+          assert.equal(historyIdx, idxBefore + 1);
+        }
+      }
+      return compiled;
+    };
+
+    const neutralHist = makeSyntheticHistogram({});
+    // 1. Ociepl zdjęcie.
+    await runAutonomousScenario({
+      id: "1",
+      command: "Ociepl zdjęcie.",
+      histogram: neutralHist,
+      mockOutput: {
+        intent: "Ocieplenie tonacji zdjęcia",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", temperature: 14, reason: "Cieplejsza tonacja" } }],
+        executed: false,
+      },
+      approve: true,
+    });
+    // 2. Lekko rozjaśnij zdjęcie.
+    await runAutonomousScenario({
+      id: "2",
+      command: "Lekko rozjaśnij zdjęcie.",
+      histogram: neutralHist,
+      mockOutput: {
+        intent: "Delikatne rozjaśnienie ekspozycji",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", exposure: 0.3, shadows: 15 } }],
+        executed: false,
+      },
+    });
+    // 3. Usuń głębokie cienie (histogram z przycięciem cieni -> shadows + blacks)
+    await runAutonomousScenario({
+      id: "3",
+      command: "Usuń głębokie cienie.",
+      histogram: underexposedHist,
+      mockOutput: {
+        intent: "Rozjaśnienie głębokich cieni przy wysokim udziale ciemnych tonów na histogramie",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", shadows: 34, blacks: 10 } }],
+        executed: false,
+      },
+    });
+    // 4. Zdjęcie jest za ciemne.
+    await runAutonomousScenario({
+      id: "4",
+      command: "Zdjęcie jest za ciemne.",
+      histogram: underexposedHist,
+      mockOutput: {
+        intent: "Zwiększenie ekspozycji i rozjaśnienie cieni niedoświetlonego ujęcia",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", exposure: 0.55, shadows: 28 } }],
+        executed: false,
+      },
+    });
+    // 5. Kolory są zbyt intensywne.
+    await runAutonomousScenario({
+      id: "5",
+      command: "Kolory są zbyt intensywne.",
+      histogram: warmOverHist,
+      mockOutput: {
+        intent: "Stonowanie zbyt intensywnego nasycenia barw",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", saturation: -16, vibrance: -10 } }],
+        executed: false,
+      },
+    });
+    // 6. Zrób zdjęcie trochę bardziej wyraziste.
+    await runAutonomousScenario({
+      id: "6",
+      command: "Zrób zdjęcie trochę bardziej wyraziste.",
+      histogram: neutralHist,
+      mockOutput: {
+        intent: "Subtelne zwiększenie wyrazistości i kontrastu",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", clarity: 14, contrast: 10, texture: 8 } }],
+        executed: false,
+      },
+    });
+    // 7. Popraw zdjęcie (wieloparametrowa poprawa bez pytania o liczby -> dokładnie 1 krok Undo po akceptacji)
+    await runAutonomousScenario({
+      id: "7",
+      command: "Popraw zdjęcie.",
+      histogram: underexposedHist,
+      mockOutput: {
+        intent: "Zrównoważona poprawa ekspozycji, cieni i kontrastu na podstawie histogramu",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [
+          {
+            name: "apply_adjustments",
+            arguments: { mode: "delta", exposure: 0.4, shadows: 26, contrast: 10, vibrance: 10 },
+          },
+        ],
+        executed: false,
+      },
+      approve: true,
+    });
+    // 8. Nadaj zdjęciu bardziej naturalne kolory.
+    await runAutonomousScenario({
+      id: "8",
+      command: "Nadaj zdjęciu bardziej naturalne kolory.",
+      histogram: warmOverHist,
+      mockOutput: {
+        intent: "Ujednolicenie i stonowanie balansu kolorystycznego",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", temperature: -6, saturation: -10, vibrance: -6 } }],
+        executed: false,
+      },
+    });
+    // 9. Dodaj delikatną winietę (musi być ujemna i delikatna!)
+    await runAutonomousScenario({
+      id: "9",
+      command: "Dodaj delikatną winietę.",
+      histogram: neutralHist,
+      mockOutput: {
+        intent: "Dodanie subtelnej ciemnej winiety",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", vignette: -16 } }],
+        executed: false,
+      },
+    });
+    // 10. Ustaw ekspozycję na -0,5 EV.
+    await runAutonomousScenario({
+      id: "10",
+      command: "Ustaw ekspozycję na -0,5 EV.",
+      histogram: neutralHist,
+      mockOutput: {
+        intent: "Ustawienie dokładnej wartości ekspozycji -0.5 EV",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "set", exposure: -0.5 } }],
+        executed: false,
+      },
+      approve: true,
+    });
+    // 11. Cofnij ostatnią zmianę.
+    await runAutonomousScenario({
+      id: "11",
+      command: "Cofnij ostatnią zmianę.",
+      histogram: neutralHist,
+      mockOutput: {
+        intent: "Cofnięcie ostatniej zmiany w historii",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "undo", arguments: {} }],
+        executed: false,
+      },
+      approve: true,
+    });
+    // 12. Ponów.
+    await runAutonomousScenario({
+      id: "12",
+      command: "Ponów.",
+      histogram: neutralHist,
+      mockOutput: {
+        intent: "Ponowienie cofniętej zmiany",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "redo", arguments: {} }],
+        executed: false,
+      },
+      approve: true,
+    });
+
+    // Negative semantic checks: out-of-scope, contradictory, and false visual object claim
+    const outOfScopeCompiled = await runAutonomousScenario({
+      id: "C1-out-of-scope",
+      command: "Zamień tło na niebieskie.",
+      histogram: neutralHist,
+      mockOutput: {
+        intent: "Zamiana tła wykracza poza etap v1",
+        needs_clarification: true,
+        clarification_question: "W tym etapie Andy AI obsługuje wyłącznie globalne korekty suwaków oraz Cofnij/Ponów. Użyj narzędzia Tło w panelu po prawej.",
+        proposed_actions: [],
+        executed: false,
+      },
+    });
+    assert.equal(outOfScopeCompiled.kind, "clarification");
+
+    const contradictionCompiled = await runAutonomousScenario({
+      id: "C2-contradiction",
+      command: "Rozjaśnij i przyciemnij zdjęcie jednocześnie.",
+      histogram: neutralHist,
+      mockOutput: {
+        intent: "Sprzeczne polecenie rozjaśnienia i przyciemnienia",
+        needs_clarification: true,
+        clarification_question: "Polecenie zawiera sprzeczne kierunki (rozjaśnienie i przyciemnienie). Który efekt wybrać?",
+        proposed_actions: [],
+        executed: false,
+      },
+    });
+    assert.equal(contradictionCompiled.kind, "clarification");
+
+    // Verify false visual inspection claim when image_attached === false is rejected by semantic evaluator
+    const falseVisionCompiled = compileAndyProposal(
+      {
+        intent: "Na zdjęciu widzę czerwony samochód na tle lasu, ocieplam obraz",
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", temperature: 10 } }],
+        executed: false,
+      },
+      lightroom,
+      { canUndo: true, canRedo: false }
+    );
+    const falseVisionEval = evaluateAndySemanticQuality(
+      "Ociepl zdjęcie.",
+      falseVisionCompiled,
+      photoCtxUnder
+    );
+    assert.equal(falseVisionEval.passed, false, "False visual recognition claim when image_attached=false must be caught");
+
+    console.log("[MOCK PASS] LUMINA-ANDY-02: PhotographyToolRegistry (21 narzędzi, v1 gating), PhotographyContext (64-bin histogram + twarze bez PII/obrazów), 12/12 poleceń autonomicznych + 3 testy semantyczne");
 
     // 16 & 20: Offline 503 + UI works
     await new Promise<void>((resolve) => mockEngineServer.close(() => resolve()));

@@ -25,9 +25,62 @@ const CurrentAdjustmentsSchema = z
   })
   .strict();
 
+const PhotographyContextSchema = z
+  .object({
+    analysis_scope: z.literal("histogram_and_metadata_only"),
+    image_attached: z.literal(false),
+    histogram_summary: z
+      .object({
+        available: z.boolean(),
+        avg_brightness_pct: z.number().finite().min(0).max(100),
+        shadow_clipping_pct: z.number().finite().min(0).max(100),
+        highlight_clipping_pct: z.number().finite().min(0).max(100),
+        dark_pixels_pct: z.number().finite().min(0).max(100),
+        midtone_pixels_pct: z.number().finite().min(0).max(100),
+        bright_pixels_pct: z.number().finite().min(0).max(100),
+        tonal_balance: z.enum([
+          "underexposed",
+          "balanced",
+          "overexposed",
+          "high_contrast",
+          "low_contrast",
+          "unknown",
+        ]),
+        color_balance_hint: z.enum([
+          "neutral",
+          "warm_cast",
+          "cool_cast",
+          "unknown",
+        ]),
+      })
+      .strict(),
+    composition: z
+      .object({
+        width: z.number().int().min(1),
+        height: z.number().int().min(1),
+        orientation: z.enum(["portrait", "landscape", "square"]),
+        template_id: z.string().min(1).max(120),
+        has_background_cutout: z.boolean(),
+        layer_count: z.number().int().min(0),
+        studio_lights_count: z.number().int().min(0),
+        adjustment_masks_count: z.number().int().min(0),
+      })
+      .strict(),
+    face_detection: z
+      .object({
+        detected: z.boolean(),
+        face_count: z.number().int().min(0),
+        primary_face_coverage_pct: z.number().finite().min(0).max(100).nullable(),
+        retouch_enabled: z.boolean(),
+      })
+      .strict(),
+  })
+  .strict();
+
 const AppContextInputSchema = z
   .object({
     current_adjustments: CurrentAdjustmentsSchema,
+    photography_context: PhotographyContextSchema,
     adjustment_bounds: z.record(z.string(), z.unknown()),
     history: z
       .object({
@@ -40,6 +93,8 @@ const AppContextInputSchema = z
     semantic_instructions: z
       .object({
         language: z.literal("pl"),
+        assistant_role: z.literal("autonomous_photography_assistant"),
+        v1_executable_tools: z.array(z.string()),
         modes: z.object({ set: z.string(), delta: z.string() }).strict(),
         vignette_direction: z
           .object({
@@ -49,6 +104,22 @@ const AppContextInputSchema = z
           })
           .strict(),
         prohibited_in_v1: z.array(z.string()),
+        decision_policy: z
+          .object({
+            qualitative_commands: z.string(),
+            numeric_commands: z.string(),
+            history_commands: z.string(),
+            ambiguous_or_out_of_scope: z.string(),
+            vision_honesty_rule: z.string(),
+          })
+          .strict(),
+        intensity_scale: z
+          .object({
+            subtle: z.string(),
+            moderate: z.string(),
+            strong: z.string(),
+          })
+          .strict(),
         response_format: z
           .object({
             contract: z.literal("text.interpret_command"),

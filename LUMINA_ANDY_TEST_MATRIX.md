@@ -1,4 +1,4 @@
-# LUMINA-ANDY-01 — Macierz scenariuszy testowych (20 regresji + 12 FIX-08 + 9 FIX-02 + 9 FIX-03 + 9 FIX-04)
+# LUMINA-ANDY-01 / 02 — Macierz scenariuszy testowych (20 regresji + 12 FIX-08 + 9 FIX-02 + 9 FIX-03 + 9 FIX-04 + 16 ANDY-02)
 
 Legenda statusów:
 - **IMPLEMENTED** — zaimplementowane w kodzie i zweryfikowane statycznie.
@@ -69,3 +69,9 @@ Legenda statusów:
 | F4-7 | HTTP 429 w trakcie pollingu (`Retry-After: 1`) -> bezpieczne wznowienie po oknie czasu bez duplikatu `POST /jobs`, z 1 krokiem Undo | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | F4-8 | HTTP 429 podczas anulowania -> zachowanie `jobId` (`cancelPending=true`), ponowienie anulowania zwraca `confirmed=true` i `activeJob=null` (zero osieroconych zadań) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
 | F4-9 | Zachowanie pełnego raportu diagnostycznego FIX-03 po przejściu przez obsługę HTTP 429 (FIX-04) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** |
+| A2-1 | `PhotographyToolRegistry`: pełna inwentaryzacja 21 modułów Luminy oraz ścisła bramka v1 (`getAndyV1ExecutableToolNames()` === `["apply_adjustments", "undo", "redo"]`) | **MOCK PASS** (`test-andy-bridge.ts`) | — (logika deterministyczna) |
+| A2-2 | `buildPhotographyContext()`: wyliczenie 64-kubełkowego histogramu (`underexposed`, `overexposed`, `cool_cast`, `warm_cast`, clipping) + detekcja wielu twarzy przy `image_attached=false` i zerowym wycieku PII/nazw plików | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (żywe płótno Electron) |
+| A2-3..14 | 12 kryterialnych poleceń autonomicznych (Zadanie 6): `Ociepl zdjęcie.`, `Lekko rozjaśnij zdjęcie.`, `Usuń głębokie cienie.`, `Zdjęcie jest za ciemne.`, `Kolory są zbyt intensywne.`, `Zrób zdjęcie trochę bardziej wyraziste.`, `Popraw zdjęcie.`, `Nadaj zdjęciu bardziej naturalne kolory.`, `Dodaj delikatną winietę.`, `Ustaw ekspozycję na -0,5 EV.`, `Cofnij ostatnią zmianę.`, `Ponów.` — weryfikacja semantyczna + 1 atomowy krok Undo | **MOCK PASS** (`test-andy-bridge.ts` z Mock Engine) | **NOT TESTED** (`scripts/test-andy-acceptance-qwen.ps1` z żywym Qwen) |
+| A2-15 | Kontrola semantyczna poleceń spoza v1 (`Zamień tło na niebieskie.`) i sprzecznych (`Rozjaśnij i przyciemnij zdjęcie jednocześnie.`) -> bezpieczne `clarification`, brak mutacji | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (`test-andy-acceptance-qwen.ps1`) |
+| A2-16 | Wykrycie fałszywej deklaracji analizy wizualnej (`image_attached=false`) przez `evaluateAndySemanticQuality()` oraz audyt `vision.describe` (`audit-andy-vision.ps1`) | **MOCK PASS** (`test-andy-bridge.ts`) | **NOT TESTED** (`scripts/audit-andy-vision.ps1`) |
+

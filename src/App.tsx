@@ -3255,6 +3255,7 @@ export default function App() {
     layerGroups,
     guides,
     histogram,
+    landmarks,
     mcpSettings,
     historyIndex: historyIdxRef.current,
     stateRevision: stateRevisionRef.current,
@@ -3291,6 +3292,7 @@ export default function App() {
     layerGroups,
     guides,
     histogram,
+    landmarks,
     mcpSettings,
     historyIndex: historyIdxRef.current,
     stateRevision: currentStateRevision,
@@ -3325,6 +3327,7 @@ export default function App() {
           historyIndex: historyIdxRef.current,
           renderedCanvas: latestCanvasRef.current,
           histogram: cur.histogram,
+          landmarks: cur.landmarks,
         };
       },
       getMcpSettings: () => runtimeSnapshotRef.current.mcpSettings,
@@ -3949,12 +3952,23 @@ export default function App() {
       let jobFinishedOnEngine = false;
 
       try {
+        const liveHistogram = snap.renderedCanvas
+          ? computeHistogram(snap.renderedCanvas)
+          : snap.histogram;
         const appContext = buildAndyInterpretAppContext({
           lightroom: snap.lightroom,
           canUndo: snap.canUndo,
           canRedo: snap.canRedo,
           historyIndex: snap.historyIndex,
           historyLength: snap.historyLength,
+          histogram: liveHistogram,
+          landmarks: snap.landmarks,
+          retouch: snap.retouch,
+          background: snap.background,
+          layers: snap.layers,
+          canvasWidth: snap.canvasWidth,
+          canvasHeight: snap.canvasHeight,
+          templateId: snap.templateId,
         });
 
         const started = await client.submitInterpretJob(
@@ -4306,12 +4320,23 @@ export default function App() {
     const snap = engine.getState();
     setAndyStatusLoading(true);
     try {
+      const liveHistogram = snap.renderedCanvas
+        ? computeHistogram(snap.renderedCanvas)
+        : snap.histogram;
       const appContext = buildAndyInterpretAppContext({
         lightroom: snap.lightroom,
         canUndo: snap.canUndo,
         canRedo: snap.canRedo,
         historyIndex: snap.historyIndex,
         historyLength: snap.historyLength,
+        histogram: liveHistogram,
+        landmarks: snap.landmarks,
+        retouch: snap.retouch,
+        background: snap.background,
+        layers: snap.layers,
+        canvasWidth: snap.canvasWidth,
+        canvasHeight: snap.canvasHeight,
+        templateId: snap.templateId,
       });
       const res = await client.runSyncTest({
         command: 'Rozjaśnij cienie',
