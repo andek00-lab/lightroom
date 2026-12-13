@@ -8,7 +8,7 @@ Moduł **Centrum AI** w aplikacji **Lumina / PhotoClip Pro** wprowadza wspólną
 2. **Gemini (`gemini`)** — przygotowany adapter planowania chmurowego przez `@google/genai` i zmienną serwerową `GEMINI_API_KEY` (Free Tier, domyślnie `gemini-3.5-flash-lite`; pełne wdrożenie w etapie `LUMINA-AI-PROVIDERS-02`). Niezależny od generatora **Stwórz z AI** (`gemini-nano-banana-2.1`).
 3. **Andy AI Engine (`andy-local`)** — w pełni lokalny i offline asystent oparty o **Qwen** i RBAC klienta `lumina` (`127.0.0.1:8765`), zachowany bez regresji.
 
-Żaden dostawca AI nie mutuje bezpośrednio stanu React, warstw ani historii Undo. Każdy model zwraca ustrukturyzowany JSON zgodny ze schematem `AndyInterpretOutputSchema` (`executed: false`), który następnie przechodzi walidację Zod, kompilację w `CreativePlanService` oraz zatwierdzanie przez `LuminaCommandEngine` lub `CreativePlanExecutor` (`useCreativeTransactionController`).
+Żaden dostawca AI nie mutuje bezpośrednio stanu React, warstw ani historii Undo. Każdy model zwraca ustrukturyzowany JSON (`executed: false`) zgodny ze schematem `AndyInterpretOutputSchema` (proste korekcje suwaków / historia) albo `OpenCloudPlannerEnvelopeSchema` z dynamicznym polem `creative_plan` (`OpenCreativePlanDraftSchema`) dla złożonych kompozycji Creative Studio w **jednym** wywołaniu AI (`parseStrictPlannerResponse`). Wynik przechodzi ścisłą walidację Zod i kontrolę DAG w `CreativePlanService`, a następnie jest wykonywany w trybie roboczym przez `LuminaCommandEngine` lub `CreativePlanExecutor` (`useCreativeTransactionController`).
 
 ---
 
@@ -16,12 +16,12 @@ Moduł **Centrum AI** w aplikacji **Lumina / PhotoClip Pro** wprowadza wspólną
 
 | Element | Rola | Plik |
 |---|---|---|
-| Wspólny kontrakt | Typy dostawców, możliwości (`AIProviderCapabilities`), stany autoryzacji/kwot, zgody prywatności, parser `parseStrictInterpretJson` | `src/shared/aiProviderContract.ts` |
-| Rejestr i Router | `AIProvider`, `AIProviderRegistry`, `AIProviderRouter` (respektuje `routePhotographyTask`, blokuje auto-fallback) | `src/engine/aiProviderRegistry.ts` |
-| Adaptery frontendowe | `ChatGPTSubscriptionProvider`, `GeminiProvider`, `AndyLocalProvider`, `AIProviderClient` | `src/engine/providers/*` |
-| Serwis planowania | `CreativePlanService` — orkiestruje routing -> inferencję -> walidację Zod -> budowę planu -> pomiar czasów | `src/engine/creativePlanService.ts` |
-| Backend SIWC | `SiwcAuthClient` — OAuth PKCE (`S256`), rejestracja dynamiczna z `client_id` w callbacku, pełna weryfikacja OIDC `id_token` (JWKS, `iss`, `aud`, `nonce`), odświeżanie tokenów, `/v1/models`, SSE `/v1/responses` | `server/siwcAuthClient.ts` |
-| Backend Gemini | `GeminiPlannerClient` — `@google/genai` po stronie serwera, `User-Agent: aistudio-build` | `server/geminiPlannerClient.ts` |
+| Wspólny kontrakt | Typy dostawców, możliwości (`AIProviderCapabilities`), stany autoryzacji/kwot, zgody prywatności, parsery `parseStrictInterpretJson` i `parseStrictPlannerResponse` oraz otwarty prompt katalogu Creative Studio (`buildCloudPlannerSystemInstruction` / `buildCloudPlannerUserPrompt`) | `src/shared/aiProviderContract.ts` |
+| Rejestr i Router | `AIProvider`, `AIProviderRegistry`, `AIProviderRouter` (respektuje `routePhotographyTask`, kieruje otwarte polecenia do aktywnego planera, blokuje auto-fallback) | `src/engine/aiProviderRegistry.ts` |
+| Adaptery frontendowe | `ChatGPTSubscriptionProvider`, `GeminiProvider`, `AndyLocalProvider`, `AIProviderClient` (przekazują `creativePlan` i `output`) | `src/engine/providers/*` |
+| Serwis planowania | `CreativePlanService` — orkiestruje routing -> inferencję (1 wywołanie dla chmury) -> walidację Zod + DAG (`validateCreativePlan`) -> budowę planu -> pomiar czasów | `src/engine/creativePlanService.ts` |
+| Backend SIWC | `SiwcAuthClient` — OAuth PKCE (`S256`), rejestracja dynamiczna z `client_id` w callbacku, pełna weryfikacja OIDC `id_token` (JWKS, `iss`, `aud`, `nonce`), odświeżanie tokenów, `/v1/models`, SSE `/v1/responses` (parsowanie otwartego planera `creative_plan` + oddzielny `diagnostic-test`) | `server/siwcAuthClient.ts` |
+| Backend Gemini | `GeminiPlannerClient` — `@google/genai` po stronie serwera, `User-Agent: aistudio-build`, parser `parseStrictPlannerResponse` | `server/geminiPlannerClient.ts` |
 | API Express | `/api/providers/*` chronione przez `mcpHub.uiAuthMiddlewares` (`X-Lumina-UI` + `uiToken`) | `server/aiProviderRoutes.ts` |
 
 ---

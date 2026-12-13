@@ -7,6 +7,7 @@ import path from 'node:path';
 import express from 'express';
 import {
   DEFAULT_BACKGROUND,
+  DEFAULT_FACE_LANDMARKS,
   DEFAULT_LIGHTROOM,
   DEFAULT_RETOUCH,
 } from '../src/data/presets';
@@ -17,9 +18,11 @@ import { attachAIProviderRoutes } from '../server/aiProviderRoutes';
 import { GeminiPlannerClient } from '../server/geminiPlannerClient';
 import { SiwcAuthClient } from '../server/siwcAuthClient';
 import {
+  AIProviderPlanResponse,
   AIProvidersStatusResponse,
   CHATGPT_SIWC_REQUIRED_SCOPE,
   parseStrictInterpretJson,
+  parseStrictPlannerResponse,
 } from '../src/shared/aiProviderContract';
 import {
   AndyInterpretOutput,
@@ -29,6 +32,7 @@ import {
 import { buildCreativeExecutionPlan } from '../src/shared/creativeAgentContract';
 import { DEFAULT_MCP_BRIDGE_SETTINGS } from '../src/shared/mcpContract';
 import { LuminaCommandEngine } from '../src/engine/commandEngine';
+import { createBrowserCreativeToolAdapter } from '../src/engine/creativeBrowserAdapter';
 import {
   CreativePlanExecutor,
   CreativeToolAdapter,
@@ -46,6 +50,7 @@ import {
   LightroomSettings,
   PhotoLayer,
   SamplePhoto,
+  TextLayer,
 } from '../src/types/editor';
 
 interface MockIdTokenOverrides {
@@ -82,6 +87,7 @@ interface MockOpenAiState {
   idTokenOverrides: MockIdTokenOverrides | null;
   modelsStatusOverride: number | null;
   modelsResponseOverride: unknown | undefined;
+  customPlanText: string | null;
 }
 
 function createMockRsaJwks() {
@@ -396,7 +402,7 @@ async function startMockOpenAiServer(state: MockOpenAiState) {
         ? 'LUMINA_OK'
         : state.forceInvalidJsonInPlan
           ? 'TO NIE JEST POPRAWNY JSON'
-          : validModelJson;
+          : state.customPlanText ?? validModelJson;
 
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
@@ -619,6 +625,34 @@ function makeInMemoryEditorHarness() {
     },
   };
 
+  const browserComposition = createBrowserCreativeToolAdapter({
+    getRuntime: () => ({
+      activeProjectId: 'proj-test-providers',
+      activePhoto: samplePhoto,
+      activeTemplateId: snap.templateId,
+      canvasWidth: snap.canvasWidth,
+      canvasHeight: snap.canvasHeight,
+      lightroom: snap.lightroom,
+      retouch: snap.retouch,
+      background: snap.background,
+      layers: snap.layers,
+      layerGroups: snap.layerGroups ?? [],
+      guides: snap.guides ?? [],
+      landmarks: DEFAULT_FACE_LANDMARKS,
+      historyIndex: historyIdx,
+      stateRevision,
+    }),
+    applyWorkingSnapshot: (next) => {
+      snap = JSON.parse(JSON.stringify(next)) as EditorSnapshot;
+    },
+    ensureImageLoaded: async () => ({ naturalWidth: 0, naturalHeight: 0 }) as HTMLImageElement,
+    getRenderedCanvas: () => null,
+    commitSingleUndoSnapshot: () => {},
+  });
+  adapter.applyWorkingTemplateOrPreset = browserComposition.applyWorkingTemplateOrPreset;
+  adapter.applyWorkingCropAndFraming = browserComposition.applyWorkingCropAndFraming;
+  adapter.applyWorkingTextOverlay = browserComposition.applyWorkingTextOverlay;
+
   return {
     engine,
     adapter,
@@ -658,6 +692,7 @@ async function runTests() {
     idTokenOverrides: null,
     modelsStatusOverride: null,
     modelsResponseOverride: undefined,
+    customPlanText: null,
   };
 
   const mockOpenAi = await startMockOpenAiServer(mockOpenAiState);
@@ -686,25 +721,28 @@ async function runTests() {
 
   const siwcClient = createTestSiwcClient(siwcAuthPath);
 
+  let customGeminiPlanText: string | null = null;
   const geminiClient = new GeminiPlannerClient({
     generateContentOverride: async () => ({
-      text: JSON.stringify({
-        intent: 'Ciepłe zbalansowanie kolorystyki zdjęcia przez Gemini',
-        needs_clarification: false,
-        clarification_question: null,
-        proposed_actions: [
-          {
-            name: 'apply_adjustments',
-            arguments: {
-              mode: 'delta',
-              temperature: 12,
-              shadows: 18,
-              reason: 'Lekkie ocieplenie tonów',
+      text:
+        customGeminiPlanText ??
+        JSON.stringify({
+          intent: 'Ciepłe zbalansowanie kolorystyki zdjęcia przez Gemini',
+          needs_clarification: false,
+          clarification_question: null,
+          proposed_actions: [
+            {
+              name: 'apply_adjustments',
+              arguments: {
+                mode: 'delta',
+                temperature: 12,
+                shadows: 18,
+                reason: 'Lekkie ocieplenie tonów',
+              },
             },
-          },
-        ],
-        executed: false,
-      }),
+          ],
+          executed: false,
+        }),
     }),
   });
 
@@ -757,7 +795,7 @@ async function runTests() {
     };
   };
 
-  const TOTAL_TESTS = 27;
+  const TOTAL_TESTS = 31;
 
   try {
     // 1. Official SIWC PKCE + nonce + callback-issued client_id + token response WITHOUT client_id + RS256 JWKS ID token
@@ -1536,8 +1574,493 @@ async function runTests() {
       (e: unknown) => e instanceof Error && (e as { code?: string }).code === 'SIWC_MISSING_REQUIRED_SCOPE'
     );
 
-    // 27. parseStrictInterpretJson + logout preserving issued client_id & revoking token
-    console.log(`27/${TOTAL_TESTS} Test parseStrictInterpretJson oraz wylogowania (logout + oauth/revoke)...`);
+    // 27. [LUMINA-ANDY-04] Open Creative Planning (ChatGPT SIWC, 1 call) dla dowolnego polecenia spoza podpowiedzi
+    console.log(`27/${TOTAL_TESTS} [ANDY-04] Test otwartego planera kreatywnego ChatGPT w 1 wywołaniu (plakat i grafika reklamowa)...`);
+    const openRegistry = new AIProviderRegistry();
+    openRegistry.register({
+      id: 'chatgpt',
+      getCapabilities: (snap) => snap?.providers?.chatgpt ?? null,
+      planCommand: async (input) => {
+        const res = await apiCall<AIProviderPlanResponse>('/api/providers/plan', 'POST', {
+          requestId: input.requestId,
+          providerId: 'chatgpt',
+          modelId: input.modelId,
+          command: input.command,
+          appContext: input.appContext as unknown as Record<string, unknown>,
+          includeImagePreview: input.includeImagePreview,
+          cloudImageConsentGranted: input.cloudImageConsentGranted,
+        });
+        assert.equal(res.status, 200);
+        return {
+          requestId: res.json.requestId,
+          providerId: 'chatgpt',
+          modelId: res.json.modelId,
+          output: res.json.output,
+          creativePlan: res.json.creativePlan ?? null,
+          imageAttached: res.json.imageAttached,
+          inferenceMs: res.json.inferenceMs,
+          planValidationMs: res.json.planValidationMs,
+          deviceUsed: 'OpenAI ChatGPT (SIWC)',
+          fallbackUsed: false,
+        };
+      },
+    });
+    openRegistry.register({
+      id: 'gemini',
+      getCapabilities: (snap) => snap?.providers?.gemini ?? null,
+      planCommand: async (input) => {
+        const res = await apiCall<AIProviderPlanResponse>('/api/providers/plan', 'POST', {
+          requestId: input.requestId,
+          providerId: 'gemini',
+          modelId: input.modelId,
+          command: input.command,
+          appContext: input.appContext as unknown as Record<string, unknown>,
+          includeImagePreview: input.includeImagePreview,
+          cloudImageConsentGranted: input.cloudImageConsentGranted,
+        });
+        assert.equal(res.status, 200);
+        return {
+          requestId: res.json.requestId,
+          providerId: 'gemini',
+          modelId: res.json.modelId,
+          output: res.json.output,
+          creativePlan: res.json.creativePlan ?? null,
+          imageAttached: res.json.imageAttached,
+          inferenceMs: res.json.inferenceMs,
+          planValidationMs: res.json.planValidationMs,
+          deviceUsed: 'Google Gemini (Server Proxy)',
+          fallbackUsed: false,
+        };
+      },
+    });
+
+    // Clear temporary quota-exhausted flag left by Test 15 via a passing diagnostic check
+    await apiCall('/api/providers/chatgpt/diagnostic-test', 'POST', {});
+    const liveStatus = await apiCall<AIProvidersStatusResponse>('/api/providers/status', 'GET');
+    assert.equal(liveStatus.json.providers.chatgpt.available, true);
+    assert.equal(liveStatus.json.providers.gemini.available, true);
+
+    const openRouter = new AIProviderRouter(openRegistry);
+    const openService = new CreativePlanService(openRouter);
+
+    // Freeform creative prompt -> ChatGPT composes multi-step poster plan in 1 call
+    mockOpenAiState.responsesRequestCount = 0;
+    mockOpenAiState.customPlanText = JSON.stringify({
+      intent: 'Elegancki plakat 4:5 z odseparowaną postacią i tytułem',
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [],
+      creative_plan: {
+        goal: 'Elegancki plakat studyjny 1080×1350',
+        target_format_summary: '1080×1350 (4:5 Plakat)',
+        steps: [
+          {
+            step_id: 'p1',
+            title: 'Format plakatu 4:5',
+            tool: 'templates_and_presets',
+            arguments: { templateId: 'fb-ig-portrait', width: 1080, height: 1350, safeZone: 'fb-ads' },
+            dependencies: [],
+            preconditions: ['active_photo_loaded'],
+            expected_result: 'Płótno 1080×1350.',
+          },
+          {
+            step_id: 'p2',
+            title: 'Segmentacja BiRefNet',
+            tool: 'birefnet_segmentation',
+            arguments: { targetRole: 'main', reuseExistingMask: true },
+            dependencies: ['p1'],
+            preconditions: ['active_photo_loaded'],
+            expected_result: 'Maska postaci.',
+          },
+          {
+            step_id: 'p3',
+            title: 'Ciemne tło gradientowe',
+            tool: 'background_replace',
+            arguments: {
+              mode: 'gradient',
+              solidColor: '#0F172A',
+              gradientType: 'linear',
+              gradientAngle: 160,
+              gradientStops: ['#0F172A', '#312E81'],
+              subjectOutlineWidth: 0,
+              subjectShadowBlur: 24,
+              subjectShadowOpacity: 40,
+            },
+            dependencies: ['p2'],
+            preconditions: ['subject_mask_available'],
+            expected_result: 'Tło gradientowe.',
+          },
+          {
+            step_id: 'p4',
+            title: 'Kadrowanie centralne',
+            tool: 'crop_and_framing',
+            arguments: {
+              targetRole: 'main',
+              targetAspect: '4:5',
+              subjectAnchor: 'center',
+              preserveFaceHeadroom: true,
+            },
+            dependencies: ['p3'],
+            preconditions: ['active_photo_loaded'],
+            expected_result: 'Postać wyśrodkowana.',
+          },
+          {
+            step_id: 'p5',
+            title: 'Styl kinowy',
+            tool: 'apply_adjustments',
+            arguments: { mode: 'delta', contrast: 14, clarity: 10, shadows: 12 },
+            dependencies: ['p4'],
+            preconditions: ['valid_lightroom_bounds'],
+            expected_result: 'Kontrast plakatowy.',
+          },
+          {
+            step_id: 'p6',
+            title: 'Nagłówek plakatu',
+            tool: 'text_overlay',
+            arguments: {
+              text: 'PREMIERA',
+              fontFamily: 'Bebas Neue',
+              fontSize: 96,
+              fontWeight: 700,
+              uppercase: true,
+              align: 'center',
+              xNormalized: 0.5,
+              yNormalized: 0.16,
+              safeMarginPct: 8,
+            },
+            dependencies: ['p5'],
+            preconditions: ['active_photo_loaded'],
+            expected_result: 'Edytowalna warstwa TextLayer.',
+          },
+        ],
+      },
+      executed: false,
+    });
+
+    const posterHarness = makeInMemoryEditorHarness();
+    const posterOutcome = await openService.generateActionablePlan({
+      requestId: 'open-poster-1',
+      command: 'Zrób elegancki plakat z tym zdjęciem',
+      selectedProviderId: 'chatgpt',
+      statusSnapshot: liveStatus.json,
+      routerContext: {
+        canUndo: false,
+        canRedo: false,
+        hasActivePhoto: true,
+        hasExistingMask: false,
+        currentLightroom: { ...DEFAULT_LIGHTROOM },
+        canvasWidth: 800,
+        canvasHeight: 600,
+        templateId: 'original',
+      },
+      hasExistingMask: false,
+      buildAppContext: makeTestAppContext,
+      currentLightroom: { ...DEFAULT_LIGHTROOM },
+      historyState: { canUndo: false, canRedo: false },
+      wantImagePreview: false,
+      cloudImageConsentByProvider: { chatgpt: false, gemini: false },
+    });
+    assert.equal(mockOpenAiState.responsesRequestCount, 1, 'Cały plakat zaplanowany w 1 wywołaniu AI!');
+    assert.equal(posterOutcome.kind, 'creative-plan');
+    if (posterOutcome.kind === 'creative-plan') {
+      assert.equal(posterOutcome.plan.planner_source, 'ai-planner');
+      assert.equal(posterOutcome.plan.steps.length, 6);
+      assert.equal(posterOutcome.imageAttached, false);
+      // Verify prompt includes creative_studio_catalog and image_attached=false honesty rule
+      const instructionsText = String(mockOpenAiState.lastResponsesPayload?.instructions || '');
+      assert.ok(instructionsText.includes('creative_plan'));
+      assert.ok(instructionsText.includes('image_attached=false'));
+
+      const execSession = await executor.executePreview(posterOutcome.plan, posterHarness.adapter, {
+        expectedState: posterHarness.adapter.getStateGuard(),
+        qwenInferenceMs: posterOutcome.timing.inferenceMs,
+        qwenCallCount: 1,
+      });
+      await executor.commitPreview(execSession, posterHarness.adapter);
+      assert.equal(posterHarness.getSnapshot().templateId, 'fb-ig-portrait');
+      assert.equal(posterHarness.getSnapshot().canvasWidth, 1080);
+      assert.equal(posterHarness.getSnapshot().canvasHeight, 1350);
+      assert.equal(hasSubjectMaskOnLayers(posterHarness.getSnapshot().layers), true);
+      const addedTxt = posterHarness.getSnapshot().layers.find((l): l is TextLayer => l.type === 'text');
+      assert.ok(addedTxt && addedTxt.text === 'PREMIERA');
+    }
+    mockOpenAiState.customPlanText = null;
+
+    // 28. [LUMINA-ANDY-04] Open Creative Planning via Gemini (zdjęcie profilowe na jasnym tle w 1 wywołaniu)
+    console.log(`28/${TOTAL_TESTS} [ANDY-04] Test otwartego planera Gemini dla zdjęcia profilowego na jasnym tle...`);
+    customGeminiPlanText = JSON.stringify({
+      intent: 'Profesjonalne zdjęcie profilowe 1:1 na jasnym tle',
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [],
+      creative_plan: {
+        goal: 'Zdjęcie profilowe 1080×1080',
+        target_format_summary: '1080×1080 (1:1 Profilowe)',
+        steps: [
+          {
+            step_id: 'g1',
+            title: 'Kadr kwadratowy 1:1',
+            tool: 'templates_and_presets',
+            arguments: { templateId: 'fb-ads-square', width: 1080, height: 1080, safeZone: 'fb-ads' },
+            dependencies: [],
+            preconditions: ['active_photo_loaded'],
+            expected_result: 'Płótno 1080×1080.',
+          },
+          {
+            step_id: 'g2',
+            title: 'Segmentacja postaci',
+            tool: 'birefnet_segmentation',
+            arguments: { targetRole: 'main', reuseExistingMask: true },
+            dependencies: ['g1'],
+            preconditions: ['active_photo_loaded'],
+            expected_result: 'Maska postaci.',
+          },
+          {
+            step_id: 'g3',
+            title: 'Jasne tło studyjne',
+            tool: 'background_replace',
+            arguments: { mode: 'solid', solidColor: '#F4F4F5' },
+            dependencies: ['g2'],
+            preconditions: ['subject_mask_available'],
+            expected_result: 'Jasne czyste tło.',
+          },
+          {
+            step_id: 'g4',
+            title: 'Zbliżenie portretowe',
+            tool: 'crop_and_framing',
+            arguments: { targetRole: 'main', targetAspect: '1:1', subjectAnchor: 'center', preserveFaceHeadroom: true },
+            dependencies: ['g3'],
+            preconditions: ['active_photo_loaded'],
+            expected_result: 'Wyśrodkowana sylwetka.',
+          },
+          {
+            step_id: 'g5',
+            title: 'Naturalne światło studyjne',
+            tool: 'apply_adjustments',
+            arguments: { mode: 'delta', exposure: 0.1, shadows: 16, highlights: -8 },
+            dependencies: ['g4'],
+            preconditions: ['valid_lightroom_bounds'],
+            expected_result: 'Miękkie światło.',
+          },
+        ],
+      },
+      executed: false,
+    });
+    const gemHarness = makeInMemoryEditorHarness();
+    const gemOutcome = await openService.generateActionablePlan({
+      requestId: 'open-gemini-profile-1',
+      command: 'Zrób zdjęcie profilowe na jasnym tle',
+      selectedProviderId: 'gemini',
+      statusSnapshot: liveStatus.json,
+      routerContext: {
+        canUndo: false,
+        canRedo: false,
+        hasActivePhoto: true,
+        hasExistingMask: false,
+        currentLightroom: { ...DEFAULT_LIGHTROOM },
+        canvasWidth: 800,
+        canvasHeight: 600,
+        templateId: 'original',
+      },
+      hasExistingMask: false,
+      buildAppContext: makeTestAppContext,
+      currentLightroom: { ...DEFAULT_LIGHTROOM },
+      historyState: { canUndo: false, canRedo: false },
+      wantImagePreview: false,
+      cloudImageConsentByProvider: { chatgpt: false, gemini: false },
+    });
+    assert.equal(gemOutcome.kind, 'creative-plan');
+    if (gemOutcome.kind === 'creative-plan') {
+      const s = await executor.executePreview(gemOutcome.plan, gemHarness.adapter, {
+        expectedState: gemHarness.adapter.getStateGuard(),
+      });
+      await executor.commitPreview(s, gemHarness.adapter);
+      assert.equal(gemHarness.getSnapshot().canvasWidth, 1080);
+      assert.equal(gemHarness.getSnapshot().canvasHeight, 1080);
+      assert.equal(gemHarness.getSnapshot().background.solidColor, '#F4F4F5');
+    }
+    customGeminiPlanText = null;
+
+    // 29. [LUMINA-ANDY-04] Strict rejection of unimplemented tools + honest unsupported-feature clarification
+    console.log(`29/${TOTAL_TESTS} [ANDY-04] Test odrzucenia niezaimplementowanego narzędzia oraz uczciwej odpowiedzi dla funkcji spoza zakresu...`);
+    const invalidPlannerJson = parseStrictPlannerResponse(
+      JSON.stringify({
+        intent: 'Dorysowanie tła generatywnie',
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [],
+        creative_plan: {
+          goal: 'Inpainting AI',
+          steps: [
+            {
+              step_id: 'bad-1',
+              title: 'Inpainting',
+              tool: 'photo_restoration',
+              arguments: {},
+              dependencies: [],
+              preconditions: [],
+              expected_result: 'Nie powinno przejść',
+            },
+          ],
+        },
+        executed: false,
+      })
+    );
+    assert.equal(invalidPlannerJson.ok, false);
+
+    mockOpenAiState.customPlanText = JSON.stringify({
+      intent: 'Prośba o montaż wideo spoza zakresu narzędzi',
+      needs_clarification: true,
+      clarification_question:
+        'Obecnie silnik nie obsługuje montażu wideo ani animacji klatek — mogę natomiast przygotować statyczną miniaturę 16:9 lub plakat.',
+      proposed_actions: [],
+      executed: false,
+    });
+    const honestClarification = await openService.generateActionablePlan({
+      requestId: 'open-unsupported-video',
+      command: 'Zmontuj z tego 10-sekundowy film z muzyką',
+      selectedProviderId: 'chatgpt',
+      statusSnapshot: liveStatus.json,
+      routerContext: {
+        canUndo: false,
+        canRedo: false,
+        hasActivePhoto: true,
+        hasExistingMask: false,
+        currentLightroom: { ...DEFAULT_LIGHTROOM },
+        canvasWidth: 800,
+        canvasHeight: 600,
+        templateId: 'original',
+      },
+      hasExistingMask: false,
+      buildAppContext: makeTestAppContext,
+      currentLightroom: { ...DEFAULT_LIGHTROOM },
+      historyState: { canUndo: false, canRedo: false },
+      wantImagePreview: false,
+      cloudImageConsentByProvider: { chatgpt: false, gemini: false },
+    });
+    assert.equal(honestClarification.kind, 'automatic-photo');
+    if (honestClarification.kind === 'automatic-photo') {
+      assert.equal(honestClarification.compiled.kind, 'clarification');
+      assert.ok(honestClarification.compiled.question.includes('wideo'));
+    }
+    mockOpenAiState.customPlanText = null;
+
+    // 30. [LUMINA-ANDY-04] YouTube thumbnail ("Zrób z tego miniaturę na YouTube") end-to-end 1-call + Undo/Redo
+    console.log(`30/${TOTAL_TESTS} [ANDY-04] Test polecenia „Zrób z tego miniaturę na YouTube” end-to-end w 1 wywołaniu...`);
+    mockOpenAiState.responsesRequestCount = 0;
+    mockOpenAiState.customPlanText = JSON.stringify({
+      intent: 'Miniatura YouTube 1280x720 z wyciętą postacią po lewej i wyrazistym kontrastem',
+      needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [],
+      creative_plan: {
+        goal: 'Miniatura na YouTube 1280×720',
+        target_format_summary: '1280×720 (16:9 YouTube)',
+        steps: [
+          {
+            step_id: 'yt1',
+            title: 'Format miniatury YouTube 1280x720',
+            tool: 'templates_and_presets',
+            arguments: { templateId: 'yt-thumb', width: 1280, height: 720, safeZone: 'youtube' },
+            dependencies: [],
+            preconditions: ['active_photo_loaded'],
+            expected_result: 'Płótno 1280x720.',
+          },
+          {
+            step_id: 'yt2',
+            title: 'Wycięcie postaci BiRefNet',
+            tool: 'birefnet_segmentation',
+            arguments: { targetRole: 'main', reuseExistingMask: true },
+            dependencies: ['yt1'],
+            preconditions: ['active_photo_loaded'],
+            expected_result: 'Maska postaci.',
+          },
+          {
+            step_id: 'yt3',
+            title: 'Kontrastowe tło gradientowe + obrys',
+            tool: 'background_replace',
+            arguments: {
+              mode: 'gradient',
+              solidColor: '#0F172A',
+              gradientType: 'linear',
+              gradientAngle: 135,
+              gradientStops: ['#0F172A', '#1D4ED8'],
+              subjectOutlineWidth: 5,
+              subjectOutlineColor: '#FFFFFF',
+            },
+            dependencies: ['yt2'],
+            preconditions: ['subject_mask_available'],
+            expected_result: 'Dynamiczne tło YouTube.',
+          },
+          {
+            step_id: 'yt4',
+            title: 'Kadrowanie po lewej stronie',
+            tool: 'crop_and_framing',
+            arguments: { targetRole: 'main', targetAspect: '16:9', subjectAnchor: 'left', preserveFaceHeadroom: true },
+            dependencies: ['yt3'],
+            preconditions: ['active_photo_loaded'],
+            expected_result: 'Postać po lewej.',
+          },
+          {
+            step_id: 'yt5',
+            title: 'Korekcja kontrastu i wyrazistości',
+            tool: 'apply_adjustments',
+            arguments: { mode: 'delta', contrast: 16, clarity: 12, vibrance: 14 },
+            dependencies: ['yt4'],
+            preconditions: ['valid_lightroom_bounds'],
+            expected_result: 'Czytelna miniatura.',
+          },
+        ],
+      },
+      executed: false,
+    });
+    const ytHarness = makeInMemoryEditorHarness();
+    const ytOutcome = await openService.generateActionablePlan({
+      requestId: 'open-yt-1',
+      command: 'Zrób z tego miniaturę na YouTube',
+      selectedProviderId: 'chatgpt',
+      statusSnapshot: liveStatus.json,
+      routerContext: {
+        canUndo: false,
+        canRedo: false,
+        hasActivePhoto: true,
+        hasExistingMask: false,
+        currentLightroom: { ...DEFAULT_LIGHTROOM },
+        canvasWidth: 800,
+        canvasHeight: 600,
+        templateId: 'original',
+      },
+      hasExistingMask: false,
+      buildAppContext: makeTestAppContext,
+      currentLightroom: { ...DEFAULT_LIGHTROOM },
+      historyState: { canUndo: false, canRedo: false },
+      wantImagePreview: false,
+      cloudImageConsentByProvider: { chatgpt: false, gemini: false },
+    });
+    assert.equal(mockOpenAiState.responsesRequestCount, 1);
+    assert.equal(ytOutcome.kind, 'creative-plan');
+    if (ytOutcome.kind === 'creative-plan') {
+      const s = await executor.executePreview(ytOutcome.plan, ytHarness.adapter, {
+        expectedState: ytHarness.adapter.getStateGuard(),
+      });
+      await executor.commitPreview(s, ytHarness.adapter);
+      assert.equal(ytHarness.getSnapshot().templateId, 'yt-thumb');
+      assert.equal(ytHarness.getSnapshot().canvasWidth, 1280);
+      assert.equal(ytHarness.getSnapshot().canvasHeight, 720);
+      assert.equal(ytHarness.getHistoryLength(), 2);
+
+      await ytHarness.engine.execute('undo', {}, { source: 'andy', actor: 'YT Undo', requestId: 'yt-u1' });
+      assert.equal(ytHarness.getSnapshot().templateId, 'original');
+      assert.equal(ytHarness.getSnapshot().canvasWidth, 800);
+
+      await ytHarness.engine.execute('redo', {}, { source: 'andy', actor: 'YT Redo', requestId: 'yt-r1' });
+      assert.equal(ytHarness.getSnapshot().templateId, 'yt-thumb');
+      assert.equal(ytHarness.getSnapshot().canvasWidth, 1280);
+    }
+    mockOpenAiState.customPlanText = null;
+
+    // 31. parseStrictInterpretJson + logout preserving issued client_id & revoking token
+    console.log(`31/${TOTAL_TESTS} Test parseStrictInterpretJson oraz wylogowania (logout + oauth/revoke)...`);
     const parsedFence = parseStrictInterpretJson(
       '```json\n{"intent":"Test","needs_clarification":false,"clarification_question":null,"proposed_actions":[{"name":"undo","arguments":{}}],"executed":false}\n```'
     );
@@ -1553,7 +2076,7 @@ async function runTests() {
     assert.equal(logoutRes.json.status.chatgpt.clientId, 'oaiapp_mock_registered_client_001');
 
     console.log(
-      `\nWSZYSTKIE ${TOTAL_TESTS}/${TOTAL_TESTS} TESTÓW ZGODNOŚCI SIWC + FIX-02 + WIELOMODELOWOŚCI ZAKOŃCZONE SUKCESEM (MOCK PASS + INTEGRATION PASS).`
+      `\nWSZYSTKIE ${TOTAL_TESTS}/${TOTAL_TESTS} TESTÓW ZGODNOŚCI SIWC + FIX-02 + LUMINA-ANDY-04 ZAKOŃCZONE SUKCESEM (MOCK PASS + INTEGRATION PASS).`
     );
   } finally {
     await new Promise<void>((resolve) => appServer.close(() => resolve()));

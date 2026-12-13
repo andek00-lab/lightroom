@@ -5,9 +5,10 @@ import {
   GEMINI_IMAGE_GEN_MODEL_ID,
   GEMINI_PLANNER_DEFAULT_MODEL_ID,
   GeminiProviderPublicStatus,
+  OpenCreativePlanDraft,
   buildCloudPlannerSystemInstruction,
   buildCloudPlannerUserPrompt,
-  parseStrictInterpretJson,
+  parseStrictPlannerResponse,
 } from '../src/shared/aiProviderContract';
 import { AndyInterpretOutput } from '../src/shared/andyEngineContract';
 
@@ -132,6 +133,7 @@ export class GeminiPlannerClient {
     signal?: AbortSignal;
   }): Promise<{
     output: AndyInterpretOutput;
+    creativePlan: OpenCreativePlanDraft | null;
     modelId: string;
     imageAttached: boolean;
     inferenceMs: number;
@@ -248,7 +250,7 @@ export class GeminiPlannerClient {
     };
 
     const valStart = Date.now();
-    const parsed = parseStrictInterpretJson(rawText);
+    const parsed = parseStrictPlannerResponse(rawText);
     const planValidationMs = Date.now() - valStart;
 
     if (!parsed.ok) {
@@ -259,6 +261,7 @@ export class GeminiPlannerClient {
 
     return {
       output: parsed.output,
+      creativePlan: parsed.creativePlan,
       modelId,
       imageAttached,
       inferenceMs,

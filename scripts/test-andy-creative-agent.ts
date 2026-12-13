@@ -1,21 +1,25 @@
 import assert from 'node:assert/strict';
 import {
   DEFAULT_BACKGROUND,
+  DEFAULT_FACE_LANDMARKS,
   DEFAULT_LIGHTROOM,
   DEFAULT_RETOUCH,
 } from '../src/data/presets';
 import {
   buildCreativeExecutionPlan,
+  CreativePlanStepSchema,
   routePhotographyTask,
 } from '../src/shared/creativeAgentContract';
 import {
   getCreativeAgentExecutableToolNames,
   getPhotographyToolSpec,
 } from '../src/shared/photographyToolRegistry';
+import { parseStrictPlannerResponse } from '../src/shared/aiProviderContract';
 import {
   CommandExecutionError,
   LuminaCommandEngine,
 } from '../src/engine/commandEngine';
+import { createBrowserCreativeToolAdapter } from '../src/engine/creativeBrowserAdapter';
 import {
   CreativePlanExecutor,
   CreativeToolAdapter,
@@ -26,11 +30,11 @@ import {
 import { DEFAULT_MCP_BRIDGE_SETTINGS } from '../src/shared/mcpContract';
 import {
   BackgroundSettings,
-  EditorLayer,
   EditorSnapshot,
   LightroomSettings,
   PhotoLayer,
   SamplePhoto,
+  TextLayer,
 } from '../src/types/editor';
 
 interface InMemoryStudioHarness {
@@ -233,6 +237,35 @@ function createHarness(withExistingMask = false): InMemoryStudioHarness {
     },
   };
 
+  // Wire real browser adapter composition methods (template, crop, text) into the harness
+  const realBrowserAdapter = createBrowserCreativeToolAdapter({
+    getRuntime: () => ({
+      activeProjectId: harness.projectId,
+      activePhoto: harness.activePhoto,
+      activeTemplateId: harness.working.templateId,
+      canvasWidth: harness.working.canvasWidth,
+      canvasHeight: harness.working.canvasHeight,
+      lightroom: harness.working.lightroom,
+      retouch: harness.working.retouch,
+      background: harness.working.background,
+      layers: harness.working.layers,
+      layerGroups: harness.working.layerGroups ?? [],
+      guides: harness.working.guides ?? [],
+      landmarks: DEFAULT_FACE_LANDMARKS,
+      historyIndex: harness.historyIndex,
+      stateRevision: harness.stateRevision,
+    }),
+    applyWorkingSnapshot: (snap) => {
+      harness.working = cloneSnap(snap);
+    },
+    ensureImageLoaded: async () => ({ naturalWidth: 0, naturalHeight: 0 }) as HTMLImageElement,
+    getRenderedCanvas: () => null,
+    commitSingleUndoSnapshot: () => {},
+  });
+  harness.adapter.applyWorkingTemplateOrPreset = realBrowserAdapter.applyWorkingTemplateOrPreset;
+  harness.adapter.applyWorkingCropAndFraming = realBrowserAdapter.applyWorkingCropAndFraming;
+  harness.adapter.applyWorkingTextOverlay = realBrowserAdapter.applyWorkingTextOverlay;
+
   harness.commandEngine = new LuminaCommandEngine({
     getState: () => ({
       projectId: harness.projectId,
@@ -297,16 +330,27 @@ async function runTests() {
     console.log(`PASS [${passed}]: ${name}`);
   };
 
-  // === Zadanie 1: Task Router + Registry checks ===
+  // === Zadanie 1: Task Router + Registry checks (LUMINA-ANDY-04) ===
   const execTools = getCreativeAgentExecutableToolNames();
   assert.deepEqual(
     execTools.sort(),
-    ['apply_adjustments', 'background_replace', 'birefnet_segmentation', 'redo', 'undo'].sort()
+    [
+      'apply_adjustments',
+      'background_replace',
+      'birefnet_segmentation',
+      'crop_and_framing',
+      'redo',
+      'templates_and_presets',
+      'text_overlay',
+      'undo',
+    ].sort()
   );
-  assert.equal(getPhotographyToolSpec('templates_and_presets')?.availableInCreativeAgentV3, false);
-  assert.equal(getPhotographyToolSpec('templates_and_presets')?.implementedInBlueprintOnly, true);
-  assert.equal(getPhotographyToolSpec('crop_and_framing')?.availableInCreativeAgentV3, false);
-  assert.equal(getPhotographyToolSpec('text_overlay')?.availableInCreativeAgentV3, false);
+  assert.equal(getPhotographyToolSpec('templates_and_presets')?.availableInCreativeAgentV3, true);
+  assert.equal(getPhotographyToolSpec('templates_and_presets')?.implementedInBlueprintOnly, false);
+  assert.equal(getPhotographyToolSpec('crop_and_framing')?.availableInCreativeAgentV3, true);
+  assert.equal(getPhotographyToolSpec('crop_and_framing')?.implementedInBlueprintOnly, false);
+  assert.equal(getPhotographyToolSpec('text_overlay')?.availableInCreativeAgentV3, true);
+  assert.equal(getPhotographyToolSpec('text_overlay')?.implementedInBlueprintOnly, false);
 
   const detExposure = routePhotographyTask('Ustaw ekspozycję na -0,5 EV', {
     canUndo: false,
@@ -365,11 +409,12 @@ async function runTests() {
     }
   );
   assert.equal(creativeRoute.route, 'creative-plan');
+  assert.equal(creativeRoute.intentKind, 'background-replace');
   assert.equal(creativeRoute.backgroundSpec.solidColor, '#1D4ED8');
   assert.equal(creativeRoute.wantsLightingMatch, true);
 
-  const ytBlueprintRoute = routePhotographyTask(
-    'Zrób miniaturkę YouTube z mojego zdjęcia',
+  const ytRoute = routePhotographyTask(
+    'Zrób z tego miniaturę na YouTube',
     {
       canUndo: false,
       canRedo: false,
@@ -381,16 +426,28 @@ async function runTests() {
       templateId: 'original',
     }
   );
-  assert.equal(ytBlueprintRoute.route, 'creative-studio-blueprint');
-  assert.equal(ytBlueprintRoute.estimatedQwenCalls, 0);
-  assert.equal(ytBlueprintRoute.blueprint.targetFormat.width, 1280);
-  assert.equal(ytBlueprintRoute.blueprint.targetFormat.height, 720);
-  assert.deepEqual(ytBlueprintRoute.blueprint.missingExecutableTools, [
-    'templates_and_presets',
-    'crop_and_framing',
-    'text_overlay',
-  ]);
-  pass('Task Router rozróżnia deterministic (0 Qwen), automatic-photo (1 Qwen), creative-plan i creative-studio-blueprint');
+  assert.equal(ytRoute.route, 'creative-plan');
+  assert.equal(ytRoute.intentKind, 'youtube-thumbnail');
+  assert.equal(ytRoute.estimatedQwenCalls, 1);
+  assert.equal(ytRoute.requestedText, null);
+  assert.equal(ytRoute.wantsNoText, false);
+
+  const freeformRoute = routePhotographyTask(
+    'Zrób z tego epicką okładkę magazynu motoryzacyjnego',
+    {
+      canUndo: false,
+      canRedo: false,
+      hasActivePhoto: true,
+      hasExistingMask: false,
+      currentLightroom: DEFAULT_LIGHTROOM,
+      canvasWidth: 960,
+      canvasHeight: 1200,
+      templateId: 'original',
+    }
+  );
+  assert.equal(freeformRoute.route, 'automatic-photo');
+  assert.equal(freeformRoute.estimatedQwenCalls, 1);
+  pass('Task Router + Registry: wszystkie 6 narzędzi Creative Studio aktywne, YouTube -> creative-plan, swobodne polecenia -> otwarty planer');
 
   // === Zadanie 2: Plan validation checks ===
   const invalidBgNoMask = validateCreativePlan(
@@ -775,10 +832,271 @@ async function runTests() {
     pass('LUMINA-ANDY-03-FIX-01: zamrożony postPreviewSnapshot, terminalny COMMITTED, idempotencja i diagnostyka RAM');
   }
 
-  console.log(`\nALL ${passed} LUMINA-ANDY-03 CREATIVE AGENT TESTS PASSED!`);
+  // === LUMINA-ANDY-04 TEST A: Warianty kompozycji YouTube (brak zmyślonego tematu, z napisem, bez napisu, strony kadru) ===
+  {
+    const baseCtx = {
+      canUndo: false,
+      canRedo: false,
+      hasActivePhoto: true,
+      hasExistingMask: false,
+      currentLightroom: DEFAULT_LIGHTROOM,
+      canvasWidth: 960,
+      canvasHeight: 1200,
+      templateId: 'original',
+    };
+
+    const rNoTopic = routePhotographyTask('Zrób z tego miniaturę na YouTube', baseCtx);
+    assert.equal(rNoTopic.route, 'creative-plan');
+    const pNoTopic = buildCreativeExecutionPlan({
+      requestId: 'yt-no-topic',
+      goal: 'Zrób z tego miniaturę na YouTube',
+      backgroundSpec: rNoTopic.backgroundSpec,
+      currentLightroom: DEFAULT_LIGHTROOM,
+      hasExistingMask: false,
+      plannerSource: 'deterministic-router',
+      intentKind: rNoTopic.intentKind,
+      requestedText: rNoTopic.requestedText,
+      wantsNoText: rNoTopic.wantsNoText,
+    });
+    assert.equal(
+      pNoTopic.steps.some((s) => s.tool === 'text_overlay'),
+      false,
+      'Nie wolno wymyślać fałszywego tytułu filmu gdy użytkownik nie podał tematu!'
+    );
+
+    const rWithText = routePhotographyTask(
+      'Zrób miniaturkę z napisem „Sztuczna inteligencja”',
+      baseCtx
+    );
+    assert.equal(rWithText.route, 'creative-plan');
+    assert.equal(rWithText.requestedText, 'Sztuczna inteligencja');
+    const pWithText = buildCreativeExecutionPlan({
+      requestId: 'yt-with-text',
+      goal: 'Zrób miniaturkę z napisem „Sztuczna inteligencja”',
+      backgroundSpec: rWithText.backgroundSpec,
+      currentLightroom: DEFAULT_LIGHTROOM,
+      hasExistingMask: false,
+      plannerSource: 'deterministic-router',
+      intentKind: rWithText.intentKind,
+      requestedText: rWithText.requestedText,
+      wantsNoText: rWithText.wantsNoText,
+    });
+    const textStep = pWithText.steps.find((s) => s.tool === 'text_overlay');
+    assert.ok(textStep && textStep.tool === 'text_overlay');
+    assert.equal(textStep.arguments.text, 'Sztuczna inteligencja');
+
+    const rSides = routePhotographyTask(
+      'Zrób miniaturkę na YouTube, umieść mnie po lewej stronie, a tekst po prawej z napisem „NOWY ODCINEK”',
+      baseCtx
+    );
+    assert.equal(rSides.route, 'creative-plan');
+    assert.equal(rSides.requestedSubjectSide, 'left');
+    assert.equal(rSides.requestedTextSide, 'right');
+    assert.equal(rSides.requestedText, 'NOWY ODCINEK');
+    const pSides = buildCreativeExecutionPlan({
+      requestId: 'yt-sides',
+      goal: 'Umieść mnie po lewej stronie, a tekst po prawej',
+      backgroundSpec: rSides.backgroundSpec,
+      currentLightroom: DEFAULT_LIGHTROOM,
+      hasExistingMask: false,
+      plannerSource: 'deterministic-router',
+      intentKind: rSides.intentKind,
+      requestedText: rSides.requestedText,
+      wantsNoText: rSides.wantsNoText,
+      requestedSubjectSide: rSides.requestedSubjectSide,
+      requestedTextSide: rSides.requestedTextSide,
+    });
+    const cropStep = pSides.steps.find((s) => s.tool === 'crop_and_framing');
+    const rightTextStep = pSides.steps.find((s) => s.tool === 'text_overlay');
+    assert.ok(cropStep && cropStep.tool === 'crop_and_framing');
+    assert.equal(cropStep.arguments.subjectAnchor, 'left');
+    assert.ok(rightTextStep && rightTextStep.tool === 'text_overlay');
+    assert.ok(rightTextStep.arguments.xNormalized > 0.55);
+
+    const rNoText = routePhotographyTask(
+      'Przygotuj minimalistyczną miniaturę bez napisów',
+      baseCtx
+    );
+    assert.equal(rNoText.route, 'creative-plan');
+    assert.equal(rNoText.wantsNoText, true);
+    const pNoText = buildCreativeExecutionPlan({
+      requestId: 'yt-no-text',
+      goal: 'Przygotuj minimalistyczną miniaturę bez napisów',
+      backgroundSpec: rNoText.backgroundSpec,
+      currentLightroom: DEFAULT_LIGHTROOM,
+      hasExistingMask: false,
+      plannerSource: 'deterministic-router',
+      intentKind: rNoText.intentKind,
+      requestedText: rNoText.requestedText,
+      wantsNoText: rNoText.wantsNoText,
+    });
+    assert.equal(
+      pNoText.steps.some((s) => s.tool === 'text_overlay'),
+      false
+    );
+
+    pass('LUMINA-ANDY-04 Test A: warianty YouTube (bez zmyślonego tematu, z napisem, bez napisu, strony kadru)');
+  }
+
+  // === LUMINA-ANDY-04 TEST B: Pełny 6-krokowy pipeline YouTube w PlanExecutor + ochrona prawego dolnego rogu + edytowalne warstwy + 1× Undo/Redo ===
+  {
+    const h = createHarness(false);
+    const executor = new CreativePlanExecutor();
+    const fullYtPlan = buildCreativeExecutionPlan({
+      requestId: 'req-yt-full-6steps',
+      goal: 'Zrób miniaturę YouTube z napisem „SZTUCZNA INTELIGENCJA”, postać po lewej, tekst po prawej',
+      backgroundSpec: {
+        mode: 'gradient',
+        solidColor: '#0F172A',
+        gradientType: 'linear',
+        gradientAngle: 135,
+        gradientStops: ['#0F172A', '#1D4ED8'],
+        labelPl: 'gradient YouTube',
+      },
+      currentLightroom: h.working.lightroom,
+      hasExistingMask: false,
+      plannerSource: 'ai-planner',
+      requestedText: 'SZTUCZNA INTELIGENCJA',
+      requestedSubjectSide: 'left',
+      requestedTextSide: 'right',
+      intentKind: 'youtube-thumbnail',
+    });
+    assert.equal(fullYtPlan.steps.length, 6);
+
+    const session = await executor.executePreview(fullYtPlan, h.adapter, {
+      expectedState: h.adapter.getStateGuard(),
+      qwenInferenceMs: 1470,
+      qwenCallCount: 1,
+      qwenDeviceUsed: 'chatgpt:codex-mini',
+    });
+
+    assert.equal(session.status, 'PREVIEW_READY');
+    assert.equal(h.working.templateId, 'yt-thumb');
+    assert.equal(h.working.canvasWidth, 1280);
+    assert.equal(h.working.canvasHeight, 720);
+    assert.equal(hasSubjectMaskOnLayers(h.working.layers), true);
+    assert.equal(h.working.background.mode, 'gradient');
+    assert.equal(h.working.background.subjectOutlineWidth, 5);
+    const mainPhoto = h.working.layers.find((l): l is PhotoLayer => l.type === 'photo');
+    assert.ok(mainPhoto);
+    assert.ok(mainPhoto.x < 640, 'Postać zakotwiczona po lewej stronie');
+    assert.ok(mainPhoto.cropBox, 'Warstwa fotograficzna zachowuje niezniszczący cropBox');
+    const textLayer = h.working.layers.find((l): l is TextLayer => l.type === 'text');
+    assert.ok(textLayer, 'Musi powstać osobna edytowalna warstwa TextLayer');
+    assert.equal(textLayer.text, 'SZTUCZNA INTELIGENCJA');
+    assert.ok(textLayer.x > 640, 'Napis po prawej stronie');
+    assert.ok(session.report.metrics.compositionMs >= 0);
+
+    // Explicitly verify bottom-right YouTube badge (18% width x 14% height) collision avoidance
+    await h.adapter.applyWorkingTextOverlay!({
+      text: 'KOLIZJA TEST',
+      fontFamily: 'Montserrat',
+      fontSize: 64,
+      fontWeight: 800,
+      italic: false,
+      uppercase: true,
+      align: 'right',
+      letterSpacing: 1,
+      lineHeight: 1.08,
+      color: '#FFFFFF',
+      strokeWidth: 4,
+      strokeColor: '#000000',
+      shadowBlur: 12,
+      shadowColor: '#000000',
+      bgEnabled: false,
+      bgColor: '#E11D48',
+      bgRadius: 12,
+      xNormalized: 0.90,
+      yNormalized: 0.90,
+      maxWidthNormalized: 0.35,
+      safeMarginPct: 8,
+      rotation: 0,
+    });
+    const badgeCheckedLayer = h.working.layers.filter((l): l is TextLayer => l.type === 'text').at(-1)!;
+    const badgeOverlapsCorner =
+      badgeCheckedLayer.x + badgeCheckedLayer.width / 2 > 1280 * 0.80 &&
+      badgeCheckedLayer.y + badgeCheckedLayer.height / 2 > 720 * 0.82;
+    assert.equal(badgeOverlapsCorner, false, 'Napis musi zostać odsunięty od znacznika czasu YouTube w prawym dolnym rogu');
+
+    // Commit and test single Undo / Redo on frozen snapshot (before manual helper call above, discard or use clean commit)
+    const committed = await executor.commitPreview(session, h.adapter);
+    assert.equal(committed.status, 'committed');
+    assert.equal(h.history.length, 2);
+    assert.equal(h.working.canvasWidth, 1280);
+    assert.equal(h.working.canvasHeight, 720);
+    assert.equal(h.working.layers.filter((l) => l.type === 'text').length, 1);
+
+    await h.commandEngine.execute('undo', {}, {
+      source: 'ui',
+      actor: 'Test User',
+      requestId: 'yt-undo-1',
+      skipApproval: true,
+    });
+    assert.equal(h.working.templateId, 'original');
+    assert.equal(h.working.canvasWidth, 960);
+    assert.equal(h.working.canvasHeight, 1200);
+    assert.equal(h.working.layers.some((l) => l.type === 'text'), false);
+    assert.equal(hasSubjectMaskOnLayers(h.working.layers), false);
+
+    await h.commandEngine.execute('redo', {}, {
+      source: 'ui',
+      actor: 'Test User',
+      requestId: 'yt-redo-1',
+      skipApproval: true,
+    });
+    assert.equal(h.working.templateId, 'yt-thumb');
+    assert.equal(h.working.canvasWidth, 1280);
+    assert.equal(h.working.canvasHeight, 720);
+    assert.equal(h.working.layers.some((l) => l.type === 'text'), true);
+    assert.equal(hasSubjectMaskOnLayers(h.working.layers), true);
+
+    pass('LUMINA-ANDY-04 Test B: pełny 6-krokowy pipeline YouTube, ochrona prawego dolnego rogu, edytowalny TextLayer, 1× Undo/Redo');
+  }
+
+  // === LUMINA-ANDY-04 TEST C: Ścisłe odrzucenie niezaimplementowanych narzędzi (Zod + parseStrictPlannerResponse) ===
+  {
+    const badToolStep = CreativePlanStepSchema.safeParse({
+      step_id: 'bad-tool-1',
+      title: 'Niezaimplementowana regeneracja',
+      tool: 'photo_restoration',
+      arguments: {},
+      dependencies: [],
+      preconditions: [],
+      expected_result: 'Odrzucone',
+    });
+    assert.equal(badToolStep.success, false);
+
+    const rejectedJson = parseStrictPlannerResponse(
+      JSON.stringify({
+        intent: 'Próba wywołania nieistniejącego narzędzia',
+        needs_clarification: false,
+        clarification_question: null,
+        proposed_actions: [],
+        creative_plan: {
+          goal: 'Generowanie wideo',
+          steps: [
+            {
+              step_id: 's1',
+              title: 'Niedostępny krok',
+              tool: 'gemini_generative_ai',
+              arguments: { prompt: 'hello' },
+              dependencies: [],
+              preconditions: [],
+              expected_result: 'Błąd Zod',
+            },
+          ],
+        },
+        executed: false,
+      })
+    );
+    assert.equal(rejectedJson.ok, false);
+    pass('LUMINA-ANDY-04 Test C: ścisłe odrzucenie niezaimplementowanych narzędzi przez Zod i parseStrictPlannerResponse');
+  }
+
+  console.log(`\nALL ${passed} LUMINA-ANDY-03 / LUMINA-ANDY-04 CREATIVE AGENT TESTS PASSED!`);
 }
 
 runTests().catch((err) => {
-  console.error('LUMINA-ANDY-03 CREATIVE AGENT TEST FAILED:', err);
+  console.error('LUMINA-ANDY-03 / LUMINA-ANDY-04 CREATIVE AGENT TEST FAILED:', err);
   process.exit(1);
 });

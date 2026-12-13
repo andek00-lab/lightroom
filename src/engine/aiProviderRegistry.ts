@@ -4,6 +4,7 @@ import {
   AIProvidersStatusResponse,
   CloudImageConsentState,
 } from '../shared/aiProviderContract';
+import type { OpenCreativePlanDraft } from '../shared/creativeAgentContract';
 import {
   AndyDiagnosticReport,
   AndyEngineOutputMetrics,
@@ -40,6 +41,7 @@ export interface AIProviderPlanExecutionOutput {
   providerId: AIProviderId;
   modelId: string;
   output: AndyInterpretOutput;
+  creativePlan?: OpenCreativePlanDraft | null;
   imageAttached: boolean;
   inferenceMs: number;
   planValidationMs: number;

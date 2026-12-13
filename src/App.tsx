@@ -4675,7 +4675,7 @@ export default function App() {
               imageAttached: outcome.imageAttached,
             });
             setAndyRouteNotice({
-              route: 'automatic-photo',
+              route: outcome.routeResult.route,
               reason: outcome.routeResult.reason,
               qwenCallCount: 1,
             });
@@ -4781,6 +4781,12 @@ export default function App() {
           plannerSource: 'deterministic-router',
           wantsWarmTone: routed.wantsWarmTone,
           wantsCoolTone: routed.wantsCoolTone,
+          intentKind: routed.intentKind,
+          landmarks: snap.landmarks,
+          requestedText: routed.requestedText,
+          wantsNoText: routed.wantsNoText,
+          requestedSubjectSide: routed.requestedSubjectSide,
+          requestedTextSide: routed.requestedTextSide,
         });
         setLastProviderMeta({
           providerId: 'andy-local',
@@ -4840,7 +4846,7 @@ export default function App() {
 
         const qwenCommand =
           routed.route === 'creative-plan'
-            ? `Zadanie wieloetapowe Lumina: aplikacja wykona osobno segmentację postaci i podmianę tła na ${routed.backgroundSpec.labelPl}. Zaproponuj wyłącznie jedną akcję apply_adjustments (mode="delta" lub "set"), aby dopasować oświetlenie, cienie i balans bieli postaci do nowego tła. Polecenie użytkownika: "${text}"`
+            ? `Zadanie wieloetapowe Lumina (${routed.intentKind}): aplikacja wykona osobno format, segmentację postaci i podmianę tła (${routed.backgroundSpec.labelPl}). Zaproponuj wyłącznie jedną akcję apply_adjustments (mode="delta" lub "set"), aby dopasować oświetlenie, cienie i balans bieli postaci do nowego tła. Polecenie użytkownika: "${text}"`
             : text;
 
         const qwenStartMs = performance.now();
@@ -5058,6 +5064,12 @@ export default function App() {
             qwenLightingArgs,
             wantsWarmTone: routed.wantsWarmTone,
             wantsCoolTone: routed.wantsCoolTone,
+            intentKind: routed.intentKind,
+            landmarks: latestBeforeCompile.landmarks,
+            requestedText: routed.requestedText,
+            wantsNoText: routed.wantsNoText,
+            requestedSubjectSide: routed.requestedSubjectSide,
+            requestedTextSide: routed.requestedTextSide,
           });
           setLastProviderMeta({
             providerId: 'andy-local',

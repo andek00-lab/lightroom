@@ -251,6 +251,8 @@ export interface PhotographyContext {
     template_id: string;
     has_background_cutout: boolean;
     layer_count: number;
+    text_layer_count?: number;
+    layer_roles?: string[];
     studio_lights_count: number;
     adjustment_masks_count: number;
   };
@@ -258,6 +260,8 @@ export interface PhotographyContext {
     detected: boolean;
     face_count: number;
     primary_face_coverage_pct: number | null;
+    face_center_x?: number | null;
+    face_center_y?: number | null;
     retouch_enabled: boolean;
   };
 }
@@ -387,6 +391,10 @@ export function buildPhotographyContext(params: {
         params.background && params.background.mode !== 'photo'
       ),
       layer_count: params.layers?.length ?? 1,
+      text_layer_count: params.layers?.filter((l) => l.type === 'text').length ?? 0,
+      layer_roles: (params.layers ?? []).map((l) =>
+        l.type === 'photo' ? `photo:${l.role}` : l.type
+      ),
       studio_lights_count: params.lightroom.studioLights?.length ?? 0,
       adjustment_masks_count: params.lightroom.adjustmentMasks?.length ?? 0,
     },
@@ -394,6 +402,10 @@ export function buildPhotographyContext(params: {
       detected: faceDetected,
       face_count: faceCount,
       primary_face_coverage_pct: primaryFaceAreaPct,
+      face_center_x:
+        faceDetected && landmarks ? Math.round(landmarks.faceCenterX * 1000) / 1000 : null,
+      face_center_y:
+        faceDetected && landmarks ? Math.round(landmarks.faceCenterY * 1000) / 1000 : null,
       retouch_enabled: Boolean(params.retouch?.enabled),
     },
   };

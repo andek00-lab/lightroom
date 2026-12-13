@@ -83,8 +83,7 @@ export interface PhotographyToolSpec {
 /**
  * Inwentaryzacja rzeczywistych funkcji aplikacji PhotoClip Pro / Lumina Studio.
  * - Etap v1 (LUMINA-ANDY-02): `apply_adjustments`, `undo`, `redo`.
- * - Etap v3 Creative Agent (LUMINA-ANDY-03 PlanExecutor): `birefnet_segmentation`, `background_replace`, `apply_adjustments`, `undo`, `redo`.
- * - Creative Studio (miniatura YouTube): `templates_and_presets`, `crop_and_framing`, `text_overlay` mają ścisłe schematy Zod i blueprint architektoniczny (implementedInBlueprintOnly: true).
+ * - Etap v3/v4 Creative Studio (PlanExecutor): `templates_and_presets`, `birefnet_segmentation`, `background_replace`, `crop_and_framing`, `apply_adjustments`, `text_overlay`, `undo`, `redo`.
  */
 export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
   {
@@ -407,15 +406,25 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     purpose:
       'Dodawanie i stylowanie warstw napisów (nagłówki na YouTube/Instagram, czcionki Brand Kit, gradient, obrys, cień, tło typu pill).',
     availableInAndyV1: false,
-    availableInCreativeAgentV3: false,
-    implementedInBlueprintOnly: true,
+    availableInCreativeAgentV3: true,
+    implementedInBlueprintOnly: false,
     plannedStage: 'v3-multi-step-planner',
     argumentsSchemaSummary: {
-      text: 'string (1..120)',
+      text: 'string (1..140)',
+      fontFamily: 'string (domyślnie Montserrat)',
       fontSize: 'number (16..260)',
+      fontWeight: 'int (300..900)',
+      uppercase: 'boolean',
       color: 'hex #RRGGBB',
       align: 'left | center | right',
-      safeMarginPct: '4..18',
+      strokeWidth: 'number (0..24)',
+      strokeColor: 'hex #RRGGBB',
+      bgEnabled: 'boolean',
+      bgColor: 'hex #RRGGBB',
+      xNormalized: 'number (0.05..0.95)',
+      yNormalized: 'number (0.05..0.95)',
+      maxWidthNormalized: 'number (0.2..0.9)',
+      safeMarginPct: 'number (4..18)',
     },
     argumentsSchema: TextOverlayArgsSchema,
     preconditions: ['Aktywny projekt'],
@@ -430,15 +439,18 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     name: 'crop_and_framing',
     category: 'crop-transform',
     purpose:
-      'Kadrowanie obrazu i inteligentne kadrowanie portretowe wspomagane detekcją twarzy YuNet (cropBox, proporcje, obrót).',
+      'Kadrowanie obrazu i inteligentne kadrowanie portretowe wspomagane detekcją twarzy YuNet (cropBox, proporcje, skala, wyrównanie postaci left/center/right, headroom).',
     availableInAndyV1: false,
-    availableInCreativeAgentV3: false,
-    implementedInBlueprintOnly: true,
-    plannedStage: 'v2-local-tools',
+    availableInCreativeAgentV3: true,
+    implementedInBlueprintOnly: false,
+    plannedStage: 'v3-multi-step-planner',
     argumentsSchemaSummary: {
-      targetAspect: 'enum: "16:9" | "9:16" | "1:1" | "4:5" | "1.91:1"',
+      targetRole: 'enum: "main" | "subject-cutout" | "active"',
+      targetAspect: 'enum: "original" | "16:9" | "9:16" | "1:1" | "4:5" | "1.91:1"',
       subjectAnchor: 'enum: "left" | "center" | "right"',
-      cropBox: '{ x: 0..1, y: 0..1, w: 0..1, h: 0..1 }',
+      preserveFaceHeadroom: 'boolean',
+      layerScale: 'number (0.4..1.8)',
+      cropBox: '{ x: 0..1, y: 0..1, w: 0.05..1, h: 0.05..1 }',
       rotationDegrees: '-45..45',
     },
     argumentsSchema: CropAndFramingArgsSchema,
@@ -454,16 +466,17 @@ export const PHOTOGRAPHY_TOOL_REGISTRY: readonly PhotographyToolSpec[] = [
     name: 'templates_and_presets',
     category: 'templates-presets',
     purpose:
-      'Zastosowanie gotowych formatów kompozycji (miniatura YouTube 16:9, Instagram Post/Story, Facebook Ads ze strefami bezpieczeństwa) oraz presetów wywoływania.',
+      'Zastosowanie gotowych formatów kompozycji (miniatura YouTube 1280×720 yt-thumb, YouTube 16:9, Reels 9:16, Facebook Ads ze strefami bezpieczeństwa) oraz presetów wywoływania.',
     availableInAndyV1: false,
-    availableInCreativeAgentV3: false,
-    implementedInBlueprintOnly: true,
+    availableInCreativeAgentV3: true,
+    implementedInBlueprintOnly: false,
     plannedStage: 'v3-multi-step-planner',
     argumentsSchemaSummary: {
-      templateId: 'CanvasTemplate id (np. yt-thumb, youtube-16-9, reels-9-16)',
+      templateId: 'enum: "original" | "yt-thumb" | "youtube-16-9" | "reels-9-16" | "fb-ads-link" | "fb-ads-square" | "fb-ig-portrait"',
       width: 'int (320..7680)',
       height: 'int (180..4320)',
       safeZone: 'youtube | reels | fb-ads',
+      presetId: 'opcjonalny identyfikator presetu LIGHTROOM_PRESETS',
     },
     argumentsSchema: TemplatesAndPresetsArgsSchema,
     preconditions: ['Aktywny projekt'],
@@ -572,4 +585,35 @@ export function getCreativeAgentExecutableToolNames(): string[] {
 
 export function getPhotographyToolSpec(name: string): PhotographyToolSpec | undefined {
   return PHOTOGRAPHY_TOOL_REGISTRY.find((t) => t.name === name);
+}
+
+export function buildCreativeToolCatalogSummary(): {
+  executable_tools: Array<{
+    name: string;
+    purpose: string;
+    arguments: Record<string, string>;
+    preconditions: string[];
+  }>;
+  unavailable_tools: Array<{
+    name: string;
+    reason: string;
+  }>;
+} {
+  const executable_tools = PHOTOGRAPHY_TOOL_REGISTRY.filter(
+    (t) => t.availableInCreativeAgentV3 && t.name !== 'undo' && t.name !== 'redo'
+  ).map((t) => ({
+    name: t.name,
+    purpose: t.purpose,
+    arguments: t.argumentsSchemaSummary,
+    preconditions: t.preconditions,
+  }));
+
+  const unavailable_tools = PHOTOGRAPHY_TOOL_REGISTRY.filter(
+    (t) => !t.availableInCreativeAgentV3 && !t.availableInAndyV1 && t.category !== 'inspection'
+  ).map((t) => ({
+    name: t.name,
+    reason: `Narzędzie "${t.name}" nie jest podpięte do PlanExecutor (${t.plannedStage}) — nie umieszczaj go w creative_plan.steps.`,
+  }));
+
+  return { executable_tools, unavailable_tools };
 }

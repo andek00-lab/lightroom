@@ -17,12 +17,14 @@ import {
   TaskRouterContext,
   TaskRouterResult,
   buildCreativeExecutionPlan,
+  buildExecutionPlanFromOpenDraft,
 } from '../shared/creativeAgentContract';
 import { LightroomSettings } from '../types/editor';
 import {
   AIProviderPlanExecutionOutput,
   AIProviderRouter,
 } from './aiProviderRegistry';
+import { validateCreativePlan } from './planExecutor';
 
 export type CreativePlanServiceOutcome =
   | {
@@ -41,7 +43,7 @@ export type CreativePlanServiceOutcome =
     }
   | {
       kind: 'creative-plan';
-      routeResult: Extract<TaskRouterResult, { route: 'creative-plan' }>;
+      routeResult: Extract<TaskRouterResult, { route: 'creative-plan' | 'automatic-photo' }>;
       plan: CreativeExecutionPlan;
       providerOutput: AIProviderPlanExecutionOutput | null;
       timing: AIProviderTiming;
@@ -52,7 +54,7 @@ export type CreativePlanServiceOutcome =
     }
   | {
       kind: 'automatic-photo';
-      routeResult: Extract<TaskRouterResult, { route: 'automatic-photo' }>;
+      routeResult: Extract<TaskRouterResult, { route: 'automatic-photo' | 'creative-plan' }>;
       compiled: AndyCompiledProposal;
       providerOutput: AIProviderPlanExecutionOutput;
       timing: AIProviderTiming;
@@ -146,6 +148,12 @@ export class CreativePlanService {
           plannerSource: 'deterministic-router',
           wantsWarmTone: decision.taskRoute.wantsWarmTone,
           wantsCoolTone: decision.taskRoute.wantsCoolTone,
+          intentKind: decision.taskRoute.intentKind,
+          landmarks: params.routerContext.landmarks,
+          requestedText: decision.taskRoute.requestedText,
+          wantsNoText: decision.taskRoute.wantsNoText,
+          requestedSubjectSide: decision.taskRoute.requestedSubjectSide,
+          requestedTextSide: decision.taskRoute.requestedTextSide,
         });
         const valMs = Math.round(performance.now() - valStart);
         return {
@@ -175,9 +183,12 @@ export class CreativePlanService {
     const appContext = params.buildAppContext();
     const contextBuildMs = Math.round(performance.now() - ctxStart);
 
+    // For local Qwen (andy-local v1 text.interpret_command), keep single-action adjustment prompt
+    // For cloud open planners (chatgpt / gemini), pass the authentic user goal so AI composes all 6 Creative Studio tools dynamically
+    const isCloudOpenPlanner = params.selectedProviderId !== 'andy-local';
     const effectiveCommand =
-      decision.taskRoute.route === 'creative-plan'
-        ? `Zadanie wieloetapowe Lumina: aplikacja wykona osobno segmentację postaci i podmianę tła na ${decision.taskRoute.backgroundSpec.labelPl}. Zaproponuj wyłącznie jedną akcję apply_adjustments (mode="delta" lub "set"), aby dopasować oświetlenie, cienie i balans bieli postaci do nowego tła. Polecenie użytkownika: "${params.command}"`
+      !isCloudOpenPlanner && decision.taskRoute.route === 'creative-plan'
+        ? `Zadanie wieloetapowe Lumina (${decision.taskRoute.intentKind}): aplikacja wykona osobno format, segmentację postaci i tło (${decision.taskRoute.backgroundSpec.labelPl}). Zaproponuj wyłącznie jedną akcję apply_adjustments (mode="delta" lub "set"), aby dopasować oświetlenie, cienie i kolorystykę postaci do nowego kadru. Polecenie użytkownika: "${params.command}"`
         : params.command;
 
     const providerResult = await decision.selectedProvider.planCommand({
@@ -195,6 +206,82 @@ export class CreativePlanService {
     });
 
     const valStart = performance.now();
+
+    // 1) Clarification / honest unsupported-feature reply takes top priority
+    if (providerResult.output.needs_clarification) {
+      const compiledClarification: AndyCompiledProposal = {
+        kind: 'clarification',
+        intent: providerResult.output.intent,
+        question:
+          providerResult.output.clarification_question ||
+          'Polecenie wymaga doprecyzowania lub narzędzia spoza bieżących możliwości silnika.',
+      };
+      const planValidationMs = Math.max(
+        providerResult.planValidationMs,
+        Math.round(performance.now() - valStart)
+      );
+      return {
+        kind: 'automatic-photo',
+        routeResult: decision.taskRoute,
+        compiled: compiledClarification,
+        providerOutput: providerResult,
+        providerId: providerResult.providerId,
+        modelId: providerResult.modelId,
+        imageAttached: providerResult.imageAttached,
+        diagnosticReport: providerResult.diagnosticReport ?? null,
+        timing: {
+          contextBuildMs,
+          inferenceMs: providerResult.inferenceMs,
+          planValidationMs,
+          planExecutionMs: 0,
+          totalMs: Math.round(performance.now() - totalStart),
+        },
+      };
+    }
+
+    // 2) Open AI-composed multi-step Creative Studio plan (ChatGPT / Gemini returned creative_plan)
+    if (providerResult.creativePlan) {
+      const openPlan = buildExecutionPlanFromOpenDraft({
+        requestId: providerResult.requestId,
+        draft: providerResult.creativePlan,
+        plannerSource: 'ai-planner',
+        estimatedModelCalls: 1,
+      });
+      const dagCheck = validateCreativePlan(openPlan, {
+        hasActivePhoto: params.routerContext.hasActivePhoto,
+        hasExistingMask: params.hasExistingMask,
+        hasPhotoLayer: params.routerContext.hasActivePhoto,
+      });
+      if (!dagCheck.valid || !dagCheck.plan) {
+        throw new Error(
+          `Plan wygenerowany przez model AI narusza walidację zależności/narzędzi: ${dagCheck.errors.join(' ')}`
+        );
+      }
+
+      const planValidationMs = Math.max(
+        providerResult.planValidationMs,
+        Math.round(performance.now() - valStart)
+      );
+      return {
+        kind: 'creative-plan',
+        routeResult: decision.taskRoute,
+        plan: dagCheck.plan,
+        providerOutput: providerResult,
+        providerId: providerResult.providerId,
+        modelId: providerResult.modelId,
+        imageAttached: providerResult.imageAttached,
+        diagnosticReport: providerResult.diagnosticReport ?? null,
+        timing: {
+          contextBuildMs,
+          inferenceMs: providerResult.inferenceMs,
+          planValidationMs,
+          planExecutionMs: 0,
+          totalMs: Math.round(performance.now() - totalStart),
+        },
+      };
+    }
+
+    // 3) Single-action fallback / local Andy Qwen harmonization for creative-plan
     const compiled = compileAndyProposal(
       providerResult.output,
       params.currentLightroom,
@@ -209,10 +296,17 @@ export class CreativePlanService {
         backgroundSpec: decision.taskRoute.backgroundSpec,
         currentLightroom: params.currentLightroom,
         hasExistingMask: params.hasExistingMask,
-        plannerSource: 'qwen-assisted',
+        plannerSource:
+          params.selectedProviderId === 'andy-local' ? 'qwen-assisted' : 'ai-planner',
         qwenLightingArgs: lightingArgs,
         wantsWarmTone: decision.taskRoute.wantsWarmTone,
         wantsCoolTone: decision.taskRoute.wantsCoolTone,
+        intentKind: decision.taskRoute.intentKind,
+        landmarks: params.routerContext.landmarks,
+        requestedText: decision.taskRoute.requestedText,
+        wantsNoText: decision.taskRoute.wantsNoText,
+        requestedSubjectSide: decision.taskRoute.requestedSubjectSide,
+        requestedTextSide: decision.taskRoute.requestedTextSide,
       });
       const planValidationMs = Math.max(
         providerResult.planValidationMs,

@@ -11,6 +11,9 @@ import {
   CreativeStepExecutionResult,
   CreativeTransactionDiagnostics,
   CreativeTransactionStatus,
+  CropAndFramingArgs,
+  TemplatesAndPresetsArgs,
+  TextOverlayArgs,
 } from '../shared/creativeAgentContract';
 import { getPhotographyToolSpec } from '../shared/photographyToolRegistry';
 import { ADJUSTMENT_BOUNDS, CommandErrorCode, NumericAdjustmentKey } from '../shared/mcpContract';
@@ -50,6 +53,24 @@ export interface CreativeToolAdapter<TSnapshot = EditorSnapshot> {
   }>;
   applyWorkingAdjustments: (
     args: CreativeApplyAdjustmentsArgs,
+    signal?: AbortSignal
+  ) => Promise<{
+    summary: string;
+  }>;
+  applyWorkingTemplateOrPreset?: (
+    args: TemplatesAndPresetsArgs,
+    signal?: AbortSignal
+  ) => Promise<{
+    summary: string;
+  }>;
+  applyWorkingCropAndFraming?: (
+    args: CropAndFramingArgs,
+    signal?: AbortSignal
+  ) => Promise<{
+    summary: string;
+  }>;
+  applyWorkingTextOverlay?: (
+    args: TextOverlayArgs,
     signal?: AbortSignal
   ) => Promise<{
     summary: string;
@@ -404,6 +425,7 @@ export class CreativePlanExecutor {
     const beforePreviewDataUrl = await adapter.renderWorkingPreview(opts.signal);
 
     let birefnetMs = 0;
+    let compositionMs = 0;
     let birefnetBackend: string | null = null;
     let previewRenderMs = 0;
     let rollbackPerformed = false;
@@ -500,8 +522,10 @@ export class CreativePlanExecutor {
               step.arguments,
               opts.signal
             );
+            const dur = roundMs(nowMs() - stepStart);
+            compositionMs += dur;
             entry.status = 'completed';
-            entry.durationMs = roundMs(nowMs() - stepStart);
+            entry.durationMs = dur;
             entry.summary = bgRes.summary;
             completedStepIds.add(step.step_id);
           } else if (step.tool === 'apply_adjustments') {
@@ -509,9 +533,62 @@ export class CreativePlanExecutor {
               step.arguments,
               opts.signal
             );
+            const dur = roundMs(nowMs() - stepStart);
+            compositionMs += dur;
             entry.status = 'completed';
-            entry.durationMs = roundMs(nowMs() - stepStart);
+            entry.durationMs = dur;
             entry.summary = adjRes.summary;
+            completedStepIds.add(step.step_id);
+          } else if (step.tool === 'templates_and_presets') {
+            if (!adapter.applyWorkingTemplateOrPreset) {
+              throw new CommandExecutionError(
+                'EXECUTION_ERROR',
+                'Adapter wykonawczy nie obsługuje narzędzia templates_and_presets.'
+              );
+            }
+            const tplRes = await adapter.applyWorkingTemplateOrPreset(
+              step.arguments,
+              opts.signal
+            );
+            const dur = roundMs(nowMs() - stepStart);
+            compositionMs += dur;
+            entry.status = 'completed';
+            entry.durationMs = dur;
+            entry.summary = tplRes.summary;
+            completedStepIds.add(step.step_id);
+          } else if (step.tool === 'crop_and_framing') {
+            if (!adapter.applyWorkingCropAndFraming) {
+              throw new CommandExecutionError(
+                'EXECUTION_ERROR',
+                'Adapter wykonawczy nie obsługuje narzędzia crop_and_framing.'
+              );
+            }
+            const cropRes = await adapter.applyWorkingCropAndFraming(
+              step.arguments,
+              opts.signal
+            );
+            const dur = roundMs(nowMs() - stepStart);
+            compositionMs += dur;
+            entry.status = 'completed';
+            entry.durationMs = dur;
+            entry.summary = cropRes.summary;
+            completedStepIds.add(step.step_id);
+          } else if (step.tool === 'text_overlay') {
+            if (!adapter.applyWorkingTextOverlay) {
+              throw new CommandExecutionError(
+                'EXECUTION_ERROR',
+                'Adapter wykonawczy nie obsługuje narzędzia text_overlay.'
+              );
+            }
+            const txtRes = await adapter.applyWorkingTextOverlay(
+              step.arguments,
+              opts.signal
+            );
+            const dur = roundMs(nowMs() - stepStart);
+            compositionMs += dur;
+            entry.status = 'completed';
+            entry.durationMs = dur;
+            entry.summary = txtRes.summary;
             completedStepIds.add(step.step_id);
           }
         } catch (stepErr) {
@@ -570,10 +647,11 @@ export class CreativePlanExecutor {
         qwenInferenceMs: roundMs(opts.qwenInferenceMs ?? 0),
         planValidationMs: Math.round(validation.validationMs * 100) / 100,
         birefnetMs,
+        compositionMs,
         previewRenderMs,
         totalMs,
         qwenCallCount: opts.qwenCallCount ?? plan.estimated_qwen_calls,
-        vramInfo: `Qwen: ${qwenDeviceText} | BiRefNet: ${birefText}`,
+        vramInfo: `AI: ${qwenDeviceText} | BiRefNet: ${birefText}`,
       };
 
       const report: CreativeExecutionReport = {

@@ -299,6 +299,16 @@ export const CANVAS_TEMPLATES: CanvasTemplate[] = [
     safeZone: 'youtube',
   },
   {
+    id: 'yt-thumb',
+    name: 'Miniatura YouTube (1280×720)',
+    category: 'social',
+    ratioLabel: '16:9',
+    width: 1280,
+    height: 720,
+    description: 'Zoptymalizowany format miniatury YouTube 16:9 z ochroną narożnika czasu',
+    safeZone: 'youtube',
+  },
+  {
     id: 'fb-ads-link',
     name: 'FB Ads Poziomy (Link)',
     category: 'ads',

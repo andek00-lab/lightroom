@@ -11,6 +11,7 @@ import {
   CHATGPT_SIWC_SCOPES,
   CHATGPT_USAGE_SETTINGS_URL,
   ChatGPTSiwcPublicStatus,
+  OpenCreativePlanDraft,
   SiwcCatalogModelEntry,
   SiwcCatalogStructureSummary,
   SiwcErrorCategory,
@@ -19,6 +20,7 @@ import {
   buildCloudPlannerSystemInstruction,
   buildCloudPlannerUserPrompt,
   parseStrictInterpretJson,
+  parseStrictPlannerResponse,
 } from '../src/shared/aiProviderContract';
 import { AndyInterpretOutput } from '../src/shared/andyEngineContract';
 
@@ -2202,6 +2204,7 @@ export class SiwcAuthClient {
     signal?: AbortSignal;
   }): Promise<{
     output: AndyInterpretOutput;
+    creativePlan: OpenCreativePlanDraft | null;
     modelId: string;
     imageAttached: boolean;
     inferenceMs: number;
@@ -2297,7 +2300,7 @@ export class SiwcAuthClient {
     }
 
     const valStart = Date.now();
-    const parsed = parseStrictInterpretJson(streamRes.rawText);
+    const parsed = parseStrictPlannerResponse(streamRes.rawText);
     const planValidationMs = Date.now() - valStart;
 
     if (!parsed.ok) {
@@ -2346,6 +2349,7 @@ export class SiwcAuthClient {
 
     return {
       output: parsed.output,
+      creativePlan: parsed.creativePlan,
       modelId,
       imageAttached,
       inferenceMs: streamRes.inferenceMs,

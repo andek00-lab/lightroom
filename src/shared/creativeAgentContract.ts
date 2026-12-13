@@ -17,21 +17,19 @@ export type TaskRouteKind =
   | 'creative-studio-blueprint';
 
 export const CREATIVE_EXECUTOR_TOOL_NAMES = [
+  'templates_and_presets',
   'birefnet_segmentation',
   'background_replace',
+  'crop_and_framing',
   'apply_adjustments',
+  'text_overlay',
 ] as const;
 
 export type CreativeExecutorToolName = (typeof CREATIVE_EXECUTOR_TOOL_NAMES)[number];
 
-export const CREATIVE_BLUEPRINT_PLANNED_TOOLS = [
-  'templates_and_presets',
-  'crop_and_framing',
-  'text_overlay',
-] as const;
+export const CREATIVE_BLUEPRINT_PLANNED_TOOLS: readonly string[] = [] as const;
 
-export type CreativeBlueprintPlannedToolName =
-  (typeof CREATIVE_BLUEPRINT_PLANNED_TOOLS)[number];
+export type CreativeBlueprintPlannedToolName = never;
 
 const HEX_COLOR_REGEX = /^#[0-9A-Fa-f]{6}$/;
 
@@ -66,7 +64,10 @@ export type BiRefNetStepArgs = z.infer<typeof BiRefNetStepArgsSchema>;
 export const BackgroundReplaceStepArgsSchema = z
   .object({
     mode: z.enum(['solid', 'gradient', 'transparent']),
-    solidColor: z.string().regex(HEX_COLOR_REGEX, 'Wymagany kolor w formacie #RRGGBB'),
+    solidColor: z
+      .string()
+      .regex(HEX_COLOR_REGEX, 'Wymagany kolor w formacie #RRGGBB')
+      .default('#0F172A'),
     gradientType: z.enum(['linear', 'radial']).optional(),
     gradientAngle: z.number().finite().min(0).max(360).optional(),
     gradientStops: z
@@ -105,11 +106,12 @@ export const CreativeApplyAdjustmentsArgsSchema = z
   );
 export type CreativeApplyAdjustmentsArgs = z.infer<typeof CreativeApplyAdjustmentsArgsSchema>;
 
-// === ZADANIE 5: REAL ZOD SCHEMAS FOR CREATIVE STUDIO (YOUTUBE THUMBNAIL) ===
+// === REAL ZOD SCHEMAS FOR CREATIVE STUDIO TOOLS ===
 
 export const TemplatesAndPresetsArgsSchema = z
   .object({
     templateId: z.enum([
+      'original',
       'yt-thumb',
       'youtube-16-9',
       'reels-9-16',
@@ -121,6 +123,7 @@ export const TemplatesAndPresetsArgsSchema = z
     height: z.number().int().min(180).max(4320),
     safeZone: z.enum(['youtube', 'reels', 'fb-ads']).optional(),
     presetId: z.string().trim().min(1).max(80).optional(),
+    reason: z.string().trim().max(240).optional(),
   })
   .strict();
 
@@ -129,9 +132,12 @@ export type TemplatesAndPresetsArgs = z.infer<typeof TemplatesAndPresetsArgsSche
 export const CropAndFramingArgsSchema = z
   .object({
     targetRole: z.enum(['main', 'subject-cutout', 'active']).default('main'),
-    targetAspect: z.enum(['16:9', '9:16', '1:1', '4:5', '1.91:1']),
-    subjectAnchor: z.enum(['left', 'center', 'right']),
+    targetAspect: z
+      .enum(['original', '16:9', '9:16', '1:1', '4:5', '1.91:1'])
+      .default('16:9'),
+    subjectAnchor: z.enum(['left', 'center', 'right']).default('center'),
     preserveFaceHeadroom: z.boolean().default(true),
+    layerScale: z.number().finite().min(0.4).max(1.8).default(1),
     cropBox: z
       .object({
         x: z.number().finite().min(0).max(1),
@@ -139,24 +145,33 @@ export const CropAndFramingArgsSchema = z
         w: z.number().finite().gt(0.05).max(1),
         h: z.number().finite().gt(0.05).max(1),
       })
-      .strict(),
+      .strict()
+      .default({ x: 0, y: 0, w: 1, h: 1 }),
     rotationDegrees: z.number().finite().min(-45).max(45).default(0),
+    reason: z.string().trim().max(240).optional(),
   })
   .strict()
-  .refine((v) => v.cropBox.x + v.cropBox.w <= 1.0001 && v.cropBox.y + v.cropBox.h <= 1.0001, {
-    message: 'cropBox wykracza poza znormalizowany kadr [0..1].',
-  });
+  .refine(
+    (v) => v.cropBox.x + v.cropBox.w <= 1.0001 && v.cropBox.y + v.cropBox.h <= 1.0001,
+    {
+      message: 'cropBox wykracza poza znormalizowany kadr [0..1].',
+    }
+  );
 
 export type CropAndFramingArgs = z.infer<typeof CropAndFramingArgsSchema>;
 
 export const TextOverlayArgsSchema = z
   .object({
-    text: z.string().trim().min(1).max(120),
+    text: z.string().trim().min(1).max(140),
+    name: z.string().trim().min(1).max(80).optional(),
     fontFamily: z.string().trim().min(1).max(80).default('Montserrat'),
-    fontSize: z.number().finite().min(16).max(260).default(92),
+    fontSize: z.number().finite().min(16).max(260).default(88),
     fontWeight: z.number().int().min(300).max(900).default(800),
+    italic: z.boolean().default(false),
     uppercase: z.boolean().default(true),
     align: z.enum(['left', 'center', 'right']).default('left'),
+    letterSpacing: z.number().finite().min(-10).max(40).default(1),
+    lineHeight: z.number().finite().min(0.8).max(2.4).default(1.08),
     color: z.string().regex(HEX_COLOR_REGEX).default('#FFFFFF'),
     strokeWidth: z.number().finite().min(0).max(24).default(6),
     strokeColor: z.string().regex(HEX_COLOR_REGEX).default('#09090B'),
@@ -164,25 +179,40 @@ export const TextOverlayArgsSchema = z
     shadowColor: z.string().regex(HEX_COLOR_REGEX).default('#000000'),
     bgEnabled: z.boolean().default(false),
     bgColor: z.string().regex(HEX_COLOR_REGEX).default('#E11D48'),
-    xNormalized: z.number().finite().min(0.05).max(0.95),
-    yNormalized: z.number().finite().min(0.05).max(0.95),
+    bgRadius: z.number().finite().min(0).max(60).default(12),
+    xNormalized: z.number().finite().min(0.05).max(0.95).default(0.5),
+    yNormalized: z.number().finite().min(0.05).max(0.95).default(0.35),
+    maxWidthNormalized: z.number().finite().min(0.2).max(0.9).default(0.44),
     safeMarginPct: z.number().finite().min(4).max(18).default(8),
+    rotation: z.number().finite().min(-45).max(45).default(0),
+    reason: z.string().trim().max(240).optional(),
   })
   .strict();
 
 export type TextOverlayArgs = z.infer<typeof TextOverlayArgsSchema>;
 
-// === MULTI-STEP CREATIVE PLAN SCHEMAS (ZADANIE 2) ===
+// === MULTI-STEP CREATIVE PLAN SCHEMAS ===
 
 export const CreativePlanStepSchema = z.discriminatedUnion('tool', [
   z
     .object({
       step_id: z.string().trim().min(1).max(64),
       title: z.string().trim().min(1).max(140),
+      tool: z.literal('templates_and_presets'),
+      arguments: TemplatesAndPresetsArgsSchema,
+      dependencies: z.array(z.string().trim().min(1)).max(8).default([]),
+      preconditions: z.array(z.string().trim().min(1)).max(8).default([]),
+      expected_result: z.string().trim().min(1).max(260),
+    })
+    .strict(),
+  z
+    .object({
+      step_id: z.string().trim().min(1).max(64),
+      title: z.string().trim().min(1).max(140),
       tool: z.literal('birefnet_segmentation'),
       arguments: BiRefNetStepArgsSchema,
-      dependencies: z.array(z.string().trim().min(1)).max(8),
-      preconditions: z.array(z.string().trim().min(1)).max(8),
+      dependencies: z.array(z.string().trim().min(1)).max(8).default([]),
+      preconditions: z.array(z.string().trim().min(1)).max(8).default([]),
       expected_result: z.string().trim().min(1).max(260),
     })
     .strict(),
@@ -192,8 +222,19 @@ export const CreativePlanStepSchema = z.discriminatedUnion('tool', [
       title: z.string().trim().min(1).max(140),
       tool: z.literal('background_replace'),
       arguments: BackgroundReplaceStepArgsSchema,
-      dependencies: z.array(z.string().trim().min(1)).max(8),
-      preconditions: z.array(z.string().trim().min(1)).max(8),
+      dependencies: z.array(z.string().trim().min(1)).max(8).default([]),
+      preconditions: z.array(z.string().trim().min(1)).max(8).default([]),
+      expected_result: z.string().trim().min(1).max(260),
+    })
+    .strict(),
+  z
+    .object({
+      step_id: z.string().trim().min(1).max(64),
+      title: z.string().trim().min(1).max(140),
+      tool: z.literal('crop_and_framing'),
+      arguments: CropAndFramingArgsSchema,
+      dependencies: z.array(z.string().trim().min(1)).max(8).default([]),
+      preconditions: z.array(z.string().trim().min(1)).max(8).default([]),
       expected_result: z.string().trim().min(1).max(260),
     })
     .strict(),
@@ -203,8 +244,19 @@ export const CreativePlanStepSchema = z.discriminatedUnion('tool', [
       title: z.string().trim().min(1).max(140),
       tool: z.literal('apply_adjustments'),
       arguments: CreativeApplyAdjustmentsArgsSchema,
-      dependencies: z.array(z.string().trim().min(1)).max(8),
-      preconditions: z.array(z.string().trim().min(1)).max(8),
+      dependencies: z.array(z.string().trim().min(1)).max(8).default([]),
+      preconditions: z.array(z.string().trim().min(1)).max(8).default([]),
+      expected_result: z.string().trim().min(1).max(260),
+    })
+    .strict(),
+  z
+    .object({
+      step_id: z.string().trim().min(1).max(64),
+      title: z.string().trim().min(1).max(140),
+      tool: z.literal('text_overlay'),
+      arguments: TextOverlayArgsSchema,
+      dependencies: z.array(z.string().trim().min(1)).max(8).default([]),
+      preconditions: z.array(z.string().trim().min(1)).max(8).default([]),
       expected_result: z.string().trim().min(1).max(260),
     })
     .strict(),
@@ -212,16 +264,27 @@ export const CreativePlanStepSchema = z.discriminatedUnion('tool', [
 
 export type CreativePlanStep = z.infer<typeof CreativePlanStepSchema>;
 
+export const OpenCreativePlanDraftSchema = z
+  .object({
+    goal: z.string().trim().min(1).max(320),
+    target_format_summary: z.string().trim().max(160).optional(),
+    steps: z.array(CreativePlanStepSchema).min(1).max(10),
+  })
+  .strict();
+
+export type OpenCreativePlanDraft = z.infer<typeof OpenCreativePlanDraftSchema>;
+
 export const CreativeExecutionPlanSchema = z
   .object({
     plan_id: z.string().trim().min(1).max(80),
     request_id: z.string().trim().min(1).max(100),
     goal: z.string().trim().min(1).max(320),
+    target_format_summary: z.string().trim().max(160).optional(),
     route: z.literal('creative-plan'),
-    planner_source: z.enum(['qwen-assisted', 'deterministic-router']),
+    planner_source: z.enum(['ai-planner', 'qwen-assisted', 'deterministic-router']),
     requires_preview: z.literal(true),
     estimated_qwen_calls: z.number().int().min(0).max(1),
-    steps: z.array(CreativePlanStepSchema).min(1).max(8),
+    steps: z.array(CreativePlanStepSchema).min(1).max(10),
   })
   .strict();
 
@@ -252,6 +315,7 @@ export interface CreativePerformanceMetrics {
   qwenInferenceMs: number;
   planValidationMs: number;
   birefnetMs: number;
+  compositionMs: number;
   previewRenderMs: number;
   totalMs: number;
   qwenCallCount: number;
@@ -330,7 +394,7 @@ export interface CreativeExecutionReport {
 export interface CreativeStudioBlueprintStep {
   step_id: string;
   title: string;
-  tool: CreativeExecutorToolName | CreativeBlueprintPlannedToolName;
+  tool: CreativeExecutorToolName;
   implementedInExecutor: boolean;
   arguments: Record<string, unknown>;
   dependencies: string[];
@@ -371,6 +435,14 @@ export interface CreativeBackgroundSpec {
   labelPl: string;
 }
 
+export type CreativeIntentKind =
+  | 'background-replace'
+  | 'youtube-thumbnail'
+  | 'poster'
+  | 'ad-graphic'
+  | 'profile-photo'
+  | 'custom-studio';
+
 export interface TaskRouterContext {
   canUndo: boolean;
   canRedo: boolean;
@@ -399,10 +471,15 @@ export type TaskRouterResult =
       route: 'creative-plan';
       reason: string;
       estimatedQwenCalls: 0 | 1;
+      intentKind: CreativeIntentKind;
       backgroundSpec: CreativeBackgroundSpec;
       wantsLightingMatch: boolean;
       wantsWarmTone: boolean;
       wantsCoolTone: boolean;
+      requestedText?: string | null;
+      wantsNoText?: boolean;
+      requestedSubjectSide?: 'left' | 'center' | 'right' | null;
+      requestedTextSide?: 'left' | 'center' | 'right' | null;
     }
   | {
       route: 'creative-studio-blueprint';
@@ -432,15 +509,15 @@ const POLISH_COLOR_MAP: Array<{
     },
   },
   {
-    pattern: /(biał|biel|jasne studio)/i,
+    pattern: /(biał|biel|jasne studio|jasn[ey]m?\s+tł)/i,
     spec: {
       mode: 'solid',
       solidColor: '#F4F4F5',
-      labelPl: 'czyste białe tło (#F4F4F5)',
+      labelPl: 'czyste jasne tło (#F4F4F5)',
     },
   },
   {
-    pattern: /(czarn|ciemne studio|mroczn)/i,
+    pattern: /(czarn|ciemn[ey]m?\s+(tł|studio)|mroczn)/i,
     spec: {
       mode: 'solid',
       solidColor: '#0F172A',
@@ -562,6 +639,25 @@ export function extractCreativeBackgroundSpec(command: string): CreativeBackgrou
   return matched;
 }
 
+function extractRequestedTextFromCommand(command: string): string | null {
+  const quoteMatch = command.match(/[„"‚'«]([^"”'’»]{1,120})["”'’»]/);
+  if (quoteMatch?.[1]?.trim()) {
+    return quoteMatch[1].trim();
+  }
+  const napisMatch = command.match(
+    /(?:z\s+napisem|z\s+tekstem|napis(?:em)?|nagłówk(?:iem)?)\s*[:\-]?\s*([A-ZĄĆĘŁŃÓŚŹŻ0-9][^\n,.!?]{1,60})/i
+  );
+  if (napisMatch?.[1]) {
+    const cleaned = napisMatch[1]
+      .replace(/\s+(po\s+(prawej|lewej)|na\s+(youtube|górze|dole)).*$/i, '')
+      .trim();
+    if (cleaned.length >= 2 && !/^(po\s+(prawej|lewej)|na\s+(środku|górze|dole))/i.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return null;
+}
+
 const SLIDER_SYNONYM_MAP: Array<{ pattern: RegExp; key: NumericAdjustmentKey }> = [
   { pattern: /^(ekspozycj[aęi]|jasność|jasnosc)$/i, key: 'exposure' },
   { pattern: /^(temperatur[aęy]|ocieplenie|ciepło|cieplo)$/i, key: 'temperature' },
@@ -638,6 +734,186 @@ function buildSingleSetProposal(
   };
 }
 
+/**
+ * Zachowana dla zgodności pomocniczej funkcja budująca domyślny wieloetapowy
+ * plan wykonawczy miniatury YouTube (wszystkie kroki są już wykonywalne przez PlanExecutor).
+ */
+export function buildYouTubeThumbnailExecutionPlan(params: {
+  requestId: string;
+  goal: string;
+  currentLightroom: LightroomSettings;
+  hasExistingMask: boolean;
+  plannerSource: 'ai-planner' | 'qwen-assisted' | 'deterministic-router';
+  landmarks?: FaceLandmarks;
+  qwenLightingArgs?: ApplyAdjustmentsInput | null;
+  requestedText?: string | null;
+  wantsNoText?: boolean;
+  requestedSubjectSide?: 'left' | 'center' | 'right' | null;
+  requestedTextSide?: 'left' | 'center' | 'right' | null;
+}): CreativeExecutionPlan {
+  const faceCenterX = params.landmarks?.detected ? params.landmarks.faceCenterX : 0.5;
+  const subjectSide: 'left' | 'right' =
+    params.requestedSubjectSide === 'left' || params.requestedSubjectSide === 'right'
+      ? params.requestedSubjectSide
+      : params.requestedTextSide === 'left'
+        ? 'right'
+        : params.requestedTextSide === 'right'
+          ? 'left'
+          : faceCenterX >= 0.52
+            ? 'right'
+            : 'left';
+  const textSide: 'left' | 'right' =
+    params.requestedTextSide === 'left' || params.requestedTextSide === 'right'
+      ? params.requestedTextSide
+      : subjectSide === 'right'
+        ? 'left'
+        : 'right';
+
+  const lr = params.currentLightroom;
+  const lightingArgs: CreativeApplyAdjustmentsArgs = params.qwenLightingArgs
+    ? CreativeApplyAdjustmentsArgsSchema.parse({
+        ...params.qwenLightingArgs,
+        mode: params.qwenLightingArgs.mode ?? 'set',
+      })
+    : CreativeApplyAdjustmentsArgsSchema.parse({
+        mode: 'set',
+        contrast: clampAdjustmentValue('contrast', lr.contrast + 16),
+        clarity: clampAdjustmentValue('clarity', lr.clarity + 12),
+        vibrance: clampAdjustmentValue('vibrance', lr.vibrance + 14),
+        shadows: clampAdjustmentValue('shadows', lr.shadows + 14),
+        highlights: clampAdjustmentValue('highlights', lr.highlights - 8),
+        reason: 'Wyrazista separacja i kontrast pod miniaturę YouTube przy naturalnej skórze.',
+      });
+
+  const steps: CreativePlanStep[] = [
+    {
+      step_id: 'step-1-template',
+      title: 'Format płótna YouTube 1280×720 (16:9)',
+      tool: 'templates_and_presets',
+      arguments: TemplatesAndPresetsArgsSchema.parse({
+        templateId: 'yt-thumb',
+        width: 1280,
+        height: 720,
+        safeZone: 'youtube',
+        reason: 'Standardowy format miniatury YouTube 16:9.',
+      }),
+      dependencies: [],
+      preconditions: ['active_photo_loaded'],
+      expected_result: 'Płótno 1280×720 (16:9) z aktywną strefą bezpieczną YouTube.',
+    },
+    {
+      step_id: 'step-2-segment',
+      title: params.hasExistingMask
+        ? 'Użycie istniejącej maski postaci'
+        : 'Segmentacja postaci (BiRefNet ONNX)',
+      tool: 'birefnet_segmentation',
+      arguments: BiRefNetStepArgsSchema.parse({
+        targetRole: 'main',
+        guidedMatting: true,
+        defringe: 25,
+        reuseExistingMask: true,
+      }),
+      dependencies: ['step-1-template'],
+      preconditions: ['active_photo_loaded', 'target_photo_layer_exists'],
+      expected_result: 'Niedestrukcyjna maska alfa oddzielająca postać od pierwotnego tła.',
+    },
+    {
+      step_id: 'step-3-background',
+      title: 'Kontrastowe tło miniatury YouTube z obrysem postaci',
+      tool: 'background_replace',
+      arguments: BackgroundReplaceStepArgsSchema.parse({
+        mode: 'gradient',
+        solidColor: '#0F172A',
+        gradientType: 'linear',
+        gradientAngle: 135,
+        gradientStops: ['#0F172A', '#1D4ED8'],
+        subjectOutlineWidth: 5,
+        subjectOutlineColor: '#FFFFFF',
+        subjectShadowBlur: 24,
+        subjectShadowOpacity: 44,
+        subjectShadowOffsetY: 8,
+        reason: 'Kontrastowe tło gradientowe oraz obrys poprawiający czytelność miniatury.',
+      }),
+      dependencies: ['step-2-segment'],
+      preconditions: ['subject_mask_available'],
+      expected_result: 'Dynamiczny gradient tła + biały obrys i cień oddzielający postać.',
+    },
+    {
+      step_id: 'step-4-framing',
+      title: `Kadrowanie i przesunięcie postaci na ${subjectSide === 'left' ? 'lewą' : 'prawą'} stronę`,
+      tool: 'crop_and_framing',
+      arguments: CropAndFramingArgsSchema.parse({
+        targetRole: 'main',
+        targetAspect: '16:9',
+        subjectAnchor: subjectSide,
+        preserveFaceHeadroom: true,
+        layerScale: 1,
+        cropBox: { x: 0.04, y: 0.02, w: 0.92, h: 0.94 },
+        rotationDegrees: 0,
+        reason: 'Wyrównoważona kompozycja miniatury YouTube z zachowaniem headroomu.',
+      }),
+      dependencies: ['step-3-background'],
+      preconditions: ['active_photo_loaded'],
+      expected_result: `Postać zakotwiczona po ${subjectSide === 'left' ? 'lewej' : 'prawej'} stronie z zachowaniem bezpiecznego marginesu górnego.`,
+    },
+    {
+      step_id: 'step-5-develop',
+      title: 'Korekcja kontrastu i wyrazistości pod miniaturę',
+      tool: 'apply_adjustments',
+      arguments: lightingArgs,
+      dependencies: ['step-4-framing'],
+      preconditions: ['active_photo_loaded', 'valid_lightroom_bounds'],
+      expected_result: 'Wyraźniejszy kontrast i kolorystyka czytelna także na ekranie telefonu.',
+    },
+  ];
+
+  // Nie wymyślamy fałszywego tematu filmu, gdy użytkownik poprosił o wersję bez napisów lub nie podał hasła
+  const hasExplicitText = Boolean(params.requestedText && params.requestedText.trim().length > 0);
+  if (!params.wantsNoText && hasExplicitText) {
+    steps.push({
+      step_id: 'step-6-text',
+      title: `Edytowalny napis: „${params.requestedText!.trim()}”`,
+      tool: 'text_overlay',
+      arguments: TextOverlayArgsSchema.parse({
+        text: params.requestedText!.trim(),
+        name: 'Nagłówek miniatury YT',
+        fontFamily: 'Montserrat',
+        fontSize: 84,
+        fontWeight: 900,
+        uppercase: true,
+        align: textSide,
+        color: '#FACC15',
+        strokeWidth: 7,
+        strokeColor: '#09090B',
+        shadowBlur: 20,
+        shadowColor: '#000000',
+        bgEnabled: false,
+        bgColor: '#E11D48',
+        xNormalized: textSide === 'left' ? 0.28 : 0.71,
+        yNormalized: 0.36,
+        maxWidthNormalized: 0.44,
+        safeMarginPct: 8,
+        reason: 'Czytelny nagłówek w bezpiecznej strefie YouTube bez kolizji ze znacznikiem czasu.',
+      }),
+      dependencies: ['step-5-develop'],
+      preconditions: ['youtube_safe_margin_verified'],
+      expected_result: 'Edytowalna warstwa TextLayer umieszczona poza strefą czasu filmu.',
+    });
+  }
+
+  return CreativeExecutionPlanSchema.parse({
+    plan_id: `plan-yt-${Date.now().toString(36)}`,
+    request_id: params.requestId,
+    goal: params.goal.trim().slice(0, 320),
+    target_format_summary: '1280×720 (16:9 YouTube Thumbnail)',
+    route: 'creative-plan',
+    planner_source: params.plannerSource,
+    requires_preview: true,
+    estimated_qwen_calls: params.plannerSource === 'deterministic-router' ? 0 : 1,
+    steps,
+  });
+}
+
 export function buildYouTubeThumbnailBlueprint(
   command: string,
   context: TaskRouterContext
@@ -647,120 +923,27 @@ export function buildYouTubeThumbnailBlueprint(
   const recommendedTextSide: 'left' | 'right' =
     recommendedSubjectSide === 'right' ? 'left' : 'right';
 
-  const steps: CreativeStudioBlueprintStep[] = [
-    {
-      step_id: 'yt-step-1-template',
-      title: 'Format płótna YouTube 1280×720 (16:9)',
-      tool: 'templates_and_presets',
-      implementedInExecutor: false,
-      arguments: TemplatesAndPresetsArgsSchema.parse({
-        templateId: 'yt-thumb',
-        width: 1280,
-        height: 720,
-        safeZone: 'youtube',
-      }),
-      dependencies: [],
-      preconditions: ['Aktywny projekt w edytorze'],
-      expected_result: 'Płótno 1280×720 (16:9) z aktywną strefą bezpieczną YouTube.',
-    },
-    {
-      step_id: 'yt-step-2-segment',
-      title: 'Segmentacja postaci (BiRefNet ONNX)',
-      tool: 'birefnet_segmentation',
-      implementedInExecutor: true,
-      arguments: BiRefNetStepArgsSchema.parse({
-        targetRole: 'main',
-        guidedMatting: true,
-        defringe: 25,
-        reuseExistingMask: true,
-      }),
-      dependencies: ['yt-step-1-template'],
-      preconditions: ['Aktywna warstwa foto postaci'],
-      expected_result: 'Niedestrukcyjna maska odcinająca postać od pierwotnego tła.',
-    },
-    {
-      step_id: 'yt-step-3-background',
-      title: 'Kontrastowe tło miniatury YouTube',
-      tool: 'background_replace',
-      implementedInExecutor: true,
-      arguments: BackgroundReplaceStepArgsSchema.parse({
-        mode: 'gradient',
-        solidColor: '#1E1B4B',
-        gradientType: 'linear',
-        gradientAngle: 135,
-        gradientStops: ['#0F172A', '#1D4ED8'],
-        subjectOutlineWidth: 5,
-        subjectOutlineColor: '#FFFFFF',
-        subjectShadowBlur: 24,
-        subjectShadowOpacity: 45,
-        subjectShadowOffsetY: 8,
-      }),
-      dependencies: ['yt-step-2-segment'],
-      preconditions: ['Wygenerowana lub istniejąca maska postaci'],
-      expected_result: 'Dynamiczny gradient tła + biały obrys oddzielający postać w miniaturze.',
-    },
-    {
-      step_id: 'yt-step-4-framing',
-      title: 'Kadrowanie i przesunięcie postaci na bok kadru',
-      tool: 'crop_and_framing',
-      implementedInExecutor: false,
-      arguments: CropAndFramingArgsSchema.parse({
-        targetRole: 'main',
-        targetAspect: '16:9',
-        subjectAnchor: recommendedSubjectSide,
-        preserveFaceHeadroom: true,
-        cropBox: { x: 0.04, y: 0.02, w: 0.92, h: 0.92 },
-        rotationDegrees: 0,
-      }),
-      dependencies: ['yt-step-3-background'],
-      preconditions: ['Dostępne wymiary warstwy głównej / YuNet faceCenter'],
-      expected_result: `Postać zakotwiczona po ${recommendedSubjectSide === 'right' ? 'prawej' : 'lewej'} stronie, wolna przestrzeń na napis po przeciwnej stronie.`,
-    },
-    {
-      step_id: 'yt-step-5-develop',
-      title: 'Podbicie kontrastu i separacji pod miniaturę',
-      tool: 'apply_adjustments',
-      implementedInExecutor: true,
-      arguments: CreativeApplyAdjustmentsArgsSchema.parse({
-        mode: 'delta',
-        contrast: 16,
-        clarity: 14,
-        vibrance: 12,
-        shadows: 14,
-        reason: 'Wyrazisty look miniatury YouTube przy zachowaniu naturalnej skóry.',
-      }),
-      dependencies: ['yt-step-4-framing'],
-      preconditions: ['Aktywne parametry LightroomSettings'],
-      expected_result: 'Wyższy lokalny kontrast i nasycenie czytelne na małych ekranach.',
-    },
-    {
-      step_id: 'yt-step-6-text',
-      title: 'Warstwa nagłówka (maks. 4 słowa, bezpieczne marginesy)',
-      tool: 'text_overlay',
-      implementedInExecutor: false,
-      arguments: TextOverlayArgsSchema.parse({
-        text: 'NOWY PORADNIK',
-        fontFamily: 'Montserrat',
-        fontSize: 96,
-        fontWeight: 900,
-        uppercase: true,
-        align: recommendedTextSide,
-        color: '#FACC15',
-        strokeWidth: 8,
-        strokeColor: '#09090B',
-        shadowBlur: 20,
-        shadowColor: '#000000',
-        bgEnabled: false,
-        bgColor: '#E11D48',
-        xNormalized: recommendedTextSide === 'left' ? 0.28 : 0.72,
-        yNormalized: 0.42,
-        safeMarginPct: 8,
-      }),
-      dependencies: ['yt-step-5-develop'],
-      preconditions: ['Zdefiniowane strefy bezpieczne YouTube (bez kolizji z czasem filmu w prawym dolnym rogu)'],
-      expected_result: 'Edytowalna warstwa TextLayer w bezpiecznej strefie miniatury.',
-    },
-  ];
+  const plan = buildYouTubeThumbnailExecutionPlan({
+    requestId: 'blueprint-preview',
+    goal: command,
+    currentLightroom: context.currentLightroom,
+    hasExistingMask: context.hasExistingMask,
+    plannerSource: 'deterministic-router',
+    landmarks: context.landmarks,
+    requestedText: extractRequestedTextFromCommand(command) ?? 'TWÓJ NAGŁÓWEK',
+    wantsNoText: /bez\s+(napis|tekst)/i.test(command),
+  });
+
+  const steps: CreativeStudioBlueprintStep[] = plan.steps.map((s) => ({
+    step_id: s.step_id,
+    title: s.title,
+    tool: s.tool,
+    implementedInExecutor: true,
+    arguments: s.arguments as Record<string, unknown>,
+    dependencies: s.dependencies,
+    preconditions: s.preconditions,
+    expected_result: s.expected_result,
+  }));
 
   return {
     blueprintId: `yt-blueprint-${Date.now()}`,
@@ -785,19 +968,40 @@ export function buildYouTubeThumbnailBlueprint(
       recommendedSubjectSide,
       recommendedTextSide,
     },
-    executableStepsCount: steps.filter((s) => s.implementedInExecutor).length,
-    missingExecutableTools: ['templates_and_presets', 'crop_and_framing', 'text_overlay'],
+    executableStepsCount: steps.length,
+    missingExecutableTools: [],
     steps,
   };
 }
 
+export function buildExecutionPlanFromOpenDraft(params: {
+  requestId: string;
+  draft: OpenCreativePlanDraft;
+  plannerSource?: 'ai-planner' | 'qwen-assisted';
+  estimatedModelCalls?: 0 | 1;
+}): CreativeExecutionPlan {
+  return CreativeExecutionPlanSchema.parse({
+    plan_id: `plan-${Date.now().toString(36)}`,
+    request_id: params.requestId,
+    goal: params.draft.goal,
+    ...(params.draft.target_format_summary
+      ? { target_format_summary: params.draft.target_format_summary }
+      : {}),
+    route: 'creative-plan',
+    planner_source: params.plannerSource ?? 'ai-planner',
+    requires_preview: true,
+    estimated_qwen_calls: params.estimatedModelCalls ?? 1,
+    steps: params.draft.steps,
+  });
+}
+
 /**
- * Zadanie 1 — Task Router:
- * Rozdziela polecenia na:
- * - deterministic (0 wywołań Qwen)
- * - creative-studio-blueprint (0 wywołań Qwen — uczciwy projekt przyszłego Creative Studio)
- * - creative-plan (zadania wieloetapowe na PlanExecutor: max 1 Qwen lub deterministycznie)
- * - automatic-photo (jakościowe polecenia fotograficzne -> 1 wywołanie Qwen w LUMINA-ANDY-02)
+ * Task Router:
+ * - `deterministic` (0 wywołań AI): jawne liczbowe set/delta, undo/redo, włącz/wyłącz B&W.
+ * - `creative-plan` (1 wywołanie AI lub lokalna kompozycja): miniatury YouTube, plakaty,
+ *   grafiki reklamowe, zdjęcia profilowe, zamiana tła, kompozycje z napisami.
+ * - `automatic-photo` (1 wywołanie AI): jakościowe i swobodne polecenia przekazywane
+ *   do otwartego planera AI (który może zwrócić pojedynczą korekcję LUB pełny wieloetapowy `creative_plan`).
  */
 export function routePhotographyTask(
   command: string,
@@ -806,22 +1010,93 @@ export function routePhotographyTask(
   const raw = command.trim();
   const norm = raw.toLowerCase().replace(/\s+/g, ' ');
 
-  // 1. Creative Studio Blueprint (YouTube thumbnail) — uczciwa architektura przyszłego modułu
+  const requestedText = extractRequestedTextFromCommand(raw);
+  const wantsNoText = /bez\s+(napis|tekst)/i.test(norm);
+  const requestedSubjectSide: 'left' | 'center' | 'right' | null =
+    /(postać|mnie|obiekt|osoba)[^.!?]{0,24}(po\s+lewej|z\s+lewej)/i.test(norm)
+      ? 'left'
+      : /(postać|mnie|obiekt|osoba)[^.!?]{0,24}(po\s+prawej|z\s+prawej)/i.test(norm)
+        ? 'right'
+        : null;
+  const requestedTextSide: 'left' | 'center' | 'right' | null =
+    /(napis|tekst|nagłówek|tytuł)[^.!?]{0,24}(po\s+prawej|z\s+prawej)/i.test(norm)
+      ? 'right'
+      : /(napis|tekst|nagłówek|tytuł)[^.!?]{0,24}(po\s+lewej|z\s+lewej)/i.test(norm)
+        ? 'left'
+        : null;
+  const wantsWarmTone = /(ciepł|ociepl)/i.test(norm);
+  const wantsCoolTone = /(chłod|ochłod|zimn)/i.test(norm);
+
+  // 1. Creative Studio: Miniatura YouTube (pełne wykonanie w PlanExecutor, 1 wywołanie AI)
   if (
-    /(miniatur(a|k[aię]|ki)?\s*(na\s*)?(yt|youtube)|zrób\s+miniatur|okładk[aę]\s+(yt|youtube))/i.test(
+    /(miniatur(a|k[aię]|ki)?(\s*(na\s*)?(yt|youtube))?|okładk[aę]\s+(yt|youtube)|youtube\s+thumb)/i.test(
       norm
     )
   ) {
     return {
-      route: 'creative-studio-blueprint',
+      route: 'creative-plan',
       reason:
-        'Polecenie wymaga narzędzi Creative Studio (szablon 1280×720, kadrowanie, warstwa tekstowa), które mają przygotowane schematy i architekturę, ale nie są jeszcze podłączone do wykonawczego PlanExecutor.',
-      estimatedQwenCalls: 0,
-      blueprint: buildYouTubeThumbnailBlueprint(raw, context),
+        'Zadanie Creative Studio (miniatura YouTube 1280×720): otwarty planer AI komponuje format, segmentację, tło, kadrowanie, korekcję oraz edytowalną warstwę napisów w 1 wywołaniu.',
+      estimatedQwenCalls: 1,
+      intentKind: 'youtube-thumbnail',
+      backgroundSpec: {
+        mode: 'gradient',
+        solidColor: '#0F172A',
+        gradientType: 'linear',
+        gradientAngle: 135,
+        gradientStops: ['#0F172A', '#1D4ED8'],
+        labelPl: 'kontrastowy gradient YouTube (#0F172A → #1D4ED8)',
+      },
+      wantsLightingMatch: true,
+      wantsWarmTone,
+      wantsCoolTone,
+      requestedText,
+      wantsNoText,
+      requestedSubjectSide,
+      requestedTextSide,
     };
   }
 
-  // 2. Creative Plan (zmiana / zamiana tła + opcjonalne dopasowanie oświetlenia postaci)
+  // 2. Creative Studio: Plakat / Grafika reklamowa / Zdjęcie profilowe / Kompozycja z napisem
+  if (
+    /(plakat|grafik[aęi]\s+reklam|post\s+(na\s+)?(ig|instagram|fb|facebook)|baner|zdjęci[ea]\s+profilow|avatar|kompozycj[aę]\s+z\s+.*(napis|tekst))/i.test(
+      norm
+    )
+  ) {
+    const isProfile = /(profilow|avatar)/i.test(norm);
+    const isPoster = /plakat/i.test(norm);
+    const isAd = /(reklam|baner|post)/i.test(norm);
+    const defaultBg: CreativeBackgroundSpec = isProfile
+      ? extractCreativeBackgroundSpec(
+          /tł/.test(norm) ? raw : `${raw} jasne tło`
+        )
+      : extractCreativeBackgroundSpec(
+          /tł/.test(norm) ? raw : `${raw} ciemne tło gradient`
+        );
+    return {
+      route: 'creative-plan',
+      reason:
+        'Zadanie kompozycji wielowarstwowej Creative Studio — otwarty planer AI dobiera format, segmentację, tło, kadrowanie, styl i napisy w 1 wywołaniu.',
+      estimatedQwenCalls: 1,
+      intentKind: isProfile
+        ? 'profile-photo'
+        : isPoster
+          ? 'poster'
+          : isAd
+            ? 'ad-graphic'
+            : 'custom-studio',
+      backgroundSpec: defaultBg,
+      wantsLightingMatch: true,
+      wantsWarmTone,
+      wantsCoolTone,
+      requestedText,
+      wantsNoText,
+      requestedSubjectSide,
+      requestedTextSide,
+    };
+  }
+
+  // 3. Creative Plan: Zmiana / zamiana tła + opcjonalne dopasowanie oświetlenia postaci
   if (
     /(zamień|zmien|zmień|zastąp|zastap|ustaw|usuń|usun|wytnij)\s+tło/i.test(norm) ||
     /tło\s+na\s+(#[0-9a-f]{6}|niebiesk|błękit|granat|biał|czarn|szar|czerw|zielon|żółt|fiolet|pomarańcz|róż|turkus|przezroczyst|gradient)/i.test(
@@ -833,25 +1108,28 @@ export function routePhotographyTask(
       /(dopasuj\s+(oświetlen|światł|kolor)|oświetlenie\s+postaci|harmoniz|wtop|kolorystyk)/i.test(
         norm
       );
-    const wantsWarmTone = /(ciepł|ociepl)/i.test(norm);
-    const wantsCoolTone = /(chłod|ochłod|zimn)/i.test(norm);
     return {
       route: 'creative-plan',
       reason:
         'Złożone zadanie wieloetapowe wymagające segmentacji obiektu (BiRefNet lub ponowne użycie maski), podmiany tła oraz dopasowania oświetlenia postaci.',
       estimatedQwenCalls: 1,
+      intentKind: 'background-replace',
       backgroundSpec,
       wantsLightingMatch,
       wantsWarmTone,
       wantsCoolTone,
+      requestedText,
+      wantsNoText,
+      requestedSubjectSide,
+      requestedTextSide,
     };
   }
 
-  // 3. Deterministic History (undo / redo — 0 Qwen calls)
+  // 4. Deterministic History (undo / redo — 0 calls)
   if (/^(cofnij|cofnij ostatni[ąa] zmian[ęe]|cofnij krok|undo)[.!]?$/i.test(norm)) {
     return {
       route: 'deterministic',
-      reason: 'Jednoznaczne polecenie historii (Undo) — wykonane deterministycznie bez Qwen.',
+      reason: 'Jednoznaczne polecenie historii (Undo) — wykonane deterministycznie bez wywołania AI.',
       estimatedQwenCalls: 0,
       proposal: context.canUndo
         ? {
@@ -873,7 +1151,7 @@ export function routePhotographyTask(
   if (/^(ponów|ponow|ponów zmian[ęe]|redo)[.!]?$/i.test(norm)) {
     return {
       route: 'deterministic',
-      reason: 'Jednoznaczne polecenie historii (Redo) — wykonane deterministycznie bez Qwen.',
+      reason: 'Jednoznaczne polecenie historii (Redo) — wykonane deterministycznie bez wywołania AI.',
       estimatedQwenCalls: 0,
       proposal: context.canRedo
         ? {
@@ -892,12 +1170,12 @@ export function routePhotographyTask(
     };
   }
 
-  // 4. Deterministic B&W toggle
+  // 5. Deterministic B&W toggle
   if (/^(włącz|ustaw|zastosuj)?\s*(tryb\s+)?(czarno-biał[ey]|czarno\s+biał[ey]|b&w)[.!]?$/i.test(norm)) {
     const before = context.currentLightroom.blackAndWhite;
     return {
       route: 'deterministic',
-      reason: 'Jednoznaczne włączenie trybu czarno-białego — 0 wywołań Qwen.',
+      reason: 'Jednoznaczne włączenie trybu czarno-białego — 0 wywołań AI.',
       estimatedQwenCalls: 0,
       proposal: before
         ? {
@@ -931,7 +1209,7 @@ export function routePhotographyTask(
     const before = context.currentLightroom.blackAndWhite;
     return {
       route: 'deterministic',
-      reason: 'Jednoznaczne wyłączenie trybu czarno-białego — 0 wywołań Qwen.',
+      reason: 'Jednoznaczne wyłączenie trybu czarno-białego — 0 wywołań AI.',
       estimatedQwenCalls: 0,
       proposal: !before
         ? {
@@ -961,7 +1239,7 @@ export function routePhotographyTask(
     };
   }
 
-  // 5. Deterministic numeric SET / DELTA slider matchers
+  // 6. Deterministic numeric SET / DELTA slider matchers
   const setMatch = norm.match(
     /^(?:ustaw|zmień|zmien)\s+([a-ząćęłńóśźż& ]+?)\s+(?:na|do)\s+([+-]?\d+(?:[.,]\d+)?)\s*(?:ev|%|px)?[.!]?$/i
   );
@@ -971,7 +1249,7 @@ export function routePhotographyTask(
     if (key && Number.isFinite(numericVal)) {
       return {
         route: 'deterministic',
-        reason: `Jednoznaczne ustawienie parametru „${ADJUSTMENT_BOUNDS[key].label}” — wykonanie lokalne bez Qwen.`,
+        reason: `Jednoznaczne ustawienie parametru „${ADJUSTMENT_BOUNDS[key].label}” — wykonanie lokalne bez AI.`,
         estimatedQwenCalls: 0,
         proposal: buildSingleSetProposal(
           `Ustawienie wartości ${ADJUSTMENT_BOUNDS[key].label} na ${numericVal}`,
@@ -998,7 +1276,7 @@ export function routePhotographyTask(
       const targetVal = context.currentLightroom[key] + signedDelta;
       return {
         route: 'deterministic',
-        reason: `Jednoznaczna zmiana względna parametru „${ADJUSTMENT_BOUNDS[key].label}” — wykonanie lokalne bez Qwen.`,
+        reason: `Jednoznaczna zmiana względna parametru „${ADJUSTMENT_BOUNDS[key].label}” — wykonanie lokalne bez AI.`,
         estimatedQwenCalls: 0,
         proposal: buildSingleSetProposal(
           `Korekcja ${ADJUSTMENT_BOUNDS[key].label} o ${signedDelta > 0 ? `+${signedDelta}` : signedDelta}`,
@@ -1012,11 +1290,11 @@ export function routePhotographyTask(
     }
   }
 
-  // 6. Default: Qualitative autonomous photography command -> 1 Qwen call
+  // 7. Default: Open freeform photography / creative studio request -> 1 active AI call
   return {
     route: 'automatic-photo',
     reason:
-      'Polecenie opisowe wymagające interpretacji fotograficznej przez lokalny model Qwen (LUMINA-ANDY-02).',
+      'Swobodne polecenie fotograficzne lub kreatywne kierowane do aktywnego modelu AI (z pełnym katalogiem narzędzi i możliwością dynamicznego planu wieloetapowego w 1 wywołaniu).',
     estimatedQwenCalls: 1,
   };
 }
@@ -1095,11 +1373,33 @@ export function buildCreativeExecutionPlan(params: {
   backgroundSpec: CreativeBackgroundSpec;
   currentLightroom: LightroomSettings;
   hasExistingMask: boolean;
-  plannerSource: 'qwen-assisted' | 'deterministic-router';
+  plannerSource: 'ai-planner' | 'qwen-assisted' | 'deterministic-router';
   qwenLightingArgs?: ApplyAdjustmentsInput | null;
   wantsWarmTone?: boolean;
   wantsCoolTone?: boolean;
+  intentKind?: CreativeIntentKind;
+  landmarks?: FaceLandmarks;
+  requestedText?: string | null;
+  wantsNoText?: boolean;
+  requestedSubjectSide?: 'left' | 'center' | 'right' | null;
+  requestedTextSide?: 'left' | 'center' | 'right' | null;
 }): CreativeExecutionPlan {
+  if (params.intentKind === 'youtube-thumbnail') {
+    return buildYouTubeThumbnailExecutionPlan({
+      requestId: params.requestId,
+      goal: params.goal,
+      currentLightroom: params.currentLightroom,
+      hasExistingMask: params.hasExistingMask,
+      plannerSource: params.plannerSource,
+      landmarks: params.landmarks,
+      qwenLightingArgs: params.qwenLightingArgs,
+      requestedText: params.requestedText,
+      wantsNoText: params.wantsNoText,
+      requestedSubjectSide: params.requestedSubjectSide,
+      requestedTextSide: params.requestedTextSide,
+    });
+  }
+
   const lightingArgs = computeHarmonizedLightingArgs({
     backgroundSpec: params.backgroundSpec,
     currentLightroom: params.currentLightroom,
@@ -1108,8 +1408,44 @@ export function buildCreativeExecutionPlan(params: {
     qwenSuggestedArgs: params.qwenLightingArgs,
   });
 
-  const segStep: CreativePlanStep = {
-    step_id: 'step-1-segment',
+  const steps: CreativePlanStep[] = [];
+  let lastStepId: string | null = null;
+
+  if (params.intentKind === 'poster' || params.intentKind === 'ad-graphic' || params.intentKind === 'profile-photo') {
+    const tplId =
+      params.intentKind === 'profile-photo' || params.intentKind === 'ad-graphic'
+        ? 'fb-ads-square'
+        : 'fb-ig-portrait';
+    const dims =
+      tplId === 'fb-ads-square'
+        ? { width: 1080, height: 1080, aspect: '1:1' as const }
+        : { width: 1080, height: 1350, aspect: '4:5' as const };
+    const tplStepId = 'step-1-template';
+    steps.push({
+      step_id: tplStepId,
+      title:
+        params.intentKind === 'profile-photo'
+          ? 'Format zdjęcia profilowego 1080×1080 (1:1)'
+          : params.intentKind === 'poster'
+            ? 'Format plakatu 1080×1350 (4:5)'
+            : 'Format grafiki reklamowej 1080×1080 (1:1)',
+      tool: 'templates_and_presets',
+      arguments: TemplatesAndPresetsArgsSchema.parse({
+        templateId: tplId,
+        width: dims.width,
+        height: dims.height,
+        safeZone: 'fb-ads',
+      }),
+      dependencies: [],
+      preconditions: ['active_photo_loaded'],
+      expected_result: `Płótno ${dims.width}×${dims.height} (${dims.aspect}).`,
+    });
+    lastStepId = tplStepId;
+  }
+
+  const segStepId = lastStepId ? 'step-2-segment' : 'step-1-segment';
+  steps.push({
+    step_id: segStepId,
     title: params.hasExistingMask
       ? 'Weryfikacja i użycie istniejącej maski postaci (pominięcie BiRefNet)'
       : 'Segmentacja postaci i oddzielenie od tła (BiRefNet ONNX)',
@@ -1123,15 +1459,17 @@ export function buildCreativeExecutionPlan(params: {
       expand: 0,
       reuseExistingMask: true,
     }),
-    dependencies: [],
+    dependencies: lastStepId ? [lastStepId] : [],
     preconditions: ['active_photo_loaded', 'target_photo_layer_exists'],
     expected_result: params.hasExistingMask
       ? 'Istniejąca maska obiektu zostaje wykorzystana bez ponownego uruchamiania BiRefNet.'
       : 'Niedestrukcyjna maska alfa postaci zapisana na roboczym stanie projektu.',
-  };
+  });
+  lastStepId = segStepId;
 
-  const bgStep: CreativePlanStep = {
-    step_id: 'step-2-background',
+  const bgStepId = steps.length === 2 ? 'step-3-background' : 'step-2-background';
+  steps.push({
+    step_id: bgStepId,
     title: `Podmiana tła na ${params.backgroundSpec.labelPl}`,
     tool: 'background_replace',
     arguments: BackgroundReplaceStepArgsSchema.parse({
@@ -1153,21 +1491,59 @@ export function buildCreativeExecutionPlan(params: {
       subjectShadowOffsetY: 10,
       reason: `Zastąpienie tła sceny (${params.backgroundSpec.labelPl}).`,
     }),
-    dependencies: ['step-1-segment'],
+    dependencies: [lastStepId],
     preconditions: ['subject_mask_available'],
     expected_result: `Nowe tło (${params.backgroundSpec.labelPl}) i miękki cień kontaktowy za postacią.`,
-  };
+  });
+  lastStepId = bgStepId;
 
-  const lightingStep: CreativePlanStep = {
-    step_id: 'step-3-lighting',
+  const lightingStepId = `step-${steps.length + 1}-lighting`;
+  steps.push({
+    step_id: lightingStepId,
     title: 'Dopasowanie oświetlenia i kolorystyki postaci do tła',
     tool: 'apply_adjustments',
     arguments: lightingArgs,
-    dependencies: ['step-2-background'],
+    dependencies: [lastStepId],
     preconditions: ['active_photo_loaded', 'valid_lightroom_bounds'],
     expected_result:
       'Harmonizacja ekspozycji, cieni, balansu bieli i kontrastu postaci z nowym tłem.',
-  };
+  });
+  lastStepId = lightingStepId;
+
+  if (!params.wantsNoText && params.requestedText && params.requestedText.trim().length > 0) {
+    const tSide =
+      params.requestedTextSide === 'left' || params.requestedTextSide === 'right'
+        ? params.requestedTextSide
+        : 'center';
+    steps.push({
+      step_id: `step-${steps.length + 1}-text`,
+      title: `Dodanie edytowalnego napisu: „${params.requestedText.trim()}”`,
+      tool: 'text_overlay',
+      arguments: TextOverlayArgsSchema.parse({
+        text: params.requestedText.trim(),
+        name: 'Napis Creative Studio',
+        fontFamily: 'Montserrat',
+        fontSize: 74,
+        fontWeight: 800,
+        uppercase: true,
+        align: tSide,
+        color: '#FFFFFF',
+        strokeWidth: 4,
+        strokeColor: '#09090B',
+        shadowBlur: 18,
+        shadowColor: '#000000',
+        bgEnabled: false,
+        bgColor: '#E11D48',
+        xNormalized: tSide === 'left' ? 0.28 : tSide === 'right' ? 0.72 : 0.5,
+        yNormalized: 0.22,
+        maxWidthNormalized: 0.55,
+        safeMarginPct: 8,
+      }),
+      dependencies: [lastStepId],
+      preconditions: ['active_photo_loaded'],
+      expected_result: 'Edytowalna warstwa tekstowa TextLayer.',
+    });
+  }
 
   return CreativeExecutionPlanSchema.parse({
     plan_id: `plan-${Date.now().toString(36)}`,
@@ -1176,7 +1552,7 @@ export function buildCreativeExecutionPlan(params: {
     route: 'creative-plan',
     planner_source: params.plannerSource,
     requires_preview: true,
-    estimated_qwen_calls: params.plannerSource === 'qwen-assisted' ? 1 : 0,
-    steps: [segStep, bgStep, lightingStep],
+    estimated_qwen_calls: params.plannerSource === 'deterministic-router' ? 0 : 1,
+    steps,
   });
 }

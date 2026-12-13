@@ -358,6 +358,7 @@ export function useCreativeTransactionController(
           layers: cur.layers,
           layerGroups: cur.layerGroups,
           guides: cur.guides,
+          landmarks: cur.landmarks,
           historyIndex: historyIdxRef.current,
           stateRevision: stateRevisionRef.current,
         };

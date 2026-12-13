@@ -3,9 +3,17 @@ import {
   ANDY_DEFAULT_MODEL_ID,
   AndyInterpretAppContext,
   AndyInterpretOutput,
+  AndyProposedActionSchema,
   AndyStatusResponse,
   separateAndyOutputAndMetrics,
 } from './andyEngineContract';
+import {
+  OpenCreativePlanDraft,
+  OpenCreativePlanDraftSchema,
+} from './creativeAgentContract';
+export type { OpenCreativePlanDraft };
+import { buildCreativeToolCatalogSummary } from './photographyToolRegistry';
+import { CANVAS_TEMPLATES, LIGHTROOM_PRESETS, TEXT_FONTS } from '../data/presets';
 
 export const AI_PROVIDER_IDS = ['chatgpt', 'gemini', 'andy-local'] as const;
 export type AIProviderId = (typeof AI_PROVIDER_IDS)[number];
@@ -171,6 +179,7 @@ export interface AIProviderTiming {
   contextBuildMs: number;
   inferenceMs: number;
   planValidationMs: number;
+  compositionMs?: number;
   planExecutionMs: number;
   totalMs: number;
 }
@@ -250,6 +259,7 @@ export interface AIProviderPlanResponse {
   imageAttached: boolean;
   fallbackUsed: false;
   output: AndyInterpretOutput;
+  creativePlan?: OpenCreativePlanDraft | null;
   inferenceMs: number;
   planValidationMs: number;
   warnings: string[];
@@ -322,18 +332,124 @@ export function parseStrictInterpretJson(rawText: string):
   return { ok: true, output: check.output };
 }
 
+export const OpenCloudPlannerEnvelopeSchema = z
+  .object({
+    intent: z.string().trim().min(1).max(500),
+    needs_clarification: z.boolean(),
+    clarification_question: z.string().trim().max(600).nullable(),
+    proposed_actions: z.array(AndyProposedActionSchema).max(12).default([]),
+    creative_plan: OpenCreativePlanDraftSchema.nullable().optional(),
+    executed: z.literal(false),
+  })
+  .strict();
+
+function extractJsonCandidateFromRawText(rawText: string): string {
+  const trimmed = String(rawText || '').trim();
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch?.[1]) {
+    return fenceMatch[1].trim();
+  }
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return trimmed.slice(firstBrace, lastBrace + 1);
+  }
+  return trimmed;
+}
+
+/**
+ * Normalizuje odpowiedź planera chmurowego (ChatGPT / Gemini) w trybie Open Creative Planning:
+ * - Obsługuje zarówno standardowy `text.interpret_command` (`proposed_actions`),
+ * - Jak i dynamicznie skomponowany wieloetapowy `creative_plan` oparty o aktywny rejestr narzędzi Creative Studio.
+ * - Ściśle odrzuca niezaimplementowane nazwy narzędzi lub błędne argumenty przez Zod.
+ */
+export function parseStrictPlannerResponse(rawText: string):
+  | {
+      ok: true;
+      output: AndyInterpretOutput;
+      creativePlan: OpenCreativePlanDraft | null;
+    }
+  | { ok: false; reason: string; zodErrors?: string[] } {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) {
+    return { ok: false, reason: 'Model zwrócił pustą odpowiedź tekstową zamiast JSON.' };
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(extractJsonCandidateFromRawText(trimmed));
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Odpowiedź modelu nie jest poprawnym obiektem JSON: ${err instanceof Error ? err.message : 'błąd składni JSON'}.`,
+    };
+  }
+
+  if (
+    parsedJson &&
+    typeof parsedJson === 'object' &&
+    !Array.isArray(parsedJson) &&
+    'creative_plan' in parsedJson &&
+    (parsedJson as Record<string, unknown>).creative_plan != null
+  ) {
+    const parsedOpen = OpenCloudPlannerEnvelopeSchema.safeParse(parsedJson);
+    if (!parsedOpen.success) {
+      const zodErrors = parsedOpen.error.issues.map((iss) => {
+        const pathStr = iss.path.length > 0 ? iss.path.join('.') : 'output';
+        return `${pathStr}: ${iss.message}`;
+      });
+      return {
+        ok: false,
+        reason: `Odpowiedź creative_plan modelu nie spełnia schematu Creative Studio (${zodErrors[0] ?? 'błąd walidacji'}).`,
+        zodErrors,
+      };
+    }
+
+    const { creative_plan, ...interpretFields } = parsedOpen.data;
+    return {
+      ok: true,
+      output: {
+        ...interpretFields,
+        executed: false,
+      },
+      creativePlan: creative_plan ?? null,
+    };
+  }
+
+  const fallbackCheck = separateAndyOutputAndMetrics(parsedJson);
+  if (!fallbackCheck.ok) {
+    return {
+      ok: false,
+      reason: `Odpowiedź JSON modelu nie spełnia kontraktu planera (${fallbackCheck.zodErrors[0] ?? 'błąd walidacji'}).`,
+      zodErrors: fallbackCheck.zodErrors,
+    };
+  }
+
+  return { ok: true, output: fallbackCheck.output, creativePlan: null };
+}
+
 export function buildCloudPlannerSystemInstruction(imageAttached: boolean): string {
   return [
-    'Jesteś inteligentnym, autonomicznym asystentem fotograficznym aplikacji Lumina / PhotoClip Pro (język polski).',
-    'Twoim jedynym zadaniem jest zwrócenie ustrukturyzowanego planu propozycji zmian w ścisłym formacie JSON kontraktu text.interpret_command — nigdy nie wykonujesz mutacji zdjęcia bezpośrednio.',
-    'Dopuszczalne nazwy akcji w proposed_actions: wyłącznie "apply_adjustments", "undo", "redo".',
-    'Każdy element proposed_actions musi mieć dokładnie pola {"name": ..., "arguments": ...}.',
-    'Dla poleceń opisowych (np. "Ociepl zdjęcie", "Usuń głębokie cienie", "Dopasuj oświetlenie postaci do niebieskiego tła") samodzielnie dobierz bezpieczne, wyważone wartości korekcji i NIE proś o podanie liczb.',
-    'Pole "executed" musi mieć ZAWSZE wartość false.',
+    'Jesteś inteligentnym, autonomicznym dyrektorem kreatywnym i asystentem fotograficznym aplikacji Lumina / PhotoClip Pro (język polski).',
+    'Zwracasz WYŁĄCZNIE czysty JSON (bez markdown i komentarzy) — nigdy nie wykonujesz mutacji zdjęcia bezpośrednio; pole "executed" musi mieć ZAWSZE wartość false.',
+    'Masz DWA dozwolone tryby odpowiedzi w tym jednym wywołaniu:',
+    '1) PROSTA KOREKCJA SUWAKÓW / HISTORIA -> zwróć "proposed_actions" zawierające "apply_adjustments", "undo" lub "redo" (bez "creative_plan").',
+    '2) OTWARTE PLANOWANIE CREATIVE STUDIO (miniatura YouTube, plakat, grafika reklamowa, zmiana tła, kadrowanie, kompozycja z napisem, złożony wieloetapowy efekt) -> zwróć "proposed_actions": [] oraz pole "creative_plan": { "goal": "...", "target_format_summary": "...", "steps": [...] } komponując kroki wyłącznie z dostępnych narzędzi wykonawczych:',
+    '   - templates_and_presets (np. format yt-thumb 1280x720, reels-9-16 1080x1920, fb-ads-square 1080x1080, fb-ig-portrait 1080x1350, fb-ads-link 1200x628 oraz opcjonalnie presetId)',
+    '   - birefnet_segmentation (wycięcie postaci/obiektu, reuseExistingMask=true)',
+    '   - background_replace (wymaga istniejącej maski lub wcześniejszego kroku birefnet_segmentation; ustawia solid/gradient/transparent, obrys postaci i cień kontaktowy)',
+    '   - crop_and_framing (ustawia cropBox, subjectAnchor="left"|"center"|"right", preserveFaceHeadroom=true, layerScale, rotationDegrees)',
+    '   - apply_adjustments (korekty Lightroom: mode="set"|"delta", exposure, contrast, shadows, highlights, temperature, vibrance, clarity itd.)',
+    '   - text_overlay (dodaje w pełni edytowalną warstwę TextLayer z bezpiecznymi marginesami).',
+    'ZASADY KOMPOZYCJI I MINIATUR YOUTUBE:',
+    '- Dla miniatur YouTube używaj templateId="yt-thumb" (1280x720, 16:9). Uwzględnij face_center_x/y jeśli dostępne; zakotwicz postać po lewej lub prawej, a napis umieść po przeciwnej stronie.',
+    '- ZAWSZE zachowuj bezpieczny margines min. 8% (safeMarginPct=8) i NIGDY nie umieszczaj kluczowego tekstu w prawym dolnym rogu (ostatnie 18% szerokości × 14% wysokości), gdzie YouTube wyświetla czas filmu.',
+    '- Gdy użytkownik prosi o miniaturę/plakat BEZ podanego tematu/napisu: utwórz czystą kompozycję bez wymyślania fałszywego tytułu filmu (albo jeśli wyraźnie brak kluczowej treści, poproś o krótkie doprecyzowanie). Gdy użytkownik prosi o wersję bez napisów — NIE dodawaj kroku text_overlay.',
+    '- NIGDY nie proś użytkownika o liczby (EV, piksele, kąty, progi) dla poleceń opisowych — sam dobierz spójne parametry fotograficzne i projektowe.',
+    '- Jeśli polecenie wymaga narzędzia spoza executable_tools (np. montaż wideo, generatywne dorysowanie/inpainting, retusz rys archiwalnych), NIE zmyślaj kroku i nie wpisuj nieistniejącego narzędzia — ustaw needs_clarification=true i uczciwie wyjaśnij ograniczenie po polsku, proponując możliwe alternatywy.',
     imageAttached
-      ? 'Użytkownik wyraził świadomą zgodę na przesłanie pomniejszonego podglądu zdjęcia do analizy wizualnej. Możesz uwzględnić to, co widać na podglądzie, nadal zwracając wyłącznie JSON zgodny ze schematem.'
-      : 'Do żądania NIE dołączono obrazu (image_attached=false). Opieraj się wyłącznie na histogramie, ustawieniach suwaków i metadanych — nie deklaruj rozpoznania obiektów na zdjęciu.',
-    'Zwróć wyłącznie czysty obiekt JSON bez komentarzy i bloków markdown.',
+      ? 'Użytkownik wyraził świadomą zgodę na dołączenie pomniejszonego podglądu zdjęcia (image_attached=true). Wykorzystaj analizę wizualną kadru, światła i kompozycji.'
+      : 'Do żądania NIE dołączono obrazu (image_attached=false). Opieraj się wyłącznie na histogramie, wykrytych parametrach twarzy (face_detection), warstwach i metadanych — nie deklaruj rozpoznania obiektów na zdjęciu.',
   ].join('\n');
 }
 
@@ -360,27 +476,71 @@ export function buildCloudPlannerUserPrompt(params: {
         : undefined,
   };
 
+  const toolCatalog = buildCreativeToolCatalogSummary();
+
   return JSON.stringify(
     {
       command: params.command,
       image_attached: params.imageAttached,
       app_context: sanitizedContext,
-      required_json_shape: {
-        intent: 'krótki opis intencji po polsku',
-        needs_clarification: false,
-        clarification_question: null,
-        proposed_actions: [
-          {
-            name: 'apply_adjustments',
-            arguments: {
-              mode: 'delta',
-              exposure: 0.35,
-              shadows: 24,
-              reason: 'uzasadnienie fotograficzne po polsku',
+      creative_studio_catalog: {
+        executable_tools: toolCatalog.executable_tools,
+        unavailable_tools: toolCatalog.unavailable_tools,
+        available_templates: CANVAS_TEMPLATES.map((t) => ({
+          id: t.id,
+          name: t.name,
+          width: t.width,
+          height: t.height,
+          ratioLabel: t.ratioLabel,
+          safeZone: t.safeZone ?? null,
+        })),
+        available_presets: LIGHTROOM_PRESETS.map((p) => ({
+          id: p.id,
+          name: p.name,
+          category: p.category,
+        })),
+        popular_fonts: TEXT_FONTS.filter((f) => f.popular).map((f) => f.name),
+      },
+      required_json_shapes: {
+        simple_adjustments_example: {
+          intent: 'krótki opis intencji po polsku',
+          needs_clarification: false,
+          clarification_question: null,
+          proposed_actions: [
+            {
+              name: 'apply_adjustments',
+              arguments: {
+                mode: 'delta',
+                exposure: 0.35,
+                shadows: 24,
+                reason: 'uzasadnienie fotograficzne po polsku',
+              },
             },
+          ],
+          executed: false,
+        },
+        open_creative_plan_example: {
+          intent: 'krótki opis kompozycji Creative Studio po polsku',
+          needs_clarification: false,
+          clarification_question: null,
+          proposed_actions: [],
+          creative_plan: {
+            goal: 'Miniatura YouTube 1280x720',
+            target_format_summary: '1280x720 (16:9 YouTube)',
+            steps: [
+              {
+                step_id: 'step-1',
+                title: 'Format płótna YouTube 1280x720',
+                tool: 'templates_and_presets',
+                arguments: { templateId: 'yt-thumb', width: 1280, height: 720, safeZone: 'youtube' },
+                dependencies: [],
+                preconditions: ['active_photo_loaded'],
+                expected_result: 'Płótno 1280x720 gotowe do kompozycji.',
+              },
+            ],
           },
-        ],
-        executed: false,
+          executed: false,
+        },
       },
     },
     null,

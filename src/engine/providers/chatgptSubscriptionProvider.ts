@@ -46,6 +46,7 @@ export class ChatGPTSubscriptionProvider implements AIProvider {
       providerId: 'chatgpt',
       modelId: res.modelId,
       output: res.output,
+      creativePlan: res.creativePlan ?? null,
       imageAttached: res.imageAttached,
       inferenceMs: res.inferenceMs,
       planValidationMs: res.planValidationMs,

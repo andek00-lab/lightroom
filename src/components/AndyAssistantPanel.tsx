@@ -131,11 +131,11 @@ export interface AndyAssistantPanelProps {
 }
 
 const EXAMPLE_COMMANDS = [
+  'Zrób z tego miniaturę na YouTube',
+  'Zrób elegancki plakat z tym zdjęciem',
   'Zamień tło na niebieskie i dopasuj oświetlenie postaci',
-  'Zrób miniaturkę YouTube z mojego zdjęcia',
   'Ociepl zdjęcie',
   'Usuń głębokie cienie',
-  'Popraw zdjęcie',
   'Ustaw ekspozycję na -0,5 EV',
 ];
 
@@ -1311,15 +1311,15 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
           value={commandText}
           onChange={(e) => onChangeCommandText(e.target.value)}
           disabled={isInferring || isWaitingApproval}
-          placeholder="Opisz efekt po polsku, np. Zamień tło na niebieskie i dopasuj oświetlenie postaci albo Ociepl zdjęcie"
+          placeholder="Wpisz dowolne polecenie po polsku (nie tylko z podpowiedzi), np. Zrób z tego miniaturę na YouTube, Zrób elegancki plakat albo Nadaj zdjęciu dramatyczny charakter"
           className="w-full px-2.5 py-2 rounded-md bg-[#0E0E12] border border-[#2C2C36] text-[11.5px] text-white placeholder-[#52525B] focus:outline-none focus:border-[#3B82F6] resize-none disabled:opacity-60"
         />
         <p className="text-[9.5px] text-[#71717A] leading-snug">
           {selectedProviderId === 'andy-local'
             ? 'Andy dobiera parametry na podstawie histogramu, ekspozycji i ustawień edytora (bez wysyłania zdjęcia).'
             : currentCloudConsent && wantCloudImagePreview
-              ? `Tryb wizualny (za Twoją zgodą): do ${selectedProviderId === 'chatgpt' ? 'ChatGPT' : 'Gemini'} trafi histogram, parametry oraz pomniejszony podgląd obrazu.`
-              : `Tryb prywatny: do ${selectedProviderId === 'chatgpt' ? 'ChatGPT' : 'Gemini'} trafi wyłącznie histogram, suwaki i metadane (bez obrazu).`}
+              ? `Tryb wizualny (za Twoją zgodą): do ${selectedProviderId === 'chatgpt' ? 'ChatGPT' : 'Gemini'} trafi histogram, metadane oraz pomniejszony podgląd obrazu.`
+              : `Tryb prywatny: do ${selectedProviderId === 'chatgpt' ? 'ChatGPT' : 'Gemini'} trafi wyłącznie histogram, warstwy, detekcja twarzy i metadane (bez obrazu).`}
         </p>
 
         <div className="flex flex-wrap gap-1">
@@ -1420,7 +1420,8 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
             </span>
             {lastProviderMeta && (
               <span className="font-mono-num text-[#93C5FD]">
-                {lastProviderMeta.providerId} · {lastProviderMeta.modelId}
+                {lastProviderMeta.providerId} · {lastProviderMeta.modelId} ·{' '}
+                {lastProviderMeta.imageAttached ? 'z podglądem' : 'tylko metadane'}
               </span>
             )}
           </div>
@@ -1450,10 +1451,8 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
               {routeNotice.route === 'deterministic'
                 ? 'Deterministyczna (lokalna)'
                 : routeNotice.route === 'creative-plan'
-                  ? 'Plan wieloetapowy (Creative Agent)'
-                  : routeNotice.route === 'creative-studio-blueprint'
-                    ? 'Blueprint Creative Studio'
-                    : 'Autonomiczna fotografia'}
+                  ? 'Plan wieloetapowy (Creative Studio)'
+                  : 'Otwarty planer kreatywny'}
             </span>
             <span className="font-mono-num text-[9.5px] px-1.5 py-0.5 rounded bg-[#182235] text-[#93C5FD]">
               AI: {routeNotice.qwenCallCount}×
@@ -1472,14 +1471,21 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
               <span>Plan wykonania (stan roboczy)</span>
             </span>
             <span className="text-[9.5px] font-mono-num text-[#93C5FD]">
-              {creativePlan.planner_source === 'qwen-assisted'
+              {creativePlan.planner_source !== 'deterministic-router'
                 ? `${lastProviderMeta?.providerId ?? 'AI'} (1×) + PlanExecutor`
                 : 'Plan lokalny (0× AI)'}
             </span>
           </div>
 
-          <div className="text-[10.5px] text-[#CBD5E1] bg-[#0D1017] px-2 py-1.5 rounded border border-[#222838]">
-            Cel: <span className="text-white">{creativePlan.goal}</span>
+          <div className="text-[10.5px] text-[#CBD5E1] bg-[#0D1017] px-2 py-1.5 rounded border border-[#222838] space-y-1">
+            <div>
+              Cel: <span className="text-white">{creativePlan.goal}</span>
+            </div>
+            {creativePlan.target_format_summary && (
+              <div className="text-[9.5px] text-[#7DD3FC] font-mono-num">
+                Format: {creativePlan.target_format_summary}
+              </div>
+            )}
           </div>
 
           <div className="space-y-1.5">
@@ -1683,6 +1689,8 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
                 <span className="text-right">{creativePreview.report.metrics.planValidationMs} ms</span>
                 <span>BiRefNet ONNX:</span>
                 <span className="text-right">{creativePreview.report.metrics.birefnetMs} ms</span>
+                <span>Kompozycja (format/crop/tło/tekst):</span>
+                <span className="text-right">{creativePreview.report.metrics.compositionMs ?? 0} ms</span>
                 <span>Render podglądu:</span>
                 <span className="text-right">{creativePreview.report.metrics.previewRenderMs} ms</span>
                 <span className="font-semibold text-white">Łącznie:</span>

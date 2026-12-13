@@ -37,6 +37,7 @@ import {
   PhotoLayer,
   RecentProject,
   SamplePhoto,
+  TextLayer,
 } from '../src/types/editor';
 
 // === Minimal React 19 Headless DOM Environment for Node ===
@@ -157,6 +158,9 @@ function cloneSnap(s: EditorSnapshot): EditorSnapshot {
 interface HarnessSnapshotView {
   activeProjectId: string;
   activePhoto: SamplePhoto;
+  activeTemplateId: string;
+  canvasWidth: number;
+  canvasHeight: number;
   leftModule: LeftModuleId;
   andyPhase: AndyWorkflowPhase;
   lightroom: LightroomSettings;
@@ -716,6 +720,9 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
   latestViewRef.current = {
     activeProjectId,
     activePhoto,
+    activeTemplateId,
+    canvasWidth,
+    canvasHeight,
     leftModule,
     andyPhase,
     lightroom,
@@ -1110,11 +1117,105 @@ async function runReactIntegrationTests() {
   }
   pass('Scenariusz 12: ponowne otwarcie zapisanego projektu przywraca maskę, tło i korekcje');
 
+  // === Scenariusz 13: LUMINA-ANDY-04 — Pełny 6-krokowy plan YouTube (1280×720) + edytowalne warstwy + 1× Undo/Redo ===
+  await act(async () => {
+    api.switchProject({
+      projectId: 'proj-yt-react',
+      photo: makeMainPhoto('photo-yt', 'Portret YouTube', '/assets/portrait_yt.jpg'),
+    });
+    await sleep(15);
+  });
+  const ytPlan = buildCreativeExecutionPlan({
+    requestId: 'react-req-13-yt',
+    goal: 'Zrób miniaturkę na YouTube z napisem „AI W PRAKTYCE”',
+    backgroundSpec: {
+      mode: 'gradient',
+      solidColor: '#0F172A',
+      gradientType: 'linear',
+      gradientAngle: 135,
+      gradientStops: ['#0F172A', '#1D4ED8'],
+      labelPl: 'gradient YouTube',
+    },
+    currentLightroom: api.getView().lightroom,
+    hasExistingMask: false,
+    plannerSource: 'ai-planner',
+    intentKind: 'youtube-thumbnail',
+    landmarks: DEFAULT_FACE_LANDMARKS,
+    requestedText: 'AI W PRAKTYCE',
+    requestedSubjectSide: 'left',
+    requestedTextSide: 'right',
+  });
+  assert.equal(ytPlan.steps.length, 6);
+
+  await act(async () => {
+    await api.executeCreativePreview(ytPlan);
+  });
+  {
+    const v = api.getView();
+    assert.equal(v.andyPhase, 'awaiting-approval');
+    assert.equal(v.activeTemplateId, 'yt-thumb');
+    assert.equal(v.canvasWidth, 1280);
+    assert.equal(v.canvasHeight, 720);
+    assert.equal(hasSubjectMaskOnLayers(v.layers), true);
+    assert.equal(v.background.mode, 'gradient');
+    const photoL = v.layers.find((l): l is PhotoLayer => l.type === 'photo');
+    const textL = v.layers.find((l): l is TextLayer => l.type === 'text');
+    assert.ok(photoL && photoL.x < 640);
+    assert.ok(textL && textL.text === 'AI W PRAKTYCE' && textL.x > 640);
+    assert.equal(v.history.length, 1);
+  }
+
+  await act(async () => {
+    await api.commitCreativePreview();
+    api.setLeftModule('text');
+    await sleep(20);
+  });
+  {
+    const v = api.getView();
+    assert.equal(v.leftModule, 'text');
+    assert.equal(v.activeTemplateId, 'yt-thumb');
+    assert.equal(v.canvasWidth, 1280);
+    assert.equal(v.canvasHeight, 720);
+    assert.equal(v.layers.some((l) => l.type === 'text'), true);
+    assert.equal(v.history.length, 2);
+    assert.equal(v.historyIndex, 1);
+  }
+
+  await act(async () => {
+    assert.equal(api.undo(), true);
+    await sleep(10);
+  });
+  {
+    const v = api.getView();
+    assert.equal(v.historyIndex, 0);
+    assert.equal(v.activeTemplateId, 'original');
+    assert.equal(v.canvasWidth, 960);
+    assert.equal(v.canvasHeight, 1200);
+    assert.equal(v.layers.some((l) => l.type === 'text'), false);
+    assert.equal(hasSubjectMaskOnLayers(v.layers), false);
+    assert.equal(v.background.mode, 'photo');
+  }
+
+  await act(async () => {
+    assert.equal(api.redo(), true);
+    await sleep(10);
+  });
+  {
+    const v = api.getView();
+    assert.equal(v.historyIndex, 1);
+    assert.equal(v.activeTemplateId, 'yt-thumb');
+    assert.equal(v.canvasWidth, 1280);
+    assert.equal(v.canvasHeight, 720);
+    assert.equal(v.layers.some((l) => l.type === 'text'), true);
+    assert.equal(hasSubjectMaskOnLayers(v.layers), true);
+  }
+  pass('Scenariusz 13: LUMINA-ANDY-04 pełny 6-krokowy plan YouTube, edytowalne warstwy i 1× Undo/Redo');
+
   await act(async () => {
     root.unmount();
   });
 
-  console.log(`\nALL ${passed}/12 REAL REACT INTEGRATION TESTS PASSED!`);
+  console.log(`\nALL ${passed}/13 REAL REACT INTEGRATION TESTS PASSED!`);
 }
 
 runReactIntegrationTests().catch((err) => {

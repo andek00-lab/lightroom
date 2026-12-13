@@ -62,6 +62,8 @@ const PhotographyContextSchema = z
         template_id: z.string().min(1).max(120),
         has_background_cutout: z.boolean(),
         layer_count: z.number().int().min(0),
+        text_layer_count: z.number().int().min(0).optional(),
+        layer_roles: z.array(z.string().max(64)).max(64).optional(),
         studio_lights_count: z.number().int().min(0),
         adjustment_masks_count: z.number().int().min(0),
       })
@@ -71,6 +73,8 @@ const PhotographyContextSchema = z
         detected: z.boolean(),
         face_count: z.number().int().min(0),
         primary_face_coverage_pct: z.number().finite().min(0).max(100).nullable(),
+        face_center_x: z.number().finite().min(0).max(1).nullable().optional(),
+        face_center_y: z.number().finite().min(0).max(1).nullable().optional(),
         retouch_enabled: z.boolean(),
       })
       .strict(),
