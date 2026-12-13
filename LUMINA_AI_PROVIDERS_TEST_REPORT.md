@@ -1,4 +1,4 @@
-# LUMINA-AI-PROVIDERS-01 + FIX-01 — Raport z testów i weryfikacji
+# LUMINA-AI-PROVIDERS-01 + FIX-01 + FIX-02 — Raport z testów i weryfikacji
 
 Data ostatniej weryfikacji: 2026-12-13  
 Uwaga metodologiczna: poniższy raport ściśle rozdziela testy automatyczne/mockowane (wykonane i potwierdzone kodem wyjścia `0`) od rzeczywistych testów konta ChatGPT użytkownika i rzeczywistego GPU Windows.
@@ -7,31 +7,41 @@ Uwaga metodologiczna: poniższy raport ściśle rozdziela testy automatyczne/moc
 
 | Kategoria | Status | Zakres i uwagi |
 |---|---|---|
-| `MOCK PASS` | **PASS (18/18 w `npm run test:providers`)** | Lokalny serwer mock OpenAI OIDC + OAuth PKCE z kluczami **RSA-2048 JWKS (`/.well-known/jwks.json`)** i podpisem **RS256** dla `id_token`, wydawaniem `client_id` (`oaiapp_...`) wyłącznie w query callbacku `/auth/callback` (bez `client_id` w `/oauth/token`), twardą blokadą `dynamic_agent_client` przed `/oauth/token`, pełną weryfikacją `iss`/`aud`/`nonce`/`exp`/`nbf`/`sub` i zakresu `chatgpt.tokens.use.direct`, `/v1/models`, strumieniowym `/v1/responses` SSE (`store: false`, `stream: true`), mock Gemini planner (`@google/genai`), `CreativePlanService` + `CreativePlanExecutor` + Undo/Redo + testy 429/anulowania/prywatności. |
-| `BROWSER INTEGRATION PASS` | **PASS** (`lint`: 0 błędów TS, `test:providers`: 18/18, `test:creative`: 9/9, `test:creative:react`: 12/12, `test:andy`: PASS, `test:mcp`: 10/10) | End-to-end w środowisku Node/headless React + rzeczywisty serwer Express + middleware UI `X-Lumina-UI` + kontrakty transakcji Creative Agent, MCP (`stdio` i lokalne `127.0.0.1` Streamable HTTP) oraz Undo/Redo. Sprawdzono również brak wycieków kluczy/tokenów do `localStorage` i logów. |
-| `WINDOWS BUILD PASS` | **PASS** (`npm run build:desktop` + `npm run verify:mcp-bundle`) | Kompilacja `vite build` (1815 modułów), `esbuild` dla `dist-electron/server.mjs` (222.1 KB) i `dist-electron/lumina-mcp-server.mjs` (3.1 MB) oraz walidacja paczki MCP (8 narzędzi). Pakowanie instalatora `.exe` na Windows (`electron-builder`) pozostaje do uruchomienia na docelowym hoście Windows. |
-| `REAL CHATGPT AUTH` | **NOT TESTED YET** | Wymaga ręcznego logowania użytkownika przez oficjalne `auth.openai.com` w przeglądarce systemowej na komputerze Windows (weryfikacja rzeczywistego callbacku `client_id` i `id_token` z OpenAI JWKS). |
-| `REAL CHATGPT PLAN USAGE` | **NOT TESTED YET** | Wymaga potwierdzenia rzeczywistego zużycia planu ChatGPT i odpowiedzi z `api.openai.com/v1/models` oraz `/v1/responses` na żywym koncie (oraz ewentualnego podglądu na `https://chatgpt.com/settings/usage`). |
+| `MOCK PASS` | **PASS (27/27 w `npm run test:providers`)** | Lokalny serwer mock OpenAI OIDC + OAuth PKCE (RSA-2048 JWKS, `client_id` z callbacku), katalog SIWC `models[]` z `slug`/`display_name`/`visibility==="list"`, zachowanie kolejności serwera, brak listy zapasowej przy pustym/błędnym katalogu, migracja nieobsługiwanego zapisanego modelu bez utraty tokenów, `HTTP 400 model_not_found` bez ponawiania na innym modelu, rozdzielenie kategorii błędów (`model`, `auth`, `request_params`, `quota_limit`, `json_parse`, `catalog`, `network_stream`), ścisły payload `/v1/responses` (`store: false`, `stream: true`, bez `text.format`), wymagalność `response.completed`, dwuetapowy test diagnostyczny (`LUMINA_OK` -> plan JSON) z bezpiecznym raportem bez sekretów, mock Gemini planner (`@google/genai`), `CreativePlanService` + `CreativePlanExecutor` + Undo/Redo. |
+| `BROWSER INTEGRATION PASS` | **PASS** (`lint`: 0 błędów TS, `test:providers`: 27/27, `test:creative`: 9/9, `test:creative:react`: 12/12, `test:andy`: PASS, `test:mcp`: 10/10) | End-to-end w środowisku Node/headless React + rzeczywisty serwer Express + middleware UI `X-Lumina-UI` + kontrakty transakcji Creative Agent, MCP (`stdio` i lokalne `127.0.0.1` Streamable HTTP) oraz Undo/Redo. |
+| `WINDOWS BUILD PASS` | **PASS** (`npm run build:desktop` + `npm run verify:mcp-bundle`) | Kompilacja `vite build`, `esbuild` dla `dist-electron/server.mjs` oraz `dist-electron/lumina-mcp-server.mjs` wraz z weryfikacją paczki MCP (8 narzędzi). Pakowanie instalatora `.exe` na Windows (`electron-builder`) pozostaje do uruchomienia na docelowym hoście Windows. |
+| `REAL CHATGPT AUTH` | **PASS (potwierdzone w wcześniejszych testach Windows użytkownika)** | OAuth/OIDC oraz zakres `chatgpt.tokens.use.direct` potwierdzone na Windows; w FIX-02 logika autoryzacji OAuth/OIDC nie została zmieniona i zachowano ważność zapisanych tokenów. |
+| `REAL CHATGPT INFERENCE` | **NOT TESTED YET** | Wymaga uruchomienia przez użytkownika na Windows i kliknięcia **„Test połączenia i inferencji ChatGPT”** oraz weryfikacji rzeczywistego katalogu `/v1/models` (`models[]`) i strumienia `/v1/responses` na żywym koncie. |
+| `REAL CHATGPT PLAN USAGE` | **NOT TESTED YET** | Wymaga potwierdzenia rzeczywistego zużycia planu ChatGPT i odpowiedzi na żywym koncie (podgląd na `https://chatgpt.com/settings/usage`). |
 | `REAL CREATIVE EXECUTION` | **NOT TESTED YET** *(w `test:providers` zweryfikowane na odpowiedzi z mock SSE ChatGPT)* | Rzeczywiste wykonanie planu z żywej odpowiedzi ChatGPT w oknie Electron na Windows z BiRefNet ONNX wymaga testu akceptacyjnego użytkownika. |
 
-## 2. Scenariusze testowe `scripts/test-ai-providers.ts` (18/18 PASS)
+## 2. Scenariusze testowe `scripts/test-ai-providers.ts` (27/27 PASS)
 
-1. **Test 1 — Oficjalny przepływ SIWC (callback `client_id`, brak `client_id` w `/token`, OIDC JWKS)**: start z `dynamic_agent_client` i `nonce`, odebranie `client_id=oaiapp_...` w `/auth/callback`, zapis `persistedClientId` **przed** `/oauth/token`, odpowiedź `/oauth/token` bez pola `client_id` oraz kryptograficzna weryfikacja `id_token` (`RS256` z JWKS, `iss`, `aud`, `nonce`).
-2. **Test 2 — Brak wymuszonego przełączenia dostawcy bez zgody użytkownika**: po zalogowaniu ChatGPT `switchSuggestionPending=true`, ale `activeProvider` nie zmienia się bez akcji użytkownika.
-3. **Test 3 — Pobieranie modeli przez `GET /v1/models`**: normalizacja i wybór modelu z oficjalnego endpointu.
-4. **Test 4 — Odświeżanie tokenów (`refresh_token`) z weryfikacją `id_token`**: odnowienie `access_token` z użyciem zapisanego `oaiapp_...` i weryfikacją zwróconego `id_token` oraz zapisu nowego `oidcVerified`.
-5. **Test 5 — Brak wycieku sekretów i tokenów w API oraz na dysku**: potwierdzenie, że `/api/providers/status` nie zawiera `accessToken`/`refreshToken`, a plik `siwc-auth.json` przechowuje tokeny wyłącznie w postaci zaszyfrowanej (`AES-256-GCM` / `safeStorage`).
-6. **Test 6 — Prywatności fotografii i blokada obrazu bez zgody**: domyślne wysyłanie wyłącznie histogramu/metadanych (`image_attached=false`), blokada HTTP 403 przy próbie przesłania podglądu bez zgody oraz poprawne dołączenie po wyraźnej zgodzie.
-7. **Test 7 — Wykonanie planu wieloetapowego ChatGPT -> Preview -> Commit -> Undo -> Redo**: wykonanie polecenia „Zamień tło na niebieskie i dopasuj oświetlenie postaci”, podgląd, zatwierdzenie (`commitPreview`), Undo oraz Redo.
-8. **Test 8 — Wyczerpanie kwoty ChatGPT (HTTP 429) i brak auto-fallbacku**: zwrócenie `CHATGPT_QUOTA_EXHAUSTED` bez automatycznego przełączenia na inny model lub płatne API.
-9. **Test 9 — Adapter Gemini (`@google/genai` mock + brak klucza bez fallbacku)**: poprawne planowanie w trybie mock i brak auto-fallbacku przy braku `GEMINI_API_KEY`.
-10. **Test 10 — Ścieżka deterministyczna i rozdzielone pomiary czasu**: weryfikacja `contextBuildMs`, `inferenceMs`, `planValidationMs`, `planExecutionMs`, `totalMs` oraz działania offline `andy-local`.
-11. **Test 11 — Anulowanie strumienia SSE przez `AbortController`**: przerwanie aktywnego strumienia SSE bez modyfikacji stanu projektu.
-12. **Test 12 — Odrzucenie wymiany kodu z `dynamic_agent_client`**: zarówno callback z `client_id=dynamic_agent_client` / brakiem `client_id` (HTTP 400), jak i bezpośrednie wywołanie `exchangeAuthorizationCode` z `dynamic_agent_client` są blokowane przed jakimkolwiek żądaniem sieciowym do `/oauth/token`.
-13. **Test 13 — Zachowanie wydanego `client_id` po wygaśnięciu kodu i przy ponownym logowaniu**: wydany w callbacku `oaiapp_...` pozostaje trwale zapisany nawet wtedy, gdy `/oauth/token` odrzuci wygasły `code`, a kolejne logowanie używa od razu zapisanego `oaiapp_...`.
-14. **Test 14 — Odrzucenie niepoprawnego `state` OAuth (CSRF)**: niezgodny `state` w callbacku zwraca HTTP 400 i nie zapisuje stanu ani `client_id`.
-15. **Test 15 — Wymagalność `id_token` oraz odrzucenie niepoprawnego `nonce`**: brak `id_token` w `/oauth/token` lub niezgodny `nonce` w `id_token` odrzucają logowanie i nie aktywują sesji (`oidcVerified: false`).
-16. **Test 16 — Odrzucenie niepoprawnego podpisu JWT i wygasłego `exp`**: sfałszowany podpis RSA lub wygasły token `id_token` zostają odrzucone podczas weryfikacji JWKS.
-17. **Test 17 — Odrzucenie niepoprawnego `issuer` oraz `audience` w `id_token`**: niezgodne `iss` lub `aud !== oaiapp_...` skutkują odrzuceniem sesji.
-18. **Test 18 — Brak zakresu `chatgpt.tokens.use.direct`, `parseStrictInterpretJson` i wylogowanie**: blokada HTTP 403 przy braku wymaganego zakresu, bezpieczny parser JSON oraz wylogowanie zachowujące `extAgentHostId` i zapisany `persistedClientId` przy jednoczesnym wyczyszczeniu tokenów i wysłaniu `oauth/revoke`.
+1. **Test 1 — Oficjalny przepływ SIWC (callback `client_id`, brak `client_id` w `/token`, OIDC JWKS)**: start z `dynamic_agent_client` i `nonce`, odebranie `client_id=oaiapp_...` w `/auth/callback`, zapis `persistedClientId` przed `/oauth/token`, weryfikacja `id_token` (`RS256` z JWKS, `iss`, `aud`, `nonce`), brak domyślnego `selectedModelId`.
+2. **Test 2 — `[FIX-02]` Parsowanie SIWC `models[]`, `visibility === "list"` i kolejności serwera**: użycie `slug` i `display_name`, odrzucenie `visibility: "hide"`, zachowanie kolejności niealfabetycznej bez filtrowania prefiksów, pola możliwości ustawione jako `null`.
+3. **Test 3 — Brak wymuszonego przełączenia dostawcy i jawny wybór modelu**: po zalogowaniu `switchSuggestionPending=true`, próba wyboru modelu spoza katalogu (`gpt-5.4-mini`) odrzucona HTTP 400 `SIWC_MODEL_NOT_IN_CATALOG`, akceptacja jawnego wyboru modelu z katalogu.
+4. **Test 4 — `[FIX-02]` Pusty i błędny katalog `/v1/models` oraz brak listy zapasowej**: `models: []` / same `visibility: "hide"` -> `SIWC_MODELS_CATALOG_EMPTY`; stary format `{ object: "list", data: [...] }` lub brak `slug` -> `SIWC_MODELS_CATALOG_INVALID`; inferencja zablokowana, brak `gpt-5.4-mini` lub innych sztywnych modeli.
+5. **Test 5 — `[FIX-02]` Migracja zapisanego nieobsługiwanego modelu**: zapisany w `siwc-auth.json` stary `selectedModelId: "gpt-5.4-mini"` jest unieważniany (`null`, `migratedInvalidModelId="gpt-5.4-mini"`) z zachowaniem istniejących tokenów OAuth bez ponownego logowania.
+6. **Test 6 — Odświeżanie tokenów (`refresh_token`) z weryfikacją `id_token`**: rotacja i ponowna walidacja JWKS.
+7. **Test 7 — Brak wycieku sekretów i tokenów w API oraz na dysku**: tokeny wyłącznie zaszyfrowane na dysku (`encryptedPayload`), zero wycieków w `/api/providers/status`.
+8. **Test 8 — `[FIX-02]` Dwuetapowa diagnostyka (`LUMINA_OK` -> plan JSON) i bezpieczny raport**: Etap 1 wysyła wyłącznie `['model', 'input', 'store', 'stream']` i potwierdza `response.completed`; Etap 2 wykonuje się dopiero po sukcesie Etapu 1; raport zawiera wyłącznie bezpieczne pola strukturalne (bez tokenów, `clientId`, `sub`, `extAgentHostId` ani promptów).
+9. **Test 9 — `[FIX-02]` `HTTP 400 model_not_found` bez automatycznego retry i z kategoryzacją błędu**: błąd klasyfikowany jako `errorCategory: "model"`, `errorCode: "model_not_found"`, Etap 2 pominięty, łączna liczba żądań `/v1/responses` równa `1` (zero automatycznych prób na innym modelu).
+10. **Test 10 — `[FIX-02]` Rozróżnienie błędu `request_params` od błędu modelu**: odpowiedź `subscription_sharing_unsupported_capability` mapowana na `errorCategory: "request_params"`.
+11. **Test 11 — `[FIX-02]` Wymagalność `response.completed` oraz `response.incomplete`**: zamknięcie strumienia SSE bez `response.completed` zwraca `CHATGPT_STREAM_NO_COMPLETED`; zdarzenie `response.incomplete` zwraca `CHATGPT_RESPONSE_INCOMPLETE`.
+12. **Test 12 — `[FIX-02]` Kategoryzacja błędu `json_parse` w Etapie 2 diagnostyki**: gdy Etap 1 (`LUMINA_OK`) przechodzi, a Etap 2 zwraca niepoprawny JSON, błąd jest klasyfikowany jako `errorCategory: "json_parse"`.
+13. **Test 13 — Prywatność fotografii i ścisły payload Responses API**: blokada obrazu bez zgody (HTTP 403) oraz weryfikacja kluczy `['input', 'instructions', 'model', 'store', 'stream']` bez roli `system`, `text.format` ani `temperature`.
+14. **Test 14 — Wykonanie planu wieloetapowego ChatGPT -> Preview -> Commit -> Undo -> Redo**.
+15. **Test 15 — Wyczerpanie kwoty ChatGPT (HTTP 429) i brak auto-fallbacku** (`errorCategory: "quota_limit"`).
+16. **Test 16 — Adapter Gemini (`@google/genai` mock + brak klucza bez fallbacku)**.
+17. **Test 17 — Ścieżka deterministyczna, rozdzielone pomiary czasu i blokada `AIProviderRouter` przy niegotowym katalogu/unieważnionym modelu ChatGPT**.
+18. **Test 18 — Anulowanie strumienia SSE przez `AbortController`**.
+19. **Test 19 — Odrzucenie wymiany kodu z `dynamic_agent_client`**.
+20. **Test 20 — Odrzucenie callbacku bez wydanego `client_id`**.
+21. **Test 21 — Zachowanie wydanego `client_id` po wygaśnięciu kodu i przy ponownym logowaniu**.
+22. **Test 22 — Odrzucenie niepoprawnego `state` OAuth (CSRF)**.
+23. **Test 23 — Wymagalność `id_token` oraz odrzucenie niepoprawnego `nonce`**.
+24. **Test 24 — Odrzucenie niepoprawnego podpisu JWT i wygasłego `exp`**.
+25. **Test 25 — Odrzucenie niepoprawnego `issuer` oraz `audience` w `id_token`**.
+26. **Test 26 — Brak zakresu `chatgpt.tokens.use.direct`**.
+27. **Test 27 — `parseStrictInterpretJson` oraz wylogowanie (`logout` + `oauth/revoke`)**.
 

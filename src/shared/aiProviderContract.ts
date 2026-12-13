@@ -37,10 +37,72 @@ export interface AIProviderQuotaState {
 export interface AIProviderModelInfo {
   id: string;
   label: string;
-  supportsImageInput: boolean;
-  supportsStructuredOutput: boolean;
+  displayName?: string;
+  visibility?: string;
+  supportsImageInput: boolean | null;
+  supportsStructuredOutput: boolean | null;
   contextWindowTokens: number | null;
   recommended?: boolean;
+}
+
+export interface SiwcCatalogModelEntry {
+  slug: string | null;
+  display_name: string | null;
+  visibility: string | null;
+}
+
+export interface SiwcCatalogStructureSummary {
+  fetchedAt: string | null;
+  topLevelKeys: string[];
+  hasModelsArray: boolean;
+  totalEntries: number;
+  listedCount: number;
+  entries: SiwcCatalogModelEntry[];
+}
+
+export type SiwcErrorCategory =
+  | 'none'
+  | 'model'
+  | 'auth'
+  | 'request_params'
+  | 'quota_limit'
+  | 'json_parse'
+  | 'catalog'
+  | 'network_stream';
+
+export interface SiwcInferenceStageDiagnostic {
+  executed: boolean;
+  ok: boolean;
+  selectedModel: string | null;
+  httpStatus: number | null;
+  errorCategory: SiwcErrorCategory;
+  errorCode: string | null;
+  errorMessage: string | null;
+  requestId: string | null;
+  requestFieldNames: string[];
+  responseCompletedReceived: boolean;
+  inferenceMs: number;
+  outputPreview?: string | null;
+}
+
+export interface SiwcInferenceDiagnosticReport {
+  timestamp: string;
+  operation: 'connection-test' | 'creative-plan';
+  ok: boolean;
+  selectedModel: string | null;
+  httpStatus: number | null;
+  errorCategory: SiwcErrorCategory;
+  errorCode: string | null;
+  errorMessage: string | null;
+  requestId: string | null;
+  requestFieldNames: string[];
+  responseCompletedReceived: boolean;
+  inferenceMs: number;
+  catalogStatus: 'unfetched' | 'ok' | 'empty' | 'invalid' | 'error';
+  catalogStructure: SiwcCatalogStructureSummary | null;
+  availableModels: Array<{ slug: string; display_name: string; visibility: string }>;
+  minimalInferenceStage?: SiwcInferenceStageDiagnostic | null;
+  structuredPlanStage?: SiwcInferenceStageDiagnostic | null;
 }
 
 export interface AIProviderCapabilities {
@@ -52,8 +114,8 @@ export interface AIProviderCapabilities {
   availableModels: AIProviderModelInfo[];
   activeModelId: string | null;
   supportsText: boolean;
-  supportsImageInput: boolean;
-  supportsStructuredOutput: boolean;
+  supportsImageInput: boolean | null;
+  supportsStructuredOutput: boolean | null;
   contextWindowTokens: number | null;
   supportsCancellation: boolean;
   billingPolicy: AIProviderBillingPolicy;
@@ -76,8 +138,13 @@ export interface ChatGPTSiwcPublicStatus {
   storageMode: 'safeStorage' | 'aes-256-gcm' | 'memory-only' | 'none';
   safeStorageAvailable: boolean;
   models: AIProviderModelInfo[];
-  selectedModelId: string;
+  modelsCatalogStatus: 'unfetched' | 'ok' | 'empty' | 'invalid' | 'error';
+  modelsCatalogError: string | null;
+  catalogStructure: SiwcCatalogStructureSummary | null;
+  selectedModelId: string | null;
+  migratedInvalidModelId: string | null;
   modelsFetchedAt: string | null;
+  lastInferenceDiagnostic: SiwcInferenceDiagnosticReport | null;
   policyAcknowledged: boolean;
   pendingAuthUrl: string | null;
   pendingStateExpiresAt: string | null;
@@ -123,7 +190,7 @@ export interface AIProvidersStatusResponse {
 export const AIProviderSelectSchema = z
   .object({
     providerId: z.enum(AI_PROVIDER_IDS),
-    modelId: z.string().trim().min(1).max(160).optional(),
+    modelId: z.string().trim().min(1).max(200).optional(),
   })
   .strict();
 
@@ -146,11 +213,17 @@ export const ChatGPTAuthStartRequestSchema = z
   })
   .strict();
 
+export const ChatGPTDiagnosticTestRequestSchema = z
+  .object({
+    modelId: z.string().trim().min(1).max(200).optional(),
+  })
+  .strict();
+
 export const AIProviderPlanRequestSchema = z
   .object({
     requestId: z.string().trim().min(4).max(120).optional(),
     providerId: z.enum(AI_PROVIDER_IDS),
-    modelId: z.string().trim().min(1).max(160).optional(),
+    modelId: z.string().trim().min(1).max(200).optional(),
     command: z.string().trim().min(1, 'Wpisz polecenie fotograficzne.').max(1200),
     appContext: z.record(z.string(), z.unknown()),
     includeImagePreview: z.boolean().default(false),
@@ -183,7 +256,6 @@ export interface AIProviderPlanResponse {
   quotaExhausted?: false;
 }
 
-export const CHATGPT_DEFAULT_MODEL_ID = 'gpt-5.4-mini' as const;
 export const GEMINI_PLANNER_DEFAULT_MODEL_ID = 'gemini-3.5-flash-lite' as const;
 export const GEMINI_IMAGE_GEN_MODEL_ID = 'gemini-nano-banana-2.1' as const;
 
@@ -321,11 +393,20 @@ export function buildDefaultCapabilitiesMap(params: {
   gemini: GeminiProviderPublicStatus;
   andy: AndyStatusResponse | null;
 }): Record<AIProviderId, AIProviderCapabilities> {
+  const cgCatalogValid =
+    params.chatgpt.modelsCatalogStatus === 'ok' && params.chatgpt.models.length > 0;
+  const activeChatGptModel =
+    (params.chatgpt.selectedModelId
+      ? params.chatgpt.models.find((m) => m.id === params.chatgpt.selectedModelId)
+      : undefined) ?? null;
+
   const cgReady =
     params.chatgpt.authState === 'authenticated' &&
     params.chatgpt.oidcVerified &&
     params.chatgpt.hasRequiredTokenScope &&
-    !params.chatgpt.quotaState.exhausted;
+    !params.chatgpt.quotaState.exhausted &&
+    cgCatalogValid &&
+    Boolean(activeChatGptModel);
 
   const geminiReady = params.gemini.configured && !params.gemini.quotaState.exhausted;
 
@@ -347,17 +428,18 @@ export function buildDefaultCapabilitiesMap(params: {
       available: cgReady,
       authState: params.chatgpt.authState,
       availableModels: params.chatgpt.models,
-      activeModelId: params.chatgpt.selectedModelId,
+      activeModelId: activeChatGptModel ? activeChatGptModel.id : null,
       supportsText: true,
-      supportsImageInput: true,
-      supportsStructuredOutput: true,
-      contextWindowTokens: 128_000,
+      supportsImageInput: activeChatGptModel?.supportsImageInput ?? null,
+      supportsStructuredOutput: activeChatGptModel?.supportsStructuredOutput ?? null,
+      contextWindowTokens: activeChatGptModel?.contextWindowTokens ?? null,
       supportsCancellation: true,
       billingPolicy: 'chatgpt-subscription',
       billingLabel: 'ChatGPT Plan Usage (SIWC)',
       quotaState: params.chatgpt.quotaState,
       limitations: [
         'Wymaga ważnego logowania Sign in with ChatGPT, zweryfikowanego podpisu OIDC ID token (JWKS/iss/aud/nonce) oraz zakresu chatgpt.tokens.use.direct.',
+        'Dostępne modele są pobierane wyłącznie z katalogu konta /v1/models (models[] z visibility="list") bez sztywnej listy awaryjnej.',
         'Wykorzystuje limit planu ChatGPT oraz ewentualne dodatkowe kredyty włączone na koncie ChatGPT; Lumina nie wykonuje automatycznych fallbacków ani zakupów.',
         'Obraz podglądu wysyłany wyłącznie po wyraźnej zgodzie użytkownika (domyślnie tylko histogram i metadane).',
       ],

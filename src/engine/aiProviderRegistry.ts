@@ -140,18 +140,30 @@ export class AIProviderRouter {
       unavailableReason = 'Wybrany dostawca AI nie został jeszcze zainicjalizowany.';
     } else if (!caps.available) {
       if (params.selectedProviderId === 'chatgpt') {
+        const cg = params.statusSnapshot?.chatgpt;
         if (caps.quotaState.exhausted) {
           unavailableReason =
             'Wyczerpano limit planu ChatGPT. Brak automatycznego przejścia na płatne API — możesz ręcznie przełączyć dostawcę na Gemini lub Andy AI Engine.';
         } else if (caps.authState !== 'authenticated') {
           unavailableReason =
             'Zaloguj się przez Sign in with ChatGPT lub ręcznie wybierz innego dostawcę.';
-        } else if (!params.statusSnapshot?.chatgpt?.oidcVerified) {
+        } else if (!cg?.oidcVerified) {
           unavailableReason =
             'Brak zweryfikowanego podpisu OIDC id_token (JWKS) dla sesji ChatGPT — zaloguj się ponownie.';
-        } else {
+        } else if (!cg?.hasRequiredTokenScope) {
           unavailableReason =
             'Brak wymaganego zakresu chatgpt.tokens.use.direct w tokenie ChatGPT.';
+        } else if (cg.modelsCatalogStatus !== 'ok' || cg.models.length === 0) {
+          unavailableReason =
+            cg.modelsCatalogError ||
+            'Katalog modeli konta ChatGPT (/v1/models) jest pusty, niepoprawny lub nie został jeszcze pobrany.';
+        } else if (!cg.selectedModelId || !cg.models.some((m) => m.id === cg.selectedModelId)) {
+          unavailableReason = cg.migratedInvalidModelId
+            ? `Zapisany model „${cg.migratedInvalidModelId}” został unieważniony (niedostępny na koncie). Wybierz model z aktualnej listy /v1/models.`
+            : 'Wybierz obsługiwany model z katalogu Twojego konta ChatGPT (/v1/models).';
+        } else {
+          unavailableReason =
+            cg.lastError || 'Dostawca ChatGPT jest chwilowo niedostępny.';
         }
       } else if (params.selectedProviderId === 'gemini') {
         unavailableReason = caps.quotaState.exhausted

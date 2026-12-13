@@ -4,6 +4,7 @@ import {
   AIProviderPlanRequest,
   AIProviderPlanResponse,
   AIProvidersStatusResponse,
+  SiwcInferenceDiagnosticReport,
 } from '../../shared/aiProviderContract';
 import { getDesktopMcpApi } from '../mcpBridgeClient';
 
@@ -214,10 +215,34 @@ export class AIProviderClient {
 
   async refreshChatGPTModels(
     signal?: AbortSignal
-  ): Promise<{ ok: true; models: AIProviderModelInfo[]; status: AIProvidersStatusResponse }> {
+  ): Promise<{
+    ok: true;
+    models: AIProviderModelInfo[];
+    catalogStatus?: string;
+    catalogError?: string | null;
+    status: AIProvidersStatusResponse;
+  }> {
     return this.uiFetch(
       '/api/providers/chatgpt/models',
       { method: 'POST', body: JSON.stringify({}) },
+      signal
+    );
+  }
+
+  async runChatGPTDiagnosticTest(
+    modelId?: string,
+    signal?: AbortSignal
+  ): Promise<{
+    ok: boolean;
+    report: SiwcInferenceDiagnosticReport;
+    status: AIProvidersStatusResponse;
+  }> {
+    return this.uiFetch(
+      '/api/providers/chatgpt/diagnostic-test',
+      {
+        method: 'POST',
+        body: JSON.stringify(modelId ? { modelId } : {}),
+      },
       signal
     );
   }

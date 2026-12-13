@@ -45,8 +45,20 @@ Lumina implementuje wyłącznie oficjalny standard OpenAI SIWC (`https://auth.op
   - Obecność `id_token` jest obowiązkowa — sam `access_token` nie wystarcza jako dowód tożsamości ani sesji (`oidcVerified`).
   - Klient pobiera klucze publiczne z `https://auth.openai.com/.well-known/jwks.json`, weryfikuje podpis kryptograficzny JWT (z odrzuceniem algorytmów `none` / `HS*`), sprawdza `iss === "https://auth.openai.com"`, `aud === wydany client_id`, stałoczasowo porównuje `nonce` z wartością wygenerowaną dla tej próby logowania, weryfikuje `exp`, `nbf` i `sub`.
   - Przed dopuszczeniem inferencji weryfikowane są łącznie: `oidcVerified === true`, `authState === "authenticated"` oraz zakres `chatgpt.tokens.use.direct` (`scope`: `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct` wraz z `resource=https://api.openai.com/v1`).
+- **Odkrywanie modeli i migracja (`FIX-02`)**:
+  - `GET https://api.openai.com/v1/models` wywoływane z tym samym `access_token` OAuth SIWC, parsowane ściśle wg kontraktu `{ models: [{ slug, display_name, visibility, ... }] }` (bez starego `{ data: [{ id }] }`).
+  - Filtrowane wyłącznie po `visibility === "list"`, z `slug` jako identyfikatorem modelu i `display_name` jako nazwą wyświetlaną, **bez** sortowania alfabetycznego (zachowana kolejność serwera), **bez** filtrowania po prefiksie i **bez** zgadywania możliwości modelu (pola możliwości mają wartość `null`).
+  - Brak jakiejkolwiek ręcznej listy zapasowej (`defaultCuratedModels` usunięte całkowicie). Pusty lub nieprawidłowy katalog blokuje inferencję konkretnym komunikatem diagnostycznym.
+  - Migracja zapisanego modelu: jeśli utrwalony `selectedModelId` (np. historyczne `gpt-5.4-mini`) nie występuje w rzeczywistym katalogu konta `/v1/models`, jest automatycznie unieważniany (`null`, zapis `migratedInvalidModelId`) z komunikatem zachęcającym do wyboru modelu z bieżącej listy — bez wymuszania re-logowania ważnej sesji i bez podstawiania innego modelu.
 - **Bezpieczny magazyn tokenów**: w Electronie tokeny są szyfrowane przez **Windows DPAPI (`safeStorage`)** w pliku `PHOTOCLIP_SIWC_AUTH_PATH`, a poza Electronem przez **AES-256-GCM** z uprawnieniami `0600` / Windows `icacls`. Wylogowanie (`logout`) czyści tokeny z zachowaniem `extAgentHostId` i zapisanego `persistedClientId` oraz wykonuje best-effort `oauth/revoke`. Tokeny nigdy nie trafiają do renderer React, `localStorage`, odpowiedzi HTTP `/api/providers/*`, raportów diagnostycznych ani logów.
-- **Inferencja**: strumieniowe `POST https://api.openai.com/v1/responses` z `store: false`, `stream: true`, `text.format.type = "json_object"`, bez nieobsługiwanych parametrów (`temperature`, `max_output_tokens`) i z obsługą `AbortSignal`.
+- **Inferencja (`POST https://api.openai.com/v1/responses`)**:
+  - Ścisły payload: `model` (realny `slug` z katalogu), `store: false`, `stream: true`, `input` jako tablica, `instructions` (nigdy jawna rola `system`). Usunięto wszystkie pola nieobsługiwane przez SIWC (`text.format`, `temperature`, `max_output_tokens`, `metadata`, `user`, `prompt`).
+  - Walidacja zdarzeń SSE wymaga jawnego `response.completed` oraz obsługuje `response.failed` i `response.incomplete`. Błąd `HTTP 400 model_not_found` nigdy nie uruchamia automatycznego ponawiania na innym modelu.
+- **Niezależny test diagnostyczny i bezpieczny raport**:
+  - Przycisk **„Test połączenia i inferencji ChatGPT”** (`POST /api/providers/chatgpt/diagnostic-test`) nie wywołuje `PlanExecutor`, nie wysyła zdjęć i nie modyfikuje projektu ani historii Undo.
+  - Etap 1: minimalne zapytanie tekstowe (`"Odpowiedz dokładnie: LUMINA_OK"`, `store: false`, `stream: true`, bez `instructions`) potwierdzające `response.completed`. Etap 2 (tylko po sukcesie Etapu 1): ustrukturyzowany test planu fotograficznego + `parseStrictInterpretJson`.
+  - Błędy są rozdzielone na kategorie: `model`, `auth`, `request_params`, `quota_limit`, `json_parse`, `catalog`, `network_stream`.
+  - Kopiowalny raport diagnostyczny zawiera wyłącznie bezpieczne metadane strukturalne (katalog, `slug`/`display_name`/`visibility`, wybrany model, status HTTP, kategorię i kod błędu, `requestId`, nazwy wysłanych pól i `inferenceMs`) — zero tokenów, kodów OAuth, `sub`/email/`clientId`/`extAgentHostId`, promptów i obrazów.
 - **Bezpieczeństwo Electron**: zachowano `sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`; przeglądarka systemowa otwierana jest przez whitelistę ograniczoną wyłącznie do `https://auth.openai.com/` i `https://chatgpt.com/`.
 
 ---
@@ -62,4 +74,3 @@ Lumina implementuje wyłącznie oficjalny standard OpenAI SIWC (`https://auth.op
 2. **Prywatność fotografii**:
    - Domyślnie (`image_attached = false`) do chmury wysyłany jest wyłącznie 64-binowy histogram, bieżące wartości suwaków oraz metadane kompozycji.
    - Przesłanie pomniejszonego podglądu obrazu (maks. 768 px JPEG, bez EXIF/GPS i ścieżek dyskowych) wymaga jednoczesnej, wyraźnej zgody dla danego dostawcy (`cloudImageConsentByProvider`) oraz włączenia opcji przy poleceniu. Guard działa zarówno po stronie UI, jak i serwera Express (`/api/providers/plan` zwraca HTTP 403 przy próbie dołączenia obrazu bez zgody).
-

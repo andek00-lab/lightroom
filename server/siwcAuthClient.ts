@@ -7,11 +7,15 @@ import { hardenDiscoveryFilePermissions } from './mcpBridgeHub';
 import {
   AIProviderModelInfo,
   AIProviderQuotaState,
-  CHATGPT_DEFAULT_MODEL_ID,
   CHATGPT_SIWC_REQUIRED_SCOPE,
   CHATGPT_SIWC_SCOPES,
   CHATGPT_USAGE_SETTINGS_URL,
   ChatGPTSiwcPublicStatus,
+  SiwcCatalogModelEntry,
+  SiwcCatalogStructureSummary,
+  SiwcErrorCategory,
+  SiwcInferenceDiagnosticReport,
+  SiwcInferenceStageDiagnostic,
   buildCloudPlannerSystemInstruction,
   buildCloudPlannerUserPrompt,
   parseStrictInterpretJson,
@@ -44,7 +48,7 @@ interface ElectronOpenExternalBridge {
 
 interface PersistedSiwcFile {
   extAgentHostId: string;
-  selectedModelId?: string;
+  selectedModelId?: string | null;
   policyAcknowledged?: boolean;
   clientId?: string | null;
   dynamicRegistrationUsed?: boolean;
@@ -103,6 +107,9 @@ export class SiwcClientError extends Error {
   readonly retryAfterSeconds?: number | null;
   readonly quotaExhausted?: boolean;
   readonly zodErrors?: string[];
+  readonly errorCategory?: SiwcErrorCategory;
+  readonly requestId?: string | null;
+  readonly upstreamErrorCode?: string | null;
 
   constructor(
     httpStatus: number,
@@ -112,6 +119,9 @@ export class SiwcClientError extends Error {
       retryAfterSeconds?: number | null;
       quotaExhausted?: boolean;
       zodErrors?: string[];
+      errorCategory?: SiwcErrorCategory;
+      requestId?: string | null;
+      upstreamErrorCode?: string | null;
     }
   ) {
     super(message);
@@ -121,6 +131,9 @@ export class SiwcClientError extends Error {
     this.retryAfterSeconds = opts?.retryAfterSeconds ?? null;
     this.quotaExhausted = opts?.quotaExhausted ?? false;
     this.zodErrors = opts?.zodErrors;
+    this.errorCategory = opts?.errorCategory;
+    this.requestId = opts?.requestId ?? null;
+    this.upstreamErrorCode = opts?.upstreamErrorCode ?? null;
   }
 }
 
@@ -275,69 +288,175 @@ function tryExtractJwtScopes(accessToken: string): string[] {
   return [];
 }
 
-function defaultCuratedModels(): AIProviderModelInfo[] {
-  return [
-    {
-      id: 'gpt-5.4-mini',
-      label: 'gpt-5.4-mini (zalecany)',
-      supportsImageInput: true,
-      supportsStructuredOutput: true,
-      contextWindowTokens: 128_000,
-      recommended: true,
-    },
-    {
-      id: 'gpt-5.4',
-      label: 'gpt-5.4',
-      supportsImageInput: true,
-      supportsStructuredOutput: true,
-      contextWindowTokens: 200_000,
-    },
-    {
-      id: 'gpt-4o-mini',
-      label: 'gpt-4o-mini',
-      supportsImageInput: true,
-      supportsStructuredOutput: true,
-      contextWindowTokens: 128_000,
-    },
-  ];
+interface ParsedModelCatalogResult {
+  status: 'ok' | 'empty' | 'invalid';
+  models: AIProviderModelInfo[];
+  error: string | null;
+  structure: SiwcCatalogStructureSummary;
 }
 
-function normalizeDiscoveredModels(rawData: unknown): AIProviderModelInfo[] {
-  const list = Array.isArray((rawData as { data?: unknown[] } | null)?.data)
-    ? ((rawData as { data: unknown[] }).data)
-    : [];
+/**
+ * Parses GET https://api.openai.com/v1/models strictly according to OpenAI SIWC docs:
+ * - expects { models: [{ slug, display_name, visibility, ... }] }
+ * - keeps entries with visibility === "list"
+ * - preserves server ordering (no alphabetical sorting)
+ * - does NOT filter by guessed name prefixes
+ * - does NOT invent context window, image input, or structured output capabilities
+ * - does NOT fall back to any hardcoded model list
+ */
+function parseSiwcModelCatalog(rawData: unknown, fetchedAt: string): ParsedModelCatalogResult {
+  if (!rawData || typeof rawData !== 'object' || Array.isArray(rawData)) {
+    return {
+      status: 'invalid',
+      models: [],
+      error: 'Katalog modeli ChatGPT (/v1/models) ma nieprawidłowy format JSON (oczekiwano obiektu z tablicą models[]).',
+      structure: {
+        fetchedAt,
+        topLevelKeys: [],
+        hasModelsArray: false,
+        totalEntries: 0,
+        listedCount: 0,
+        entries: [],
+      },
+    };
+  }
 
-  const filtered: AIProviderModelInfo[] = [];
-  const seen = new Set<string>();
-  const skipPattern = /(whisper|tts|dall-e|embedding|moderation|realtime|transcribe|search|sora|audio)/i;
-  const keepPattern = /^(gpt-|o[134]-|chatgpt-)/i;
+  const rec = rawData as Record<string, unknown>;
+  const topLevelKeys = Object.keys(rec).slice(0, 24);
+  if (!Array.isArray(rec.models)) {
+    return {
+      status: 'invalid',
+      models: [],
+      error:
+        'Odpowiedź /v1/models nie spełnia kontraktu SIWC — brak wymaganej tablicy models[]. Inferencja ChatGPT została zablokowana.',
+      structure: {
+        fetchedAt,
+        topLevelKeys,
+        hasModelsArray: false,
+        totalEntries: 0,
+        listedCount: 0,
+        entries: [],
+      },
+    };
+  }
 
-  for (const item of list) {
-    if (!item || typeof item !== 'object') continue;
-    const id = typeof (item as { id?: unknown }).id === 'string' ? (item as { id: string }).id.trim() : '';
-    if (!id || seen.has(id) || skipPattern.test(id) || !keepPattern.test(id)) continue;
-    seen.add(id);
-    filtered.push({
-      id,
-      label: id === CHATGPT_DEFAULT_MODEL_ID ? `${id} (zalecany)` : id,
-      supportsImageInput: !/^o1-mini/i.test(id),
-      supportsStructuredOutput: true,
-      contextWindowTokens: id.includes('gpt-5') ? 200_000 : 128_000,
-      recommended: id === CHATGPT_DEFAULT_MODEL_ID,
+  const rawList = rec.models as unknown[];
+  const entries: SiwcCatalogModelEntry[] = [];
+  const models: AIProviderModelInfo[] = [];
+  const seenSlugs = new Set<string>();
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return {
+        status: 'invalid',
+        models: [],
+        error: 'Katalog /v1/models zawiera nieprawidłowy element w tablicy models[].',
+        structure: {
+          fetchedAt,
+          topLevelKeys,
+          hasModelsArray: true,
+          totalEntries: rawList.length,
+          listedCount: models.length,
+          entries,
+        },
+      };
+    }
+
+    const entryRec = item as Record<string, unknown>;
+    const slug = typeof entryRec.slug === 'string' ? entryRec.slug.trim() : '';
+    const displayName =
+      typeof entryRec.display_name === 'string' ? entryRec.display_name.trim() : '';
+    const visibility =
+      typeof entryRec.visibility === 'string' ? entryRec.visibility.trim() : '';
+
+    if (entries.length < 100) {
+      entries.push({
+        slug: slug || null,
+        display_name: displayName || null,
+        visibility: visibility || null,
+      });
+    }
+
+    if (visibility !== 'list') {
+      continue;
+    }
+
+    if (!slug || slug.length > 200 || !displayName || displayName.length > 200) {
+      return {
+        status: 'invalid',
+        models: [],
+        error:
+          'Katalog /v1/models zawiera model z visibility="list" bez poprawnego pola slug lub display_name.',
+        structure: {
+          fetchedAt,
+          topLevelKeys,
+          hasModelsArray: true,
+          totalEntries: rawList.length,
+          listedCount: models.length,
+          entries,
+        },
+      };
+    }
+
+    if (seenSlugs.has(slug)) continue;
+    seenSlugs.add(slug);
+
+    models.push({
+      id: slug,
+      label: displayName,
+      displayName,
+      visibility,
+      supportsImageInput: null,
+      supportsStructuredOutput: null,
+      contextWindowTokens: null,
     });
   }
 
-  if (filtered.length === 0) {
-    return defaultCuratedModels();
+  if (models.length === 0) {
+    return {
+      status: 'empty',
+      models: [],
+      error:
+        'Katalog modeli konta ChatGPT (/v1/models) nie zwrócił żadnego modelu z visibility="list". Inferencja została zablokowana.',
+      structure: {
+        fetchedAt,
+        topLevelKeys,
+        hasModelsArray: true,
+        totalEntries: rawList.length,
+        listedCount: 0,
+        entries,
+      },
+    };
   }
 
-  filtered.sort((a, b) => {
-    if (a.recommended && !b.recommended) return -1;
-    if (!a.recommended && b.recommended) return 1;
-    return a.id.localeCompare(b.id);
-  });
+  return {
+    status: 'ok',
+    models,
+    error: null,
+    structure: {
+      fetchedAt,
+      topLevelKeys,
+      hasModelsArray: true,
+      totalEntries: rawList.length,
+      listedCount: models.length,
+      entries,
+    },
+  };
+}
 
-  return filtered.slice(0, 24);
+function createDiagnosticAppContext(): Record<string, unknown> {
+  const bins = new Array<number>(64).fill(8);
+  bins[32] = 64;
+  return {
+    lightroom: { exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0, temperature: 0, tint: 0 },
+    can_undo: false,
+    can_redo: false,
+    photography_context: {
+      histogram: { luma: bins },
+      image_attached: false,
+      analysis_scope: 'histogram_and_metadata_only',
+    },
+  };
 }
 
 export class SiwcAuthClient {
@@ -355,14 +474,19 @@ export class SiwcAuthClient {
   private readonly callbackPort: number;
 
   private extAgentHostId: string;
-  private selectedModelId: string = CHATGPT_DEFAULT_MODEL_ID;
+  private selectedModelId: string | null = null;
+  private migratedInvalidModelId: string | null = null;
   private policyAcknowledged = false;
   private persistedClientId: string | null = null;
   private dynamicRegistrationUsed = false;
   private tokens: DecryptedSiwcTokens | null = null;
   private storageMode: 'safeStorage' | 'aes-256-gcm' | 'memory-only' | 'none' = 'none';
-  private models: AIProviderModelInfo[] = defaultCuratedModels();
+  private models: AIProviderModelInfo[] = [];
+  private modelsCatalogStatus: 'unfetched' | 'ok' | 'empty' | 'invalid' | 'error' = 'unfetched';
+  private modelsCatalogError: string | null = null;
+  private catalogStructure: SiwcCatalogStructureSummary | null = null;
   private modelsFetchedAt: string | null = null;
+  private lastInferenceDiagnostic: SiwcInferenceDiagnosticReport | null = null;
   private lastError: string | null = null;
   private quotaState: AIProviderQuotaState = {
     exposed: false,
@@ -435,6 +559,8 @@ export class SiwcAuthClient {
       }
       if (typeof parsed.selectedModelId === 'string' && parsed.selectedModelId.trim()) {
         this.selectedModelId = parsed.selectedModelId.trim();
+      } else {
+        this.selectedModelId = null;
       }
       if (typeof parsed.policyAcknowledged === 'boolean') {
         this.policyAcknowledged = parsed.policyAcknowledged;
@@ -556,6 +682,16 @@ export class SiwcAuthClient {
     return Date.now() >= expMs - 30_000;
   }
 
+  shouldAutoDiscoverModels(): boolean {
+    return Boolean(
+      this.tokens &&
+        this.tokens.oidcVerified &&
+        this.hasValidTokenScope(this.tokens.scopes) &&
+        !this.isTokenExpired(this.tokens) &&
+        this.modelsFetchedAt === null
+    );
+  }
+
   getPublicStatus(): ChatGPTSiwcPublicStatus {
     const now = Date.now();
     if (this.pendingSession && now > this.pendingSession.expiresAtMs) {
@@ -586,8 +722,13 @@ export class SiwcAuthClient {
       storageMode: this.storageMode,
       safeStorageAvailable: isSafeStorageReady(),
       models: this.models,
+      modelsCatalogStatus: this.modelsCatalogStatus,
+      modelsCatalogError: this.modelsCatalogError,
+      catalogStructure: this.catalogStructure,
       selectedModelId: this.selectedModelId,
+      migratedInvalidModelId: this.migratedInvalidModelId,
       modelsFetchedAt: this.modelsFetchedAt,
+      lastInferenceDiagnostic: this.lastInferenceDiagnostic,
       policyAcknowledged: this.policyAcknowledged,
       pendingAuthUrl: this.pendingSession ? this.pendingSession.authorizeUrl : null,
       pendingStateExpiresAt: this.pendingSession
@@ -600,8 +741,28 @@ export class SiwcAuthClient {
 
   setSelectedModelId(modelId: string): void {
     const clean = modelId.trim();
-    if (!clean) return;
+    if (!clean) {
+      this.selectedModelId = null;
+      this.saveStateEnvelope();
+      return;
+    }
+    if (
+      this.modelsCatalogStatus === 'ok' &&
+      this.models.length > 0 &&
+      !this.models.some((m) => m.id === clean)
+    ) {
+      throw new SiwcClientError(
+        400,
+        'SIWC_MODEL_NOT_IN_CATALOG',
+        `Wybrany model "${clean}" nie znajduje się w aktualnym katalogu /v1/models Twojego konta ChatGPT.`,
+        { errorCategory: 'model' }
+      );
+    }
     this.selectedModelId = clean;
+    this.migratedInvalidModelId = null;
+    if (this.lastError && /model|katalog/i.test(this.lastError)) {
+      this.lastError = null;
+    }
     this.saveStateEnvelope();
   }
 
@@ -1304,54 +1465,732 @@ export class SiwcAuthClient {
     return this.refreshPromise;
   }
 
+  private applyParsedCatalog(parsed: ParsedModelCatalogResult, fetchedAt: string): AIProviderModelInfo[] {
+    this.modelsFetchedAt = fetchedAt;
+    this.modelsCatalogStatus = parsed.status;
+    this.modelsCatalogError = parsed.error;
+    this.catalogStructure = parsed.structure;
+    this.models = parsed.models;
+
+    if (parsed.status !== 'ok') {
+      if (this.selectedModelId) {
+        this.migratedInvalidModelId = this.selectedModelId;
+        this.selectedModelId = null;
+        this.saveStateEnvelope();
+      }
+      this.lastError = parsed.error;
+      return [];
+    }
+
+    // Check saved selectedModelId against actual account catalog:
+    // if missing, invalidate it and prompt the user to pick from the current list (never force a fallback model).
+    if (this.selectedModelId && !parsed.models.some((m) => m.id === this.selectedModelId)) {
+      this.migratedInvalidModelId = this.selectedModelId;
+      this.selectedModelId = null;
+      this.saveStateEnvelope();
+    }
+
+    if (this.lastError && /model|katalog/i.test(this.lastError)) {
+      this.lastError = null;
+    }
+
+    return this.models;
+  }
+
   async fetchModels(): Promise<AIProviderModelInfo[]> {
     const tokens = await this.refreshAccessTokenIfNeeded(false);
-    const resp = await this.fetchImpl(this.modelsEndpoint, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${tokens.accessToken}`,
-        Accept: 'application/json',
-      },
-    });
-
-    if (resp.status === 401 && tokens.refreshToken) {
-      const refreshed = await this.refreshAccessTokenIfNeeded(true);
-      const retryResp = await this.fetchImpl(this.modelsEndpoint, {
+    const callModels = (accessToken: string) =>
+      this.fetchImpl(this.modelsEndpoint, {
         method: 'GET',
         headers: {
-          Authorization: `Bearer ${refreshed.accessToken}`,
+          Authorization: `Bearer ${accessToken}`,
           Accept: 'application/json',
         },
       });
-      if (!retryResp.ok) {
-        throw new SiwcClientError(
-          retryResp.status,
-          'SIWC_MODELS_FETCH_FAILED',
-          `Nie udało się pobrać listy modeli ChatGPT (HTTP ${retryResp.status}).`
-        );
-      }
-      const data = await retryResp.json();
-      this.models = normalizeDiscoveredModels(data);
-      this.modelsFetchedAt = new Date().toISOString();
-      return this.models;
+
+    let resp = await callModels(tokens.accessToken);
+    if (resp.status === 401 && tokens.refreshToken) {
+      const refreshed = await this.refreshAccessTokenIfNeeded(true);
+      resp = await callModels(refreshed.accessToken);
     }
 
+    const requestId =
+      resp.headers.get('x-request-id') || resp.headers.get('request-id') || null;
+    const fetchedAt = new Date().toISOString();
+
     if (!resp.ok) {
+      const errMsg = `Nie udało się pobrać katalogu modeli ChatGPT z /v1/models (HTTP ${resp.status}).`;
+      this.models = [];
+      this.modelsFetchedAt = fetchedAt;
+      this.modelsCatalogStatus = 'error';
+      this.modelsCatalogError = errMsg;
+      this.lastError = errMsg;
+      throw new SiwcClientError(resp.status === 401 ? 401 : 502, 'SIWC_MODELS_FETCH_FAILED', errMsg, {
+        errorCategory: resp.status === 401 || resp.status === 403 ? 'auth' : 'catalog',
+        requestId,
+      });
+    }
+
+    let rawData: unknown;
+    try {
+      rawData = await resp.json();
+    } catch {
+      const invalidParsed = parseSiwcModelCatalog(null, fetchedAt);
+      this.applyParsedCatalog(invalidParsed, fetchedAt);
+      return [];
+    }
+
+    const parsed = parseSiwcModelCatalog(rawData, fetchedAt);
+    return this.applyParsedCatalog(parsed, fetchedAt);
+  }
+
+  private resolveValidatedModelForInference(explicitModelId?: string): string {
+    if (this.modelsCatalogStatus !== 'ok' || this.models.length === 0) {
       throw new SiwcClientError(
-        resp.status,
-        'SIWC_MODELS_FETCH_FAILED',
-        `Nie udało się pobrać listy modeli ChatGPT (HTTP ${resp.status}).`
+        400,
+        this.modelsCatalogStatus === 'invalid'
+          ? 'SIWC_MODELS_CATALOG_INVALID'
+          : this.modelsCatalogStatus === 'empty'
+            ? 'SIWC_MODELS_CATALOG_EMPTY'
+            : 'SIWC_MODELS_CATALOG_NOT_READY',
+        this.modelsCatalogError ||
+          'Brak prawidłowego katalogu modeli konta ChatGPT (/v1/models). Odśwież katalog przed uruchomieniem inferencji.',
+        { errorCategory: 'catalog' }
       );
     }
 
-    const data = await resp.json();
-    this.models = normalizeDiscoveredModels(data);
-    this.modelsFetchedAt = new Date().toISOString();
-    if (!this.models.some((m) => m.id === this.selectedModelId) && this.models[0]) {
-      this.selectedModelId = this.models[0].id;
-      this.saveStateEnvelope();
+    const chosen = (explicitModelId ?? this.selectedModelId ?? '').trim();
+    if (!chosen) {
+      throw new SiwcClientError(
+        400,
+        'SIWC_MODEL_NOT_SELECTED',
+        this.migratedInvalidModelId
+          ? `Poprzedni zapisany model "${this.migratedInvalidModelId}" nie jest dostępny w katalogu konta i został unieważniony. Wybierz model z aktualnej listy /v1/models.`
+          : 'Nie wybrano modelu ChatGPT z aktualnego katalogu konta (/v1/models). Wybierz model z listy.',
+        { errorCategory: 'catalog' }
+      );
     }
-    return this.models;
+
+    if (!this.models.some((m) => m.id === chosen)) {
+      if (chosen === this.selectedModelId) {
+        this.migratedInvalidModelId = chosen;
+        this.selectedModelId = null;
+        this.saveStateEnvelope();
+      }
+      throw new SiwcClientError(
+        400,
+        'SIWC_MODEL_NOT_IN_CATALOG',
+        `Model "${chosen}" nie występuje w katalogu Twojego konta ChatGPT (visibility="list"). Wybierz obsługiwany model z listy.`,
+        { errorCategory: 'model' }
+      );
+    }
+
+    return chosen;
+  }
+
+  private classifyUpstreamResponseError(params: {
+    httpStatus: number;
+    errBodyText: string;
+    upstreamCode: string | null;
+    upstreamParam: string | null;
+    upstreamMessage: string;
+    requestId: string | null;
+    retryAfterSeconds: number | null;
+    tokens: DecryptedSiwcTokens;
+  }): SiwcClientError {
+    const code = (params.upstreamCode || '').trim();
+    const param = (params.upstreamParam || '').trim();
+    const safeUpstreamMsg = redactSiwcSecrets(
+      params.upstreamMessage.slice(0, 300),
+      [params.tokens.accessToken, params.tokens.refreshToken, params.tokens.idToken]
+    );
+
+    // 1. Quota / Usage limit errors
+    if (
+      params.httpStatus === 429 ||
+      params.httpStatus === 402 ||
+      code === 'subscription_sharing_usage_limit_exceeded' ||
+      code === 'insufficient_quota' ||
+      code === 'rate_limit_exceeded' ||
+      (params.httpStatus === 403 && /quota|usage_limit|insufficient|rate_limit|billing/i.test(params.errBodyText))
+    ) {
+      this.quotaState = {
+        exposed: true,
+        exhausted: true,
+        remainingRequests: 0,
+        resetAt: params.retryAfterSeconds
+          ? new Date(Date.now() + params.retryAfterSeconds * 1000).toISOString()
+          : null,
+        retryAfterSeconds: params.retryAfterSeconds,
+        note: 'Wyczerpano limit planu ChatGPT — Lumina nie wykonuje automatycznego przejścia na płatne API.',
+      };
+      return new SiwcClientError(
+        429,
+        'CHATGPT_QUOTA_EXHAUSTED',
+        `Wyczerpano limit użycia w planie ChatGPT (${code || `HTTP ${params.httpStatus}`}). Brak automatycznego przejścia na płatne API lub inne modele — możesz ręcznie przełączyć dostawcę lub sprawdzić ${CHATGPT_USAGE_SETTINGS_URL}.`,
+        {
+          retryAfterSeconds: params.retryAfterSeconds,
+          quotaExhausted: true,
+          errorCategory: 'quota_limit',
+          requestId: params.requestId,
+          upstreamErrorCode: code || `http_${params.httpStatus}`,
+        }
+      );
+    }
+
+    // 2. Model errors (HTTP 400 model_not_found / unsupported model) — NEVER retry with another model!
+    if (
+      code === 'model_not_found' ||
+      (code === 'subscription_sharing_unsupported_capability' && param === 'model') ||
+      (params.httpStatus === 400 && /model.*not supported|does not exist|model_not_found/i.test(safeUpstreamMsg))
+    ) {
+      return new SiwcClientError(
+        400,
+        'CHATGPT_MODEL_NOT_SUPPORTED',
+        `Wybrany model nie jest obsługiwany przez konto ChatGPT (${code || 'model_not_found'}): ${safeUpstreamMsg}. Lumina nie przełącza automatycznie na inny model — wybierz inny model z katalogu konta.`,
+        {
+          errorCategory: 'model',
+          requestId: params.requestId,
+          upstreamErrorCode: code || 'model_not_found',
+        }
+      );
+    }
+
+    // 3. Auth / Account permission errors
+    if (
+      params.httpStatus === 401 ||
+      code === 'subscription_sharing_invalid_user' ||
+      code === 'subscription_sharing_user_not_eligible' ||
+      code === 'chatpass_v2_scope_not_authorized' ||
+      code === 'chatpass_v2_invalid_authorization_context' ||
+      params.httpStatus === 403
+    ) {
+      return new SiwcClientError(
+        params.httpStatus === 401 ? 401 : 403,
+        'CHATGPT_AUTH_OR_POLICY_ERROR',
+        `Błąd autoryzacji lub uprawnień konta ChatGPT (${code || `HTTP ${params.httpStatus}`}): ${safeUpstreamMsg}`,
+        {
+          errorCategory: 'auth',
+          requestId: params.requestId,
+          upstreamErrorCode: code || `http_${params.httpStatus}`,
+        }
+      );
+    }
+
+    // 4. Request parameter errors (HTTP 400 / 422 other than model_not_found)
+    if (
+      params.httpStatus === 400 ||
+      params.httpStatus === 422 ||
+      code === 'subscription_sharing_unsupported_capability' ||
+      code === 'invalid_request_error'
+    ) {
+      return new SiwcClientError(
+        400,
+        'CHATGPT_REQUEST_PARAMS_ERROR',
+        `Błąd parametrów żądania Responses API (${code || `HTTP ${params.httpStatus}`}${param ? `, pole: ${param}` : ''}): ${safeUpstreamMsg}`,
+        {
+          errorCategory: 'request_params',
+          requestId: params.requestId,
+          upstreamErrorCode: code || `http_${params.httpStatus}`,
+        }
+      );
+    }
+
+    return new SiwcClientError(
+      502,
+      'CHATGPT_RESPONSES_FAILED',
+      `Błąd inferencji ChatGPT (HTTP ${params.httpStatus}${code ? `, ${code}` : ''}): ${safeUpstreamMsg}`,
+      {
+        errorCategory: 'network_stream',
+        requestId: params.requestId,
+        upstreamErrorCode: code || `http_${params.httpStatus}`,
+      }
+    );
+  }
+
+  private buildAvailableCatalogListForReport(): Array<{
+    slug: string;
+    display_name: string;
+    visibility: string;
+  }> {
+    return this.models.map((m) => ({
+      slug: m.id,
+      display_name: m.displayName || m.label,
+      visibility: m.visibility || 'list',
+    }));
+  }
+
+  private async executeResponsesStream(params: {
+    payload: Record<string, unknown>;
+    tokens: DecryptedSiwcTokens;
+    signal?: AbortSignal;
+  }): Promise<{
+    rawText: string;
+    inferenceMs: number;
+    httpStatus: number;
+    requestId: string | null;
+    responseCompletedReceived: boolean;
+  }> {
+    const requestFieldNames = Object.keys(params.payload);
+    let activeTokens = params.tokens;
+
+    const callResponses = async (accessToken: string) =>
+      this.fetchImpl(this.responsesEndpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
+        },
+        body: JSON.stringify(params.payload),
+        signal: params.signal,
+      });
+
+    const inferStart = Date.now();
+    let resp = await callResponses(activeTokens.accessToken);
+    if (resp.status === 401 && activeTokens.refreshToken) {
+      activeTokens = await this.refreshAccessTokenIfNeeded(true);
+      resp = await callResponses(activeTokens.accessToken);
+    }
+
+    const headerRequestId =
+      resp.headers.get('x-request-id') || resp.headers.get('request-id') || null;
+
+    if (!resp.ok) {
+      const errBodyText = await resp.text().catch(() => '');
+      const retryHeader = resp.headers.get('retry-after');
+      const retrySec = retryHeader && /^\d+$/.test(retryHeader) ? Number(retryHeader) : null;
+      let parsedErr: Record<string, unknown> | null = null;
+      try {
+        parsedErr = errBodyText ? (JSON.parse(errBodyText) as Record<string, unknown>) : null;
+      } catch {
+        parsedErr = null;
+      }
+      const nestedErr =
+        parsedErr?.error && typeof parsedErr.error === 'object'
+          ? (parsedErr.error as Record<string, unknown>)
+          : null;
+      const upstreamCode =
+        typeof nestedErr?.code === 'string'
+          ? nestedErr.code
+          : typeof parsedErr?.error === 'string'
+            ? parsedErr.error
+            : null;
+      const upstreamParam = typeof nestedErr?.param === 'string' ? nestedErr.param : null;
+      const upstreamMessage =
+        typeof nestedErr?.message === 'string'
+          ? nestedErr.message
+          : typeof parsedErr?.detail === 'string'
+            ? parsedErr.detail
+            : errBodyText || `HTTP ${resp.status}`;
+
+      throw this.classifyUpstreamResponseError({
+        httpStatus: resp.status,
+        errBodyText,
+        upstreamCode,
+        upstreamParam,
+        upstreamMessage,
+        requestId: headerRequestId,
+        retryAfterSeconds: retrySec,
+        tokens: activeTokens,
+      });
+    }
+
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    let streamResult: {
+      rawText: string;
+      responseCompletedReceived: boolean;
+      responseId: string | null;
+    };
+
+    try {
+      if (resp.body && (contentType.includes('text/event-stream') || !contentType)) {
+        streamResult = await this.consumeSseResponsesStream(resp.body, activeTokens, params.signal);
+      } else if (contentType.includes('text/event-stream') || !contentType) {
+        const rawBodyText = await resp.text();
+        streamResult = this.parseSseTextBuffer(rawBodyText, activeTokens);
+      } else {
+        const rawBodyText = await resp.text();
+        if (rawBodyText.trimStart().startsWith('event:') || rawBodyText.includes('\ndata:')) {
+          streamResult = this.parseSseTextBuffer(rawBodyText, activeTokens);
+        } else {
+          const parsedObj = JSON.parse(rawBodyText) as Record<string, unknown>;
+          const statusStr = typeof parsedObj.status === 'string' ? parsedObj.status : '';
+          streamResult = {
+            rawText: this.extractOutputTextFromResponseObject(parsedObj),
+            responseCompletedReceived: statusStr === 'completed' || !statusStr,
+            responseId: typeof parsedObj.id === 'string' ? parsedObj.id : null,
+          };
+        }
+      }
+    } catch (err) {
+      if (err instanceof SiwcClientError) {
+        if (!err.requestId && headerRequestId) {
+          throw new SiwcClientError(err.httpStatus, err.code, err.message, {
+            retryAfterSeconds: err.retryAfterSeconds,
+            quotaExhausted: err.quotaExhausted,
+            zodErrors: err.zodErrors,
+            errorCategory: err.errorCategory,
+            requestId: headerRequestId,
+            upstreamErrorCode: err.upstreamErrorCode,
+          });
+        }
+        throw err;
+      }
+      throw new SiwcClientError(
+        502,
+        'CHATGPT_STREAM_ERROR',
+        `Błąd odczytu odpowiedzi Responses API (${requestFieldNames.join(',')}): ${
+          err instanceof Error ? err.message : 'nieznany błąd strumienia'
+        }`,
+        { errorCategory: 'network_stream', requestId: headerRequestId }
+      );
+    }
+
+    if (!streamResult.responseCompletedReceived) {
+      throw new SiwcClientError(
+        502,
+        'CHATGPT_STREAM_NO_COMPLETED',
+        'Strumień Responses API zakończył się przed otrzymaniem zdarzenia response.completed.',
+        {
+          errorCategory: 'network_stream',
+          requestId: headerRequestId || streamResult.responseId,
+          upstreamErrorCode: 'stream_no_completed',
+        }
+      );
+    }
+
+    const inferenceMs = Date.now() - inferStart;
+    this.quotaState = {
+      ...this.quotaState,
+      exhausted: false,
+      retryAfterSeconds: null,
+      resetAt: null,
+    };
+
+    return {
+      rawText: streamResult.rawText,
+      inferenceMs,
+      httpStatus: resp.status,
+      requestId: headerRequestId || streamResult.responseId,
+      responseCompletedReceived: true,
+    };
+  }
+
+  /**
+   * Independent two-stage SIWC diagnostic test (Zadanie 4 & 5):
+   * 1) Validates auth + /v1/models catalog (never uses hardcoded fallback models)
+   * 2) Runs minimal text inference ("Odpowiedz dokładnie: LUMINA_OK") confirming response.completed
+   * 3) ONLY if Stage 1 succeeds, runs a lightweight structured photography plan check + parseStrictInterpretJson
+   * Never invokes PlanExecutor, never sends images, never mutates any project or Undo history.
+   */
+  async runConnectionAndInferenceTest(opts?: {
+    modelId?: string;
+    signal?: AbortSignal;
+  }): Promise<SiwcInferenceDiagnosticReport> {
+    const timestamp = new Date().toISOString();
+
+    let tokens: DecryptedSiwcTokens;
+    try {
+      tokens = await this.refreshAccessTokenIfNeeded(false);
+      if (!this.hasValidTokenScope(tokens.scopes)) {
+        throw new SiwcClientError(
+          403,
+          'SIWC_MISSING_REQUIRED_SCOPE',
+          `Token sesji ChatGPT nie zawiera wymaganego zakresu "${CHATGPT_SIWC_REQUIRED_SCOPE}".`,
+          { errorCategory: 'auth' }
+        );
+      }
+    } catch (err) {
+      const siwcErr =
+        err instanceof SiwcClientError
+          ? err
+          : new SiwcClientError(401, 'SIWC_NOT_AUTHENTICATED', String(err), { errorCategory: 'auth' });
+      const report: SiwcInferenceDiagnosticReport = {
+        timestamp,
+        operation: 'connection-test',
+        ok: false,
+        selectedModel: this.selectedModelId,
+        httpStatus: siwcErr.httpStatus,
+        errorCategory: siwcErr.errorCategory ?? 'auth',
+        errorCode: siwcErr.upstreamErrorCode || siwcErr.code,
+        errorMessage: siwcErr.message,
+        requestId: siwcErr.requestId ?? null,
+        requestFieldNames: [],
+        responseCompletedReceived: false,
+        inferenceMs: 0,
+        catalogStatus: this.modelsCatalogStatus,
+        catalogStructure: this.catalogStructure,
+        availableModels: this.buildAvailableCatalogListForReport(),
+        minimalInferenceStage: null,
+        structuredPlanStage: null,
+      };
+      this.lastInferenceDiagnostic = report;
+      return report;
+    }
+
+    // Ensure real catalog from /v1/models is fetched and validated
+    try {
+      await this.fetchModels();
+    } catch (err) {
+      const siwcErr =
+        err instanceof SiwcClientError
+          ? err
+          : new SiwcClientError(502, 'SIWC_MODELS_FETCH_FAILED', String(err), { errorCategory: 'catalog' });
+      const report: SiwcInferenceDiagnosticReport = {
+        timestamp,
+        operation: 'connection-test',
+        ok: false,
+        selectedModel: this.selectedModelId,
+        httpStatus: siwcErr.httpStatus,
+        errorCategory: siwcErr.errorCategory ?? 'catalog',
+        errorCode: siwcErr.upstreamErrorCode || siwcErr.code,
+        errorMessage: siwcErr.message,
+        requestId: siwcErr.requestId ?? null,
+        requestFieldNames: [],
+        responseCompletedReceived: false,
+        inferenceMs: 0,
+        catalogStatus: this.modelsCatalogStatus,
+        catalogStructure: this.catalogStructure,
+        availableModels: this.buildAvailableCatalogListForReport(),
+        minimalInferenceStage: null,
+        structuredPlanStage: null,
+      };
+      this.lastInferenceDiagnostic = report;
+      return report;
+    }
+
+    let modelSlug: string;
+    try {
+      modelSlug = this.resolveValidatedModelForInference(opts?.modelId);
+    } catch (err) {
+      const siwcErr =
+        err instanceof SiwcClientError
+          ? err
+          : new SiwcClientError(400, 'SIWC_MODEL_NOT_SELECTED', String(err), { errorCategory: 'catalog' });
+      const report: SiwcInferenceDiagnosticReport = {
+        timestamp,
+        operation: 'connection-test',
+        ok: false,
+        selectedModel: opts?.modelId ?? this.selectedModelId,
+        httpStatus: siwcErr.httpStatus,
+        errorCategory: siwcErr.errorCategory ?? 'catalog',
+        errorCode: siwcErr.upstreamErrorCode || siwcErr.code,
+        errorMessage: siwcErr.message,
+        requestId: null,
+        requestFieldNames: [],
+        responseCompletedReceived: false,
+        inferenceMs: 0,
+        catalogStatus: this.modelsCatalogStatus,
+        catalogStructure: this.catalogStructure,
+        availableModels: this.buildAvailableCatalogListForReport(),
+        minimalInferenceStage: null,
+        structuredPlanStage: null,
+      };
+      this.lastInferenceDiagnostic = report;
+      return report;
+    }
+
+    // Stage 1: Minimal text inference (exact required SIWC payload, no instructions, no extra fields)
+    const minimalPayload = {
+      model: modelSlug,
+      input: [
+        {
+          role: 'user',
+          content: 'Odpowiedz dokładnie: LUMINA_OK',
+        },
+      ],
+      store: false,
+      stream: true,
+    };
+    const minimalFieldNames = Object.keys(minimalPayload);
+    let minimalStage: SiwcInferenceStageDiagnostic;
+    const stage1Start = Date.now();
+
+    try {
+      const res1 = await this.executeResponsesStream({
+        payload: minimalPayload,
+        tokens,
+        signal: opts?.signal,
+      });
+      minimalStage = {
+        executed: true,
+        ok: true,
+        selectedModel: modelSlug,
+        httpStatus: res1.httpStatus,
+        errorCategory: 'none',
+        errorCode: null,
+        errorMessage: null,
+        requestId: res1.requestId,
+        requestFieldNames: minimalFieldNames,
+        responseCompletedReceived: res1.responseCompletedReceived,
+        inferenceMs: res1.inferenceMs,
+        outputPreview: res1.rawText.trim().slice(0, 80) || null,
+      };
+    } catch (err) {
+      const siwcErr =
+        err instanceof SiwcClientError
+          ? err
+          : new SiwcClientError(502, 'CHATGPT_RESPONSES_FAILED', String(err), {
+              errorCategory: 'network_stream',
+            });
+      minimalStage = {
+        executed: true,
+        ok: false,
+        selectedModel: modelSlug,
+        httpStatus: siwcErr.httpStatus,
+        errorCategory: siwcErr.errorCategory ?? 'network_stream',
+        errorCode: siwcErr.upstreamErrorCode || siwcErr.code,
+        errorMessage: siwcErr.message,
+        requestId: siwcErr.requestId ?? null,
+        requestFieldNames: minimalFieldNames,
+        responseCompletedReceived: false,
+        inferenceMs: Date.now() - stage1Start,
+        outputPreview: null,
+      };
+
+      const report: SiwcInferenceDiagnosticReport = {
+        timestamp,
+        operation: 'connection-test',
+        ok: false,
+        selectedModel: modelSlug,
+        httpStatus: minimalStage.httpStatus,
+        errorCategory: minimalStage.errorCategory,
+        errorCode: minimalStage.errorCode,
+        errorMessage: minimalStage.errorMessage,
+        requestId: minimalStage.requestId,
+        requestFieldNames: minimalFieldNames,
+        responseCompletedReceived: false,
+        inferenceMs: minimalStage.inferenceMs,
+        catalogStatus: this.modelsCatalogStatus,
+        catalogStructure: this.catalogStructure,
+        availableModels: this.buildAvailableCatalogListForReport(),
+        minimalInferenceStage: minimalStage,
+        structuredPlanStage: {
+          executed: false,
+          ok: false,
+          selectedModel: modelSlug,
+          httpStatus: null,
+          errorCategory: 'none',
+          errorCode: 'SKIPPED_AFTER_MINIMAL_FAIL',
+          errorMessage: 'Test planu fotograficznego pominięty, ponieważ minimalny test inferencji nie powiódł się.',
+          requestId: null,
+          requestFieldNames: [],
+          responseCompletedReceived: false,
+          inferenceMs: 0,
+        },
+      };
+      this.lastError = minimalStage.errorMessage;
+      this.lastInferenceDiagnostic = report;
+      return report;
+    }
+
+    // Stage 2 (only after Stage 1 response.completed succeeds): structured photography plan check
+    const structuredPayload = {
+      model: modelSlug,
+      instructions: buildCloudPlannerSystemInstruction(false),
+      input: [
+        {
+          role: 'user',
+          content: buildCloudPlannerUserPrompt({
+            command: 'Lekko rozjaśnij cienie zdjęcia testowego',
+            appContext: createDiagnosticAppContext(),
+            imageAttached: false,
+          }),
+        },
+      ],
+      store: false,
+      stream: true,
+    };
+    const structuredFieldNames = Object.keys(structuredPayload);
+    let structuredStage: SiwcInferenceStageDiagnostic;
+    const stage2Start = Date.now();
+
+    try {
+      const res2 = await this.executeResponsesStream({
+        payload: structuredPayload,
+        tokens,
+        signal: opts?.signal,
+      });
+      const parsedPlan = parseStrictInterpretJson(res2.rawText);
+      if (!parsedPlan.ok) {
+        structuredStage = {
+          executed: true,
+          ok: false,
+          selectedModel: modelSlug,
+          httpStatus: res2.httpStatus,
+          errorCategory: 'json_parse',
+          errorCode: 'INVALID_MODEL_JSON',
+          errorMessage: parsedPlan.reason,
+          requestId: res2.requestId,
+          requestFieldNames: structuredFieldNames,
+          responseCompletedReceived: res2.responseCompletedReceived,
+          inferenceMs: res2.inferenceMs,
+          outputPreview: null,
+        };
+      } else {
+        structuredStage = {
+          executed: true,
+          ok: true,
+          selectedModel: modelSlug,
+          httpStatus: res2.httpStatus,
+          errorCategory: 'none',
+          errorCode: null,
+          errorMessage: null,
+          requestId: res2.requestId,
+          requestFieldNames: structuredFieldNames,
+          responseCompletedReceived: res2.responseCompletedReceived,
+          inferenceMs: res2.inferenceMs,
+          outputPreview: `actions=${parsedPlan.output.proposed_actions.length}`,
+        };
+      }
+    } catch (err) {
+      const siwcErr =
+        err instanceof SiwcClientError
+          ? err
+          : new SiwcClientError(502, 'CHATGPT_RESPONSES_FAILED', String(err), {
+              errorCategory: 'network_stream',
+            });
+      structuredStage = {
+        executed: true,
+        ok: false,
+        selectedModel: modelSlug,
+        httpStatus: siwcErr.httpStatus,
+        errorCategory: siwcErr.errorCategory ?? 'network_stream',
+        errorCode: siwcErr.upstreamErrorCode || siwcErr.code,
+        errorMessage: siwcErr.message,
+        requestId: siwcErr.requestId ?? null,
+        requestFieldNames: structuredFieldNames,
+        responseCompletedReceived: false,
+        inferenceMs: Date.now() - stage2Start,
+        outputPreview: null,
+      };
+    }
+
+    const overallOk = minimalStage.ok && structuredStage.ok;
+    const report: SiwcInferenceDiagnosticReport = {
+      timestamp,
+      operation: 'connection-test',
+      ok: overallOk,
+      selectedModel: modelSlug,
+      httpStatus: structuredStage.httpStatus ?? minimalStage.httpStatus,
+      errorCategory: structuredStage.ok ? 'none' : structuredStage.errorCategory,
+      errorCode: structuredStage.ok ? null : structuredStage.errorCode,
+      errorMessage: structuredStage.ok ? null : structuredStage.errorMessage,
+      requestId: structuredStage.requestId ?? minimalStage.requestId,
+      requestFieldNames: structuredFieldNames,
+      responseCompletedReceived:
+        minimalStage.responseCompletedReceived && structuredStage.responseCompletedReceived,
+      inferenceMs: minimalStage.inferenceMs + structuredStage.inferenceMs,
+      catalogStatus: this.modelsCatalogStatus,
+      catalogStructure: this.catalogStructure,
+      availableModels: this.buildAvailableCatalogListForReport(),
+      minimalInferenceStage: minimalStage,
+      structuredPlanStage: structuredStage,
+    };
+    this.lastError = overallOk ? null : structuredStage.errorMessage;
+    this.lastInferenceDiagnostic = report;
+    return report;
   }
 
   async generatePlan(params: {
@@ -1368,16 +2207,21 @@ export class SiwcAuthClient {
     inferenceMs: number;
     planValidationMs: number;
   }> {
-    let tokens = await this.refreshAccessTokenIfNeeded(false);
+    const tokens = await this.refreshAccessTokenIfNeeded(false);
     if (!this.hasValidTokenScope(tokens.scopes)) {
       throw new SiwcClientError(
         403,
         'SIWC_MISSING_REQUIRED_SCOPE',
-        `Token sesji ChatGPT nie zawiera wymaganego zakresu "${CHATGPT_SIWC_REQUIRED_SCOPE}". Wyloguj się i zaloguj ponownie lub przełącz ręcznie na innego dostawcę.`
+        `Token sesji ChatGPT nie zawiera wymaganego zakresu "${CHATGPT_SIWC_REQUIRED_SCOPE}". Wyloguj się i zaloguj ponownie lub przełącz ręcznie na innego dostawcę.`,
+        { errorCategory: 'auth' }
       );
     }
 
-    const modelId = (params.modelId || this.selectedModelId || CHATGPT_DEFAULT_MODEL_ID).trim();
+    if (this.modelsCatalogStatus === 'unfetched') {
+      await this.fetchModels().catch(() => {});
+    }
+    const modelId = this.resolveValidatedModelForInference(params.modelId);
+
     const imageAttached = Boolean(params.includeImagePreview && params.previewDataUrl);
     const systemInstruction = buildCloudPlannerSystemInstruction(imageAttached);
     const userPrompt = buildCloudPlannerUserPrompt({
@@ -1386,127 +2230,125 @@ export class SiwcAuthClient {
       imageAttached,
     });
 
-    const userContent: Array<Record<string, unknown>> = [
-      { type: 'input_text', text: userPrompt },
-    ];
-    if (imageAttached && params.previewDataUrl) {
-      userContent.push({
-        type: 'input_image',
-        image_url: params.previewDataUrl,
-      });
-    }
+    const inputItemContent: string | Array<Record<string, unknown>> =
+      imageAttached && params.previewDataUrl
+        ? [
+            { type: 'input_text', text: userPrompt },
+            { type: 'input_image', image_url: params.previewDataUrl },
+          ]
+        : userPrompt;
 
-    // Official SIWC Responses API payload: store=false, stream=true, omit unsupported temperature/max_output_tokens
-    const payload = {
+    // Official SIWC Responses API payload:
+    // store=false, stream=true, input as array, instructions instead of system role,
+    // no unsupported fields (no temperature, max_output_tokens, metadata, user, prompt, text.format)
+    const payload: Record<string, unknown> = {
       model: modelId,
-      store: false,
-      stream: true,
       instructions: systemInstruction,
       input: [
         {
           role: 'user',
-          content: userContent,
+          content: inputItemContent,
         },
       ],
-      text: {
-        format: {
-          type: 'json_object',
-        },
-      },
+      store: false,
+      stream: true,
     };
+    const requestFieldNames = Object.keys(payload);
 
-    const callResponses = async (accessToken: string) =>
-      this.fetchImpl(this.responsesEndpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream, application/json',
-        },
-        body: JSON.stringify(payload),
+    let streamRes: {
+      rawText: string;
+      inferenceMs: number;
+      httpStatus: number;
+      requestId: string | null;
+      responseCompletedReceived: boolean;
+    };
+    try {
+      streamRes = await this.executeResponsesStream({
+        payload,
+        tokens,
         signal: params.signal,
       });
-
-    const inferStart = Date.now();
-    let resp = await callResponses(tokens.accessToken);
-    if (resp.status === 401 && tokens.refreshToken) {
-      tokens = await this.refreshAccessTokenIfNeeded(true);
-      resp = await callResponses(tokens.accessToken);
+    } catch (err) {
+      const siwcErr =
+        err instanceof SiwcClientError
+          ? err
+          : new SiwcClientError(502, 'CHATGPT_RESPONSES_FAILED', String(err), {
+              errorCategory: 'network_stream',
+            });
+      this.lastInferenceDiagnostic = {
+        timestamp: new Date().toISOString(),
+        operation: 'creative-plan',
+        ok: false,
+        selectedModel: modelId,
+        httpStatus: siwcErr.httpStatus,
+        errorCategory: siwcErr.errorCategory ?? 'network_stream',
+        errorCode: siwcErr.upstreamErrorCode || siwcErr.code,
+        errorMessage: siwcErr.message,
+        requestId: siwcErr.requestId ?? null,
+        requestFieldNames,
+        responseCompletedReceived: false,
+        inferenceMs: 0,
+        catalogStatus: this.modelsCatalogStatus,
+        catalogStructure: this.catalogStructure,
+        availableModels: this.buildAvailableCatalogListForReport(),
+      };
+      this.lastError = siwcErr.message;
+      throw siwcErr;
     }
-
-    if (resp.status === 429 || resp.status === 402 || resp.status === 403) {
-      const errBody = await resp.text().catch(() => '');
-      const retryHeader = resp.headers.get('retry-after');
-      const retrySec = retryHeader && /^\d+$/.test(retryHeader) ? Number(retryHeader) : null;
-      const isQuota =
-        resp.status === 429 ||
-        resp.status === 402 ||
-        /quota|usage_limit|insufficient|rate_limit|billing/i.test(errBody);
-
-      if (isQuota) {
-        this.quotaState = {
-          exposed: true,
-          exhausted: true,
-          remainingRequests: 0,
-          resetAt: retrySec ? new Date(Date.now() + retrySec * 1000).toISOString() : null,
-          retryAfterSeconds: retrySec,
-          note: 'Wyczerpano limit planu ChatGPT — Lumina nie wykonuje automatycznego przejścia na płatne API.',
-        };
-        throw new SiwcClientError(
-          429,
-          'CHATGPT_QUOTA_EXHAUSTED',
-          'Wyczerpano limit użycia w planie ChatGPT. Brak automatycznego przejścia na płatne API lub inne modele — możesz ręcznie przełączyć dostawcę na Gemini lub lokalny Andy AI Engine (Qwen).',
-          { retryAfterSeconds: retrySec, quotaExhausted: true }
-        );
-      }
-    }
-
-    if (!resp.ok) {
-      const errText = await resp.text().catch(() => '');
-      throw new SiwcClientError(
-        resp.status === 401 ? 401 : 502,
-        'CHATGPT_RESPONSES_FAILED',
-        `Błąd inferencji ChatGPT (HTTP ${resp.status}): ${redactSiwcSecrets(errText.slice(0, 240), [tokens.accessToken, tokens.refreshToken, tokens.idToken])}`
-      );
-    }
-
-    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
-    let rawOutputText = '';
-
-    if (contentType.includes('text/event-stream') && resp.body) {
-      rawOutputText = await this.consumeSseResponsesStream(resp.body, params.signal);
-    } else {
-      const rawBodyText = await resp.text();
-      if (rawBodyText.trimStart().startsWith('event:') || rawBodyText.includes('\ndata:')) {
-        rawOutputText = this.parseSseTextBuffer(rawBodyText);
-      } else {
-        rawOutputText = this.extractOutputTextFromResponseObject(JSON.parse(rawBodyText));
-      }
-    }
-
-    const inferenceMs = Date.now() - inferStart;
-    this.quotaState = {
-      ...this.quotaState,
-      exhausted: false,
-      retryAfterSeconds: null,
-      resetAt: null,
-    };
 
     const valStart = Date.now();
-    const parsed = parseStrictInterpretJson(rawOutputText);
+    const parsed = parseStrictInterpretJson(streamRes.rawText);
     const planValidationMs = Date.now() - valStart;
 
     if (!parsed.ok) {
+      this.lastInferenceDiagnostic = {
+        timestamp: new Date().toISOString(),
+        operation: 'creative-plan',
+        ok: false,
+        selectedModel: modelId,
+        httpStatus: streamRes.httpStatus,
+        errorCategory: 'json_parse',
+        errorCode: 'INVALID_MODEL_JSON',
+        errorMessage: parsed.reason,
+        requestId: streamRes.requestId,
+        requestFieldNames,
+        responseCompletedReceived: streamRes.responseCompletedReceived,
+        inferenceMs: streamRes.inferenceMs,
+        catalogStatus: this.modelsCatalogStatus,
+        catalogStructure: this.catalogStructure,
+        availableModels: this.buildAvailableCatalogListForReport(),
+      };
       throw new SiwcClientError(422, 'INVALID_MODEL_JSON', parsed.reason, {
         zodErrors: parsed.zodErrors,
+        errorCategory: 'json_parse',
+        requestId: streamRes.requestId,
       });
     }
+
+    this.lastInferenceDiagnostic = {
+      timestamp: new Date().toISOString(),
+      operation: 'creative-plan',
+      ok: true,
+      selectedModel: modelId,
+      httpStatus: streamRes.httpStatus,
+      errorCategory: 'none',
+      errorCode: null,
+      errorMessage: null,
+      requestId: streamRes.requestId,
+      requestFieldNames,
+      responseCompletedReceived: streamRes.responseCompletedReceived,
+      inferenceMs: streamRes.inferenceMs,
+      catalogStatus: this.modelsCatalogStatus,
+      catalogStructure: this.catalogStructure,
+      availableModels: this.buildAvailableCatalogListForReport(),
+    };
+    this.lastError = null;
 
     return {
       output: parsed.output,
       modelId,
       imageAttached,
-      inferenceMs,
+      inferenceMs: streamRes.inferenceMs,
       planValidationMs,
     };
   }
@@ -1533,41 +2375,160 @@ export class SiwcAuthClient {
     return chunks.join('');
   }
 
-  private parseSseTextBuffer(rawSse: string): string {
-    let deltaText = '';
-    let completedText = '';
+  private handleSseEvent(
+    evt: Record<string, unknown>,
+    tokens: DecryptedSiwcTokens,
+    state: {
+      deltaText: string;
+      completedText: string;
+      responseCompletedReceived: boolean;
+      responseId: string | null;
+    }
+  ): void {
+    const evtType = typeof evt.type === 'string' ? evt.type : '';
+    if (evtType === 'response.output_text.delta' && typeof evt.delta === 'string') {
+      state.deltaText += evt.delta;
+      return;
+    }
+    if (evtType === 'response.output_text.done' && typeof evt.text === 'string') {
+      state.completedText = evt.text;
+      return;
+    }
+    if (evtType === 'response.completed') {
+      state.responseCompletedReceived = true;
+      if (evt.response && typeof evt.response === 'object') {
+        const respObj = evt.response as Record<string, unknown>;
+        if (typeof respObj.id === 'string') state.responseId = respObj.id;
+        const full = this.extractOutputTextFromResponseObject(respObj);
+        if (full) state.completedText = full;
+      }
+      return;
+    }
+    if (evtType === 'response.failed') {
+      const respObj =
+        evt.response && typeof evt.response === 'object'
+          ? (evt.response as Record<string, unknown>)
+          : {};
+      if (typeof respObj.id === 'string') state.responseId = respObj.id;
+      const errObj =
+        respObj.error && typeof respObj.error === 'object'
+          ? (respObj.error as Record<string, unknown>)
+          : {};
+      const errCode = typeof errObj.code === 'string' ? errObj.code : 'response_failed';
+      const errMsg =
+        typeof errObj.message === 'string'
+          ? errObj.message
+          : `Strumień ChatGPT zakończył się błędem (${errCode}).`;
+      const errParam = typeof errObj.param === 'string' ? errObj.param : null;
+      throw this.classifyUpstreamResponseError({
+        httpStatus:
+          errCode === 'subscription_sharing_usage_limit_exceeded'
+            ? 429
+            : errCode === 'model_not_found'
+              ? 400
+              : 502,
+        errBodyText: errMsg,
+        upstreamCode: errCode,
+        upstreamParam: errParam,
+        upstreamMessage: errMsg,
+        requestId: state.responseId,
+        retryAfterSeconds: null,
+        tokens,
+      });
+    }
+    if (evtType === 'response.incomplete') {
+      throw new SiwcClientError(
+        502,
+        'CHATGPT_RESPONSE_INCOMPLETE',
+        'Odpowiedź ChatGPT została przerwana przed ukończeniem (response.incomplete).',
+        {
+          errorCategory: 'network_stream',
+          requestId: state.responseId,
+          upstreamErrorCode: 'response_incomplete',
+        }
+      );
+    }
+    if (evtType === 'error') {
+      const errObj =
+        evt.error && typeof evt.error === 'object'
+          ? (evt.error as Record<string, unknown>)
+          : evt;
+      const errCode = typeof errObj.code === 'string' ? errObj.code : 'stream_error';
+      const errMsg =
+        typeof errObj.message === 'string'
+          ? errObj.message
+          : 'Błąd strumienia odpowiedzi OpenAI.';
+      const errParam = typeof errObj.param === 'string' ? errObj.param : null;
+      throw this.classifyUpstreamResponseError({
+        httpStatus:
+          errCode === 'subscription_sharing_usage_limit_exceeded'
+            ? 429
+            : errCode === 'model_not_found'
+              ? 400
+              : 502,
+        errBodyText: errMsg,
+        upstreamCode: errCode,
+        upstreamParam: errParam,
+        upstreamMessage: errMsg,
+        requestId: state.responseId,
+        retryAfterSeconds: null,
+        tokens,
+      });
+    }
+  }
+
+  private parseSseTextBuffer(
+    rawSse: string,
+    tokens: DecryptedSiwcTokens
+  ): {
+    rawText: string;
+    responseCompletedReceived: boolean;
+    responseId: string | null;
+  } {
+    const state = {
+      deltaText: '',
+      completedText: '',
+      responseCompletedReceived: false,
+      responseId: null as string | null,
+    };
     const lines = rawSse.split(/\r?\n/);
     for (const line of lines) {
       if (!line.startsWith('data:')) continue;
       const dataStr = line.slice(5).trim();
       if (!dataStr || dataStr === '[DONE]') continue;
+      let evt: Record<string, unknown>;
       try {
-        const evt = JSON.parse(dataStr) as Record<string, unknown>;
-        const evtType = typeof evt.type === 'string' ? evt.type : '';
-        if (evtType === 'response.output_text.delta' && typeof evt.delta === 'string') {
-          deltaText += evt.delta;
-        } else if (evtType === 'response.output_text.done' && typeof evt.text === 'string') {
-          completedText = evt.text;
-        } else if (evtType === 'response.completed' && evt.response) {
-          const full = this.extractOutputTextFromResponseObject(evt.response);
-          if (full) completedText = full;
-        }
+        evt = JSON.parse(dataStr) as Record<string, unknown>;
       } catch {
-        // ignore partial non-JSON heartbeat lines
+        continue;
       }
+      this.handleSseEvent(evt, tokens, state);
     }
-    return completedText || deltaText;
+    return {
+      rawText: state.completedText || state.deltaText,
+      responseCompletedReceived: state.responseCompletedReceived,
+      responseId: state.responseId,
+    };
   }
 
   private async consumeSseResponsesStream(
     body: ReadableStream<Uint8Array>,
+    tokens: DecryptedSiwcTokens,
     signal?: AbortSignal
-  ): Promise<string> {
+  ): Promise<{
+    rawText: string;
+    responseCompletedReceived: boolean;
+    responseId: string | null;
+  }> {
     const reader = body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
-    let deltaText = '';
-    let completedText = '';
+    const state = {
+      deltaText: '',
+      completedText: '',
+      responseCompletedReceived: false,
+      responseId: null as string | null,
+    };
 
     const onAbort = () => {
       void reader.cancel().catch(() => {});
@@ -1577,7 +2538,9 @@ export class SiwcAuthClient {
     try {
       while (true) {
         if (signal?.aborted) {
-          throw new SiwcClientError(499, 'ABORTED', 'Anulowano żądanie do ChatGPT.');
+          throw new SiwcClientError(499, 'ABORTED', 'Anulowano żądanie do ChatGPT.', {
+            errorCategory: 'network_stream',
+          });
         }
         const { done, value } = await reader.read();
         if (done) break;
@@ -1588,33 +2551,33 @@ export class SiwcAuthClient {
           if (!line.startsWith('data:')) continue;
           const dataStr = line.slice(5).trim();
           if (!dataStr || dataStr === '[DONE]') continue;
+          let evt: Record<string, unknown>;
           try {
-            const evt = JSON.parse(dataStr) as Record<string, unknown>;
-            const evtType = typeof evt.type === 'string' ? evt.type : '';
-            if (evtType === 'response.output_text.delta' && typeof evt.delta === 'string') {
-              deltaText += evt.delta;
-            } else if (evtType === 'response.output_text.done' && typeof evt.text === 'string') {
-              completedText = evt.text;
-            } else if (evtType === 'response.completed' && evt.response) {
-              const full = this.extractOutputTextFromResponseObject(evt.response);
-              if (full) completedText = full;
-            } else if (evtType === 'error' && evt.error && typeof evt.error === 'object') {
-              const errMsg =
-                typeof (evt.error as { message?: unknown }).message === 'string'
-                  ? (evt.error as { message: string }).message
-                  : 'Błąd strumienia odpowiedzi OpenAI.';
-              throw new SiwcClientError(502, 'CHATGPT_STREAM_ERROR', errMsg);
-            }
-          } catch (e) {
-            if (e instanceof SiwcClientError) throw e;
+            evt = JSON.parse(dataStr) as Record<string, unknown>;
+          } catch {
+            continue;
           }
+          this.handleSseEvent(evt, tokens, state);
         }
       }
       if (buffer.trim()) {
-        const tail = this.parseSseTextBuffer(buffer);
-        if (tail) completedText = completedText || tail;
+        for (const line of buffer.split(/\r?\n/)) {
+          if (!line.startsWith('data:')) continue;
+          const dataStr = line.slice(5).trim();
+          if (!dataStr || dataStr === '[DONE]') continue;
+          try {
+            const evt = JSON.parse(dataStr) as Record<string, unknown>;
+            this.handleSseEvent(evt, tokens, state);
+          } catch {
+            // ignore trailing non-JSON line
+          }
+        }
       }
-      return completedText || deltaText;
+      return {
+        rawText: state.completedText || state.deltaText,
+        responseCompletedReceived: state.responseCompletedReceived,
+        responseId: state.responseId,
+      };
     } finally {
       signal?.removeEventListener('abort', onAbort);
     }

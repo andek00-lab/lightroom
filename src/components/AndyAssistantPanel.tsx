@@ -102,6 +102,7 @@ export interface AndyAssistantPanelProps {
   onStartChatGPTLogin?: () => Promise<void>;
   onPollChatGPTAuth?: () => Promise<void>;
   onRefreshChatGPTModels?: () => Promise<void>;
+  onRunChatGPTDiagnosticTest?: () => Promise<void>;
   onLogoutChatGPT?: () => Promise<void>;
   onAcknowledgeChatGPTPolicy?: (acknowledged: boolean) => Promise<void>;
   onToggleWantCloudImagePreview?: (want: boolean) => void;
@@ -252,6 +253,21 @@ function getPhaseBadge(
         cls: 'bg-[#451A03]/75 border-[#D97706] text-[#FCD34D]',
       };
     }
+    if (cg.modelsCatalogStatus !== 'ok' || cg.models.length === 0) {
+      return {
+        label:
+          cg.modelsCatalogStatus === 'unfetched'
+            ? 'Pobierz katalog modeli'
+            : 'Katalog modeli niegotowy',
+        cls: 'bg-[#451A03]/70 border-[#92400E] text-[#FDE68A]',
+      };
+    }
+    if (!cg.selectedModelId || !cg.models.some((m) => m.id === cg.selectedModelId)) {
+      return {
+        label: 'Wybierz model ChatGPT',
+        cls: 'bg-[#451A03]/70 border-[#B45309] text-[#FCD34D]',
+      };
+    }
     return {
       label: 'ChatGPT: Gotowy (SIWC)',
       cls: 'bg-[#052E16]/70 border-[#166534] text-[#4ADE80]',
@@ -372,6 +388,7 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
   onStartChatGPTLogin,
   onPollChatGPTAuth,
   onRefreshChatGPTModels,
+  onRunChatGPTDiagnosticTest,
   onLogoutChatGPT,
   onAcknowledgeChatGPTPolicy,
   onToggleWantCloudImagePreview,
@@ -394,6 +411,7 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagBusy, setDiagBusy] = useState(false);
   const [copiedDiag, setCopiedDiag] = useState(false);
+  const [copiedChatGptDiag, setCopiedChatGptDiag] = useState(false);
   const [urlInput, setUrlInput] = useState(status?.engineUrl || ANDY_DEFAULT_ENGINE_URL);
   const [tokenInput, setTokenInput] = useState('');
   const [modelInput, setModelInput] = useState(status?.modelId || ANDY_DEFAULT_MODEL_ID);
@@ -681,20 +699,66 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
             </div>
           ) : (
             <div className="space-y-2">
+              {cgStatus.migratedInvalidModelId && (
+                <div className="p-2 rounded bg-[#2A1809] border border-[#B45309] text-[10px] text-[#FDE68A] space-y-1.5">
+                  <div className="font-semibold flex items-center gap-1">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#FBBF24]" />
+                    <span>
+                      Zapisany model „{cgStatus.migratedInvalidModelId}” nie występuje w katalogu Twojego konta i został unieważniony.
+                    </span>
+                  </div>
+                  {cgStatus.models.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {cgStatus.models.slice(0, 6).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          disabled={providerBusy || isInferring}
+                          onClick={() => void onSelectProvider?.('chatgpt', m.id)}
+                          className="px-2 py-0.5 rounded bg-[#182235] hover:bg-[#22304A] border border-[#2D3F5E] text-[9.5px] font-mono-num text-[#93C5FD] cursor-pointer"
+                        >
+                          Wybierz: {m.displayName || m.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(cgStatus.modelsCatalogStatus === 'empty' ||
+                cgStatus.modelsCatalogStatus === 'invalid' ||
+                cgStatus.modelsCatalogStatus === 'error') && (
+                <div className="p-2 rounded bg-[#2B1418] border border-[#7F1D1D] text-[10px] text-[#FECACA] leading-snug">
+                  {cgStatus.modelsCatalogError ||
+                    'Katalog modeli ChatGPT (/v1/models) jest pusty lub niezgodny z kontraktem SIWC — inferencja zablokowana.'}
+                </div>
+              )}
+
               <div>
                 <label className="block text-[10px] text-[#9A9AA6] mb-1">
-                  Model ChatGPT (wykryty przez /v1/models)
+                  Model ChatGPT (katalog konta /v1/models · visibility=&quot;list&quot;)
                 </label>
                 <div className="flex items-center gap-1.5">
                   <select
-                    value={cgStatus.selectedModelId}
-                    disabled={providerBusy || isInferring}
-                    onChange={(e) => void onSelectProvider?.('chatgpt', e.target.value)}
-                    className="flex-1 px-2 py-1.5 rounded bg-[#0E0E12] border border-[#2C2C36] text-[11px] font-mono-num text-white focus:outline-none focus:border-[#3B82F6]"
+                    value={cgStatus.selectedModelId ?? ''}
+                    disabled={providerBusy || isInferring || cgStatus.models.length === 0}
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        void onSelectProvider?.('chatgpt', e.target.value);
+                      }
+                    }}
+                    className="flex-1 px-2 py-1.5 rounded bg-[#0E0E12] border border-[#2C2C36] text-[11px] font-mono-num text-white focus:outline-none focus:border-[#3B82F6] disabled:opacity-50"
                   >
+                    <option value="" disabled>
+                      {cgStatus.models.length === 0
+                        ? '— Brak dostępnych modeli w /v1/models —'
+                        : '— Wybierz model z katalogu konta —'}
+                    </option>
                     {cgStatus.models.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.label}
+                        {m.displayName && m.displayName !== m.id
+                          ? `${m.displayName} (${m.id})`
+                          : m.label}
                       </option>
                     ))}
                   </select>
@@ -702,13 +766,34 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
                     type="button"
                     disabled={providerBusy || isInferring}
                     onClick={() => void onRefreshChatGPTModels?.()}
-                    title="Odśwież listę modeli z OpenAI /v1/models"
+                    title="Odśwież katalog modeli z OpenAI /v1/models"
                     className="p-1.5 rounded bg-[#18181F] hover:bg-[#22222C] border border-[#2C2C38] text-[#A1A1AA] hover:text-white cursor-pointer"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
+
+              {onRunChatGPTDiagnosticTest && (
+                <button
+                  type="button"
+                  disabled={
+                    providerBusy ||
+                    isInferring ||
+                    !cgStatus.oidcVerified ||
+                    !cgStatus.hasRequiredTokenScope
+                  }
+                  onClick={() => void onRunChatGPTDiagnosticTest()}
+                  className="w-full py-1.5 px-2.5 rounded bg-[#182235] hover:bg-[#21304A] disabled:opacity-45 border border-[#2D456E] text-[10.5px] font-medium text-[#93C5FD] flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  {providerBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5" />
+                  )}
+                  <span>Test połączenia i inferencji ChatGPT</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -718,6 +803,139 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>Wyloguj z ChatGPT</span>
+              </button>
+            </div>
+          )}
+
+          {/* Safe ChatGPT SIWC Model Discovery & Inference Diagnostic Report */}
+          {(cgStatus?.lastInferenceDiagnostic || cgStatus?.catalogStructure) && (
+            <div className="p-2.5 rounded bg-[#0D1017] border border-[#242B3A] space-y-1.5 text-[9.5px] text-[#CBD5E1]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[#7DD3FC]">
+                  Bezpieczny raport diagnostyczny ChatGPT (SIWC)
+                </span>
+                {cgStatus.lastInferenceDiagnostic && (
+                  <span
+                    className={`font-mono-num px-1.5 py-0.5 rounded border ${
+                      cgStatus.lastInferenceDiagnostic.ok
+                        ? 'bg-[#052E16]/60 border-[#166534] text-[#4ADE80]'
+                        : 'bg-[#450A0A]/60 border-[#7F1D1D] text-[#FCA5A5]'
+                    }`}
+                  >
+                    {cgStatus.lastInferenceDiagnostic.ok
+                      ? `OK (${cgStatus.lastInferenceDiagnostic.inferenceMs} ms)`
+                      : `${cgStatus.lastInferenceDiagnostic.errorCategory}: ${cgStatus.lastInferenceDiagnostic.errorCode ?? 'FAIL'}`}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono-num text-[9px] text-[#94A3B8]">
+                <span>Katalog /v1/models:</span>
+                <span className="text-right text-[#E2E8F0]">
+                  {cgStatus.modelsCatalogStatus} ({cgStatus.models.length} list /{' '}
+                  {cgStatus.catalogStructure?.totalEntries ?? 0} total)
+                </span>
+                <span>Wybrany model:</span>
+                <span className="text-right text-[#E2E8F0] truncate">
+                  {cgStatus.lastInferenceDiagnostic?.selectedModel ??
+                    cgStatus.selectedModelId ??
+                    'brak'}
+                </span>
+                {cgStatus.lastInferenceDiagnostic && (
+                  <>
+                    <span>HTTP / request_id:</span>
+                    <span className="text-right text-[#E2E8F0] truncate">
+                      {cgStatus.lastInferenceDiagnostic.httpStatus ?? '—'} /{' '}
+                      {cgStatus.lastInferenceDiagnostic.requestId ?? '—'}
+                    </span>
+                    <span>Pola żądania:</span>
+                    <span className="text-right text-[#E2E8F0] truncate">
+                      {cgStatus.lastInferenceDiagnostic.requestFieldNames.join(', ') || '—'}
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {cgStatus.lastInferenceDiagnostic?.minimalInferenceStage && (
+                <div className="text-[9px] text-[#94A3B8] space-y-0.5 border-t border-[#1E2432] pt-1">
+                  <div>
+                    1) Test minimalny (LUMINA_OK):{' '}
+                    <span
+                      className={
+                        cgStatus.lastInferenceDiagnostic.minimalInferenceStage.ok
+                          ? 'text-[#4ADE80]'
+                          : 'text-[#FCA5A5]'
+                      }
+                    >
+                      {cgStatus.lastInferenceDiagnostic.minimalInferenceStage.ok
+                        ? `PASS (completed, ${cgStatus.lastInferenceDiagnostic.minimalInferenceStage.inferenceMs} ms)`
+                        : `FAIL (${cgStatus.lastInferenceDiagnostic.minimalInferenceStage.errorCategory}/${cgStatus.lastInferenceDiagnostic.minimalInferenceStage.errorCode ?? 'err'})`}
+                    </span>
+                  </div>
+                  {cgStatus.lastInferenceDiagnostic.structuredPlanStage && (
+                    <div>
+                      2) Plan fotograficzny JSON:{' '}
+                      <span
+                        className={
+                          cgStatus.lastInferenceDiagnostic.structuredPlanStage.ok
+                            ? 'text-[#4ADE80]'
+                            : cgStatus.lastInferenceDiagnostic.structuredPlanStage.executed
+                              ? 'text-[#FCA5A5]'
+                              : 'text-[#A1A1AA]'
+                        }
+                      >
+                        {cgStatus.lastInferenceDiagnostic.structuredPlanStage.ok
+                          ? `PASS (${cgStatus.lastInferenceDiagnostic.structuredPlanStage.inferenceMs} ms)`
+                          : cgStatus.lastInferenceDiagnostic.structuredPlanStage.executed
+                            ? `FAIL (${cgStatus.lastInferenceDiagnostic.structuredPlanStage.errorCategory}/${cgStatus.lastInferenceDiagnostic.structuredPlanStage.errorCode ?? 'err'})`
+                            : 'POMINIĘTY'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={async () => {
+                  const safeReport = {
+                    generatedAt: new Date().toISOString(),
+                    catalogStatus: cgStatus?.modelsCatalogStatus ?? 'unfetched',
+                    catalogError: cgStatus?.modelsCatalogError ?? null,
+                    catalogStructure: cgStatus?.catalogStructure ?? null,
+                    availableModels: (cgStatus?.models ?? []).map((m) => ({
+                      slug: m.id,
+                      display_name: m.displayName || m.label,
+                      visibility: m.visibility || 'list',
+                    })),
+                    selectedModel:
+                      cgStatus?.lastInferenceDiagnostic?.selectedModel ??
+                      cgStatus?.selectedModelId ??
+                      null,
+                    migratedInvalidModelId: cgStatus?.migratedInvalidModelId ?? null,
+                    inferenceDiagnostic: cgStatus?.lastInferenceDiagnostic ?? null,
+                  };
+                  try {
+                    await navigator.clipboard.writeText(JSON.stringify(safeReport, null, 2));
+                    setCopiedChatGptDiag(true);
+                    window.setTimeout(() => setCopiedChatGptDiag(false), 2500);
+                  } catch {
+                    setCopiedChatGptDiag(false);
+                  }
+                }}
+                className="w-full py-1 px-2 rounded bg-[#151C2B] hover:bg-[#1D273B] border border-[#2A3954] text-[9.5px] font-medium text-[#93C5FD] flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {copiedChatGptDiag ? (
+                  <>
+                    <Check className="w-3 h-3 text-[#4ADE80]" />
+                    <span className="text-[#4ADE80]">Skopiowano bezpieczny raport ChatGPT</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3" />
+                    <span>Kopiuj bezpieczny raport diagnostyczny ChatGPT</span>
+                  </>
+                )}
               </button>
             </div>
           )}

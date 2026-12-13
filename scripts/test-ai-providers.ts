@@ -17,6 +17,7 @@ import { attachAIProviderRoutes } from '../server/aiProviderRoutes';
 import { GeminiPlannerClient } from '../server/geminiPlannerClient';
 import { SiwcAuthClient } from '../server/siwcAuthClient';
 import {
+  AIProvidersStatusResponse,
   CHATGPT_SIWC_REQUIRED_SCOPE,
   parseStrictInterpretJson,
 } from '../src/shared/aiProviderContract';
@@ -61,8 +62,15 @@ interface MockOpenAiState {
   allAuthClientIds: string[];
   lastTokenRequest: URLSearchParams | null;
   lastResponsesPayload: Record<string, unknown> | null;
+  allResponsesPayloads: Array<Record<string, unknown>>;
+  responsesRequestCount: number;
   issuedScope: string;
   force429OnResponses: boolean;
+  forceModelNotFound: boolean;
+  forceResponsesParamsError: boolean;
+  omitResponseCompleted: boolean;
+  forceResponseIncomplete: boolean;
+  forceInvalidJsonInPlan: boolean;
   hangResponsesMs: number;
   refreshCount: number;
   revocationCount: number;
@@ -72,6 +80,8 @@ interface MockOpenAiState {
   forceTokenInvalidGrant: boolean;
   omitIdToken: boolean;
   idTokenOverrides: MockIdTokenOverrides | null;
+  modelsStatusOverride: number | null;
+  modelsResponseOverride: unknown | undefined;
 }
 
 function createMockRsaJwks() {
@@ -235,26 +245,59 @@ async function startMockOpenAiServer(state: MockOpenAiState) {
     }
 
     if (req.method === 'GET' && reqUrl.pathname === '/v1/models') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          object: 'list',
-          data: [
-            { id: 'gpt-5.4-mini', object: 'model' },
-            { id: 'gpt-5.4', object: 'model' },
-            { id: 'whisper-1', object: 'model' },
-          ],
-        })
-      );
+      if (state.modelsStatusOverride !== null) {
+        res.writeHead(state.modelsStatusOverride, {
+          'Content-Type': 'application/json',
+          'x-request-id': 'req_mock_models_err',
+        });
+        res.end(JSON.stringify(state.modelsResponseOverride ?? { error: { message: 'Models error' } }));
+        return;
+      }
+
+      const body =
+        state.modelsResponseOverride !== undefined
+          ? state.modelsResponseOverride
+          : {
+              // Official SIWC /v1/models format: models[] with slug, display_name, visibility
+              // Intentionally non-alphabetical & non-gpt slug to prove server order preservation and no prefix filtering
+              models: [
+                {
+                  slug: 'codex-mini-latest',
+                  display_name: 'Codex Mini',
+                  visibility: 'list',
+                  supported_reasoning_levels: [],
+                },
+                {
+                  slug: 'hidden-internal-checkpoint',
+                  display_name: 'Hidden Internal',
+                  visibility: 'hide',
+                },
+                {
+                  slug: 'alpha-model',
+                  display_name: 'Alpha Studio Model',
+                  visibility: 'list',
+                },
+              ],
+            };
+
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'x-request-id': 'req_mock_models_ok',
+      });
+      res.end(JSON.stringify(body));
       return;
     }
 
     if (req.method === 'POST' && reqUrl.pathname === '/v1/responses') {
+      state.responsesRequestCount += 1;
+      const reqId = `req_mock_resp_${state.responsesRequestCount}`;
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(c as Buffer);
-      state.lastResponsesPayload = JSON.parse(
+      const parsedPayload = JSON.parse(
         Buffer.concat(chunks).toString('utf8')
       ) as Record<string, unknown>;
+      state.lastResponsesPayload = parsedPayload;
+      state.allResponsesPayloads.push(parsedPayload);
 
       if (state.hangResponsesMs > 0) {
         await new Promise<void>((resolve) => {
@@ -271,17 +314,63 @@ async function startMockOpenAiServer(state: MockOpenAiState) {
         res.writeHead(429, {
           'Content-Type': 'application/json',
           'Retry-After': '45',
+          'x-request-id': reqId,
         });
         res.end(
           JSON.stringify({
             error: {
               message: 'ChatGPT subscription usage limit reached',
               type: 'insufficient_quota',
+              code: 'subscription_sharing_usage_limit_exceeded',
             },
           })
         );
         return;
       }
+
+      if (state.forceModelNotFound) {
+        res.writeHead(400, {
+          'Content-Type': 'application/json',
+          'x-request-id': reqId,
+        });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: 'The model is not supported when using Codex with a ChatGPT account.',
+              type: 'invalid_request_error',
+              code: 'model_not_found',
+              param: 'model',
+            },
+          })
+        );
+        return;
+      }
+
+      if (state.forceResponsesParamsError) {
+        res.writeHead(400, {
+          'Content-Type': 'application/json',
+          'x-request-id': reqId,
+        });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: 'Unsupported parameter temperature',
+              type: 'invalid_request_error',
+              code: 'subscription_sharing_unsupported_capability',
+              param: 'temperature',
+            },
+          })
+        );
+        return;
+      }
+
+      const inputArr = Array.isArray(parsedPayload.input) ? parsedPayload.input : [];
+      const firstItem =
+        inputArr.length > 0 && inputArr[0] && typeof inputArr[0] === 'object'
+          ? (inputArr[0] as Record<string, unknown>)
+          : null;
+      const isMinimalTest =
+        inputArr.length === 1 && firstItem?.content === 'Odpowiedz dokładnie: LUMINA_OK';
 
       const validModelJson = JSON.stringify({
         intent: 'Dopasowanie oświetlenia postaci do niebieskiego tła',
@@ -303,29 +392,56 @@ async function startMockOpenAiServer(state: MockOpenAiState) {
         executed: false,
       });
 
+      const responseText = isMinimalTest
+        ? 'LUMINA_OK'
+        : state.forceInvalidJsonInPlan
+          ? 'TO NIE JEST POPRAWNY JSON'
+          : validModelJson;
+
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
+        'x-request-id': reqId,
       });
-      const half = Math.floor(validModelJson.length / 2);
+
+      if (state.forceResponseIncomplete) {
+        res.write(
+          `event: response.output_text.delta\ndata: ${JSON.stringify({
+            type: 'response.output_text.delta',
+            delta: responseText.slice(0, 4),
+          })}\n\n`
+        );
+        res.write(
+          `event: response.incomplete\ndata: ${JSON.stringify({
+            type: 'response.incomplete',
+            response: { id: reqId, status: 'incomplete' },
+          })}\n\n`
+        );
+        res.end();
+        return;
+      }
+
+      const half = Math.max(1, Math.floor(responseText.length / 2));
       res.write(
         `event: response.output_text.delta\ndata: ${JSON.stringify({
           type: 'response.output_text.delta',
-          delta: validModelJson.slice(0, half),
+          delta: responseText.slice(0, half),
         })}\n\n`
       );
       res.write(
         `event: response.output_text.delta\ndata: ${JSON.stringify({
           type: 'response.output_text.delta',
-          delta: validModelJson.slice(half),
+          delta: responseText.slice(half),
         })}\n\n`
       );
-      res.write(
-        `event: response.completed\ndata: ${JSON.stringify({
-          type: 'response.completed',
-          response: { output_text: validModelJson },
-        })}\n\n`
-      );
+      if (!state.omitResponseCompleted) {
+        res.write(
+          `event: response.completed\ndata: ${JSON.stringify({
+            type: 'response.completed',
+            response: { id: reqId, status: 'completed', output_text: responseText },
+          })}\n\n`
+        );
+      }
       res.end();
       return;
     }
@@ -522,8 +638,15 @@ async function runTests() {
     allAuthClientIds: [],
     lastTokenRequest: null,
     lastResponsesPayload: null,
+    allResponsesPayloads: [],
+    responsesRequestCount: 0,
     issuedScope: `openid profile email offline_access resource.invoke ${CHATGPT_SIWC_REQUIRED_SCOPE}`,
     force429OnResponses: false,
+    forceModelNotFound: false,
+    forceResponsesParamsError: false,
+    omitResponseCompleted: false,
+    forceResponseIncomplete: false,
+    forceInvalidJsonInPlan: false,
     hangResponsesMs: 0,
     refreshCount: 0,
     revocationCount: 0,
@@ -533,6 +656,8 @@ async function runTests() {
     forceTokenInvalidGrant: false,
     omitIdToken: false,
     idTokenOverrides: null,
+    modelsStatusOverride: null,
+    modelsResponseOverride: undefined,
   };
 
   const mockOpenAi = await startMockOpenAiServer(mockOpenAiState);
@@ -632,9 +757,11 @@ async function runTests() {
     };
   };
 
+  const TOTAL_TESTS = 27;
+
   try {
     // 1. Official SIWC PKCE + nonce + callback-issued client_id + token response WITHOUT client_id + RS256 JWKS ID token
-    console.log('1/18 Test oficjalnego przepływu SIWC (callback client_id, brak client_id w /token, OIDC JWKS)...');
+    console.log(`1/${TOTAL_TESTS} Test oficjalnego przepływu SIWC (callback client_id, brak client_id w /token, OIDC JWKS)...`);
     const startRes = await apiCall<{
       ok: boolean;
       status: { chatgpt: { authState: string; clientId: string | null; extAgentHostId: string } };
@@ -644,7 +771,6 @@ async function runTests() {
     assert.equal(mockOpenAiState.lastAuthParams?.get('client_id'), 'dynamic_agent_client');
     assert.ok(Boolean(mockOpenAiState.lastAuthParams?.get('nonce')), 'Autoryzacja musi wysyłać nonce OIDC');
     assert.ok(mockOpenAiState.lastAuthParams?.get('ext_agent_host_id')?.startsWith('urn:uuid:'));
-    // Token endpoint must have received the issued client_id (NEVER dynamic_agent_client)
     assert.equal(mockOpenAiState.lastTokenRequest?.get('client_id'), 'oaiapp_mock_registered_client_001');
 
     const pollRes = await apiCall<{
@@ -659,6 +785,17 @@ async function runTests() {
           oidcIssuer: string | null;
           hasRequiredTokenScope: boolean;
           usageSettingsUrl: string;
+          selectedModelId: string | null;
+          modelsCatalogStatus: string;
+          models: Array<{
+            id: string;
+            label: string;
+            displayName?: string;
+            visibility?: string;
+            supportsImageInput: boolean | null;
+            supportsStructuredOutput: boolean | null;
+            contextWindowTokens: number | null;
+          }>;
         };
       };
     }>('/api/providers/chatgpt/auth/poll', 'GET');
@@ -670,42 +807,160 @@ async function runTests() {
     assert.equal(pollRes.json.status.chatgpt.oidcIssuer, 'https://auth.openai.com');
     assert.equal(pollRes.json.status.chatgpt.hasRequiredTokenScope, true);
     assert.equal(pollRes.json.status.chatgpt.usageSettingsUrl, 'https://chatgpt.com/settings/usage');
+    // No forced fallback model on fresh login
+    assert.equal(pollRes.json.status.chatgpt.selectedModelId, null);
 
-    // 2. No auto-switch without user consent + explicit select
-    console.log('2/18 Test braku wymuszonego przełączenia dostawcy bez zgody użytkownika...');
+    // 2. [FIX-02 #1/#2/#3] Official models[] contract: slug, display_name, visibility==="list", server order, no invented caps
+    console.log(`2/${TOTAL_TESTS} [FIX-02] Test parsowania SIWC models[], visibility==="list" i kolejności serwera...`);
+    const modelsRes = await apiCall<{
+      ok: boolean;
+      catalogStatus: string;
+      models: Array<{
+        id: string;
+        label: string;
+        displayName?: string;
+        visibility?: string;
+        supportsImageInput: boolean | null;
+        supportsStructuredOutput: boolean | null;
+        contextWindowTokens: number | null;
+      }>;
+    }>('/api/providers/chatgpt/models', 'POST', {});
+    assert.equal(modelsRes.status, 200);
+    assert.equal(modelsRes.json.catalogStatus, 'ok');
+    assert.deepEqual(
+      modelsRes.json.models.map((m) => m.id),
+      ['codex-mini-latest', 'alpha-model'],
+      'Kolejność z serwera musi być zachowana i bez filtrowania po prefiksie!'
+    );
+    assert.equal(modelsRes.json.models[0].label, 'Codex Mini');
+    assert.equal(modelsRes.json.models[0].displayName, 'Codex Mini');
+    assert.equal(modelsRes.json.models[0].visibility, 'list');
+    assert.equal(modelsRes.json.models[0].supportsImageInput, null);
+    assert.equal(modelsRes.json.models[0].supportsStructuredOutput, null);
+    assert.equal(modelsRes.json.models[0].contextWindowTokens, null);
+
+    // 3. No auto-switch without user consent; explicit selection of real model from catalog
+    console.log(`3/${TOTAL_TESTS} Test braku wymuszonego przełączenia dostawcy i jawnego wyboru modelu z katalogu...`);
     assert.equal(pollRes.json.status.activeProvider, 'andy-local');
     assert.equal(pollRes.json.status.switchSuggestionPending, true);
 
-    const selectRes = await apiCall<{ activeProvider: string; switchSuggestionPending: boolean }>(
+    // Selecting a model NOT in catalog must fail with HTTP 400
+    const badSelect = await apiCall<{ ok: false; error: { code: string } }>(
       '/api/providers/select',
       'POST',
-      { providerId: 'chatgpt' }
+      { providerId: 'chatgpt', modelId: 'gpt-5.4-mini' }
     );
+    assert.equal(badSelect.status, 400);
+    assert.equal(badSelect.json.error.code, 'SIWC_MODEL_NOT_IN_CATALOG');
+
+    const selectRes = await apiCall<{
+      activeProvider: string;
+      switchSuggestionPending: boolean;
+      chatgpt: { selectedModelId: string | null };
+    }>('/api/providers/select', 'POST', {
+      providerId: 'chatgpt',
+      modelId: 'codex-mini-latest',
+    });
     assert.equal(selectRes.status, 200);
     assert.equal(selectRes.json.activeProvider, 'chatgpt');
     assert.equal(selectRes.json.switchSuggestionPending, false);
+    assert.equal(selectRes.json.chatgpt.selectedModelId, 'codex-mini-latest');
 
-    // 3. Model discovery GET /v1/models
-    console.log('3/18 Test pobierania modeli przez GET /v1/models...');
-    const modelsRes = await apiCall<{ ok: boolean; models: Array<{ id: string }> }>(
-      '/api/providers/chatgpt/models',
-      'POST',
-      {}
+    // 4. [FIX-02 #4/#5/#6] Empty catalog, invalid catalog ({ data: [] }), and zero hardcoded fallback list
+    console.log(`4/${TOTAL_TESTS} [FIX-02] Test pustego/błędnego katalogu modeli oraz braku fallbacku na listę ręczną...`);
+    const catalogTestClient = createTestSiwcClient(path.join(tmpDir, 'siwc-catalog-edge.json'));
+    await catalogTestClient.startAuthFlow({ openBrowser: true });
+
+    // 4a. Empty catalog (all models visibility: "hide")
+    mockOpenAiState.modelsResponseOverride = {
+      models: [{ slug: 'internal-only', display_name: 'Internal', visibility: 'hide' }],
+    };
+    const emptyModels = await catalogTestClient.fetchModels();
+    assert.equal(emptyModels.length, 0);
+    assert.equal(catalogTestClient.getPublicStatus().modelsCatalogStatus, 'empty');
+    assert.equal(catalogTestClient.getPublicStatus().selectedModelId, null);
+    await assert.rejects(
+      () =>
+        catalogTestClient.generatePlan({
+          command: 'Ociepl zdjęcie',
+          appContext: makeTestAppContext() as unknown as Record<string, unknown>,
+          includeImagePreview: false,
+        }),
+      (e: unknown) => e instanceof Error && (e as { code?: string }).code === 'SIWC_MODELS_CATALOG_EMPTY'
     );
-    assert.equal(modelsRes.status, 200);
-    assert.ok(modelsRes.json.models.some((m) => m.id === 'gpt-5.4-mini'));
-    assert.ok(!modelsRes.json.models.some((m) => m.id === 'whisper-1'));
 
-    // 4. Token refresh (with rotated id_token OIDC verification)
-    console.log('4/18 Test odświeżania tokenów (refresh_token) z weryfikacją id_token...');
+    // 4b. Old /v1/models OpenAI Platform shape { object: 'list', data: [{ id: 'gpt-5.4-mini' }] } -> INVALID!
+    mockOpenAiState.modelsResponseOverride = {
+      object: 'list',
+      data: [{ id: 'gpt-5.4-mini', object: 'model' }],
+    };
+    const invalidModels = await catalogTestClient.fetchModels();
+    assert.equal(invalidModels.length, 0);
+    assert.equal(catalogTestClient.getPublicStatus().modelsCatalogStatus, 'invalid');
+    assert.equal(catalogTestClient.getPublicStatus().selectedModelId, null);
+    assert.ok(
+      catalogTestClient.getPublicStatus().modelsCatalogError?.includes('models[]'),
+      'Musi wskazać brak tablicy models[]'
+    );
+    await assert.rejects(
+      () =>
+        catalogTestClient.generatePlan({
+          command: 'Ociepl zdjęcie',
+          appContext: makeTestAppContext() as unknown as Record<string, unknown>,
+          includeImagePreview: false,
+        }),
+      (e: unknown) => e instanceof Error && (e as { code?: string }).code === 'SIWC_MODELS_CATALOG_INVALID'
+    );
+
+    // 4c. Missing slug on visibility === 'list' -> INVALID!
+    mockOpenAiState.modelsResponseOverride = {
+      models: [{ slug: '', display_name: 'Broken', visibility: 'list' }],
+    };
+    const brokenSlugModels = await catalogTestClient.fetchModels();
+    assert.equal(brokenSlugModels.length, 0);
+    assert.equal(catalogTestClient.getPublicStatus().modelsCatalogStatus, 'invalid');
+    mockOpenAiState.modelsResponseOverride = undefined;
+
+    // 5. [FIX-02 #7] Saved unsupported model migration (preserves existing valid tokens, invalidates stale model)
+    console.log(`5/${TOTAL_TESTS} [FIX-02] Test migracji zapisanego nieobsługiwanego modelu (bez utraty sesji OAuth)...`);
+    const migFile = path.join(tmpDir, 'siwc-migration.json');
+    const migClient1 = createTestSiwcClient(migFile);
+    await migClient1.startAuthFlow({ openBrowser: true });
+    // Simulate legacy persisted selectedModelId='gpt-5.4-mini' written before FIX-02
+    const legacyDisk = JSON.parse(fs.readFileSync(migFile, 'utf8')) as Record<string, unknown>;
+    legacyDisk.selectedModelId = 'gpt-5.4-mini';
+    fs.writeFileSync(migFile, JSON.stringify(legacyDisk, null, 2));
+
+    const migClientReloaded = createTestSiwcClient(migFile);
+    assert.equal(migClientReloaded.getPublicStatus().authState, 'authenticated');
+    await migClientReloaded.fetchModels();
+    const migStatus = migClientReloaded.getPublicStatus();
+    assert.equal(migStatus.authState, 'authenticated', 'Istniejące tokeny muszą pozostać ważne bez ponownego logowania');
+    assert.equal(migStatus.selectedModelId, null, 'Nieobsługiwany model gpt-5.4-mini musi zostać unieważniony');
+    assert.equal(migStatus.migratedInvalidModelId, 'gpt-5.4-mini');
+    await assert.rejects(
+      () =>
+        migClientReloaded.generatePlan({
+          command: 'Ociepl zdjęcie',
+          appContext: makeTestAppContext() as unknown as Record<string, unknown>,
+          includeImagePreview: false,
+        }),
+      (e: unknown) => e instanceof Error && (e as { code?: string }).code === 'SIWC_MODEL_NOT_SELECTED'
+    );
+    // Once user selects a model from the real catalog, migration warning clears and inference works
+    migClientReloaded.setSelectedModelId('alpha-model');
+    assert.equal(migClientReloaded.getPublicStatus().migratedInvalidModelId, null);
+
+    // 6. Token refresh (with rotated id_token OIDC verification)
+    console.log(`6/${TOTAL_TESTS} Test odświeżania tokenów (refresh_token) z weryfikacją id_token...`);
     const refreshedTokens = await siwcClient.refreshAccessTokenIfNeeded(true);
     assert.equal(mockOpenAiState.refreshCount, 1);
     assert.equal(mockOpenAiState.lastTokenRequest?.get('grant_type'), 'refresh_token');
     assert.equal(mockOpenAiState.lastTokenRequest?.get('client_id'), 'oaiapp_mock_registered_client_001');
     assert.equal(refreshedTokens.accessToken, 'mock_chatgpt_access_refreshed');
 
-    // 5. Zero secret leakage in HTTP status or encrypted file
-    console.log('5/18 Test braku wycieku sekretów i tokenów w API oraz na dysku...');
+    // 7. Zero secret leakage in HTTP status or encrypted file
+    console.log(`7/${TOTAL_TESTS} Test braku wycieku sekretów i tokenów w API oraz na dysku...`);
     const statusText = JSON.stringify(pollRes.json);
     assert.ok(!statusText.includes('mock_chatgpt_access_initial'));
     assert.ok(!statusText.includes('mock_chatgpt_refresh_secret'));
@@ -716,8 +971,193 @@ async function runTests() {
     assert.ok(!diskRaw.includes('mock_chatgpt_refresh_rotated'));
     assert.ok(diskRaw.includes('encryptedPayload'));
 
-    // 6. Photography privacy guard
-    console.log('6/18 Test prywatności fotografii i blokady obrazu bez zgody...');
+    // 8. [FIX-02 #9/#12] Independent 2-stage diagnostic test ("Test połączenia i inferencji ChatGPT") + safe diagnostic report
+    console.log(`8/${TOTAL_TESTS} [FIX-02] Test dwuetapowej diagnostyki (LUMINA_OK -> plan JSON) i bezpiecznego raportu...`);
+    mockOpenAiState.allResponsesPayloads = [];
+    mockOpenAiState.responsesRequestCount = 0;
+    const diagPass = await apiCall<{
+      ok: boolean;
+      report: {
+        ok: boolean;
+        selectedModel: string;
+        httpStatus: number;
+        errorCategory: string;
+        requestId: string | null;
+        requestFieldNames: string[];
+        responseCompletedReceived: boolean;
+        inferenceMs: number;
+        catalogStatus: string;
+        availableModels: Array<{ slug: string; display_name: string; visibility: string }>;
+        minimalInferenceStage: {
+          executed: boolean;
+          ok: boolean;
+          requestFieldNames: string[];
+          responseCompletedReceived: boolean;
+          outputPreview: string | null;
+        };
+        structuredPlanStage: {
+          executed: boolean;
+          ok: boolean;
+          requestFieldNames: string[];
+          responseCompletedReceived: boolean;
+        };
+      };
+    }>('/api/providers/chatgpt/diagnostic-test', 'POST', {});
+    assert.equal(diagPass.status, 200);
+    assert.equal(diagPass.json.ok, true);
+    assert.equal(diagPass.json.report.selectedModel, 'codex-mini-latest');
+    assert.equal(diagPass.json.report.errorCategory, 'none');
+    assert.equal(diagPass.json.report.responseCompletedReceived, true);
+    assert.equal(diagPass.json.report.minimalInferenceStage.ok, true);
+    assert.equal(diagPass.json.report.minimalInferenceStage.outputPreview, 'LUMINA_OK');
+    assert.deepEqual(diagPass.json.report.minimalInferenceStage.requestFieldNames, [
+      'model',
+      'input',
+      'store',
+      'stream',
+    ]);
+    assert.equal(diagPass.json.report.structuredPlanStage.executed, true);
+    assert.equal(diagPass.json.report.structuredPlanStage.ok, true);
+    assert.deepEqual(diagPass.json.report.structuredPlanStage.requestFieldNames, [
+      'model',
+      'instructions',
+      'input',
+      'store',
+      'stream',
+    ]);
+    // Verify safe redacted diagnostic report has zero tokens, clientId, extAgentHostId, or prompt secrets
+    const diagStr = JSON.stringify(diagPass.json.report);
+    assert.ok(!diagStr.includes('mock_chatgpt_access'));
+    assert.ok(!diagStr.includes('mock_chatgpt_refresh'));
+    assert.ok(!diagStr.includes('oaiapp_mock_registered_client_001'));
+    assert.ok(!diagStr.includes('user_siwc_mock_sub_01'));
+    assert.ok(!diagStr.includes('urn:uuid:'));
+    assert.equal(mockOpenAiState.responsesRequestCount, 2);
+
+    // 9. [FIX-02 #8/#11] HTTP 400 model_not_found -> categorized as 'model', ZERO automatic retries on another model!
+    console.log(`9/${TOTAL_TESTS} [FIX-02] Test HTTP 400 model_not_found bez automatycznego retry i z kategoryzacją błędu...`);
+    mockOpenAiState.forceModelNotFound = true;
+    mockOpenAiState.responsesRequestCount = 0;
+    const diagModelFail = await apiCall<{
+      ok: boolean;
+      report: {
+        ok: boolean;
+        httpStatus: number;
+        errorCategory: string;
+        errorCode: string;
+        errorMessage: string;
+        requestId: string | null;
+        minimalInferenceStage: { executed: boolean; ok: boolean; errorCategory: string };
+        structuredPlanStage: { executed: boolean; errorCode: string | null };
+      };
+    }>('/api/providers/chatgpt/diagnostic-test', 'POST', {});
+    assert.equal(diagModelFail.status, 200);
+    assert.equal(diagModelFail.json.ok, false);
+    assert.equal(diagModelFail.json.report.httpStatus, 400);
+    assert.equal(diagModelFail.json.report.errorCategory, 'model');
+    assert.equal(diagModelFail.json.report.errorCode, 'model_not_found');
+    assert.equal(diagModelFail.json.report.requestId, 'req_mock_resp_1');
+    assert.equal(diagModelFail.json.report.minimalInferenceStage.executed, true);
+    assert.equal(diagModelFail.json.report.minimalInferenceStage.ok, false);
+    // Stage 2 MUST NOT execute when Stage 1 fails, and NO retry on another model!
+    assert.equal(diagModelFail.json.report.structuredPlanStage.executed, false);
+    assert.equal(diagModelFail.json.report.structuredPlanStage.errorCode, 'SKIPPED_AFTER_MINIMAL_FAIL');
+    assert.equal(mockOpenAiState.responsesRequestCount, 1, 'Zabronione jest automatyczne ponawianie na innym modelu!');
+
+    // Also verify /api/providers/plan propagates HTTP 400 + errorCategory='model' without retries
+    mockOpenAiState.responsesRequestCount = 0;
+    const planModelFail = await apiCall<{
+      ok: false;
+      error: { code: string; errorCategory: string; upstreamErrorCode: string };
+    }>('/api/providers/plan', 'POST', {
+      providerId: 'chatgpt',
+      command: 'Ociepl zdjęcie',
+      appContext: makeTestAppContext() as unknown as Record<string, unknown>,
+      includeImagePreview: false,
+      cloudImageConsentGranted: false,
+    });
+    assert.equal(planModelFail.status, 400);
+    assert.equal(planModelFail.json.error.code, 'CHATGPT_MODEL_NOT_SUPPORTED');
+    assert.equal(planModelFail.json.error.errorCategory, 'model');
+    assert.equal(planModelFail.json.error.upstreamErrorCode, 'model_not_found');
+    assert.equal(mockOpenAiState.responsesRequestCount, 1);
+    mockOpenAiState.forceModelNotFound = false;
+
+    // 10. [FIX-02] Separation of request_params error category
+    console.log(`10/${TOTAL_TESTS} [FIX-02] Test rozróżnienia błędu request_params od błędu modelu...`);
+    mockOpenAiState.forceResponsesParamsError = true;
+    const paramsFail = await apiCall<{
+      ok: false;
+      error: { code: string; errorCategory: string };
+    }>('/api/providers/plan', 'POST', {
+      providerId: 'chatgpt',
+      command: 'Ociepl zdjęcie',
+      appContext: makeTestAppContext() as unknown as Record<string, unknown>,
+      includeImagePreview: false,
+      cloudImageConsentGranted: false,
+    });
+    assert.equal(paramsFail.status, 400);
+    assert.equal(paramsFail.json.error.code, 'CHATGPT_REQUEST_PARAMS_ERROR');
+    assert.equal(paramsFail.json.error.errorCategory, 'request_params');
+    mockOpenAiState.forceResponsesParamsError = false;
+
+    // 11. [FIX-02 #10] SSE stream MUST emit response.completed; closing early or response.incomplete fails cleanly
+    console.log(`11/${TOTAL_TESTS} [FIX-02] Test wymagalności zdarzenia SSE response.completed oraz response.incomplete...`);
+    mockOpenAiState.omitResponseCompleted = true;
+    const noCompletedFail = await apiCall<{
+      ok: false;
+      error: { code: string; errorCategory: string };
+    }>('/api/providers/plan', 'POST', {
+      providerId: 'chatgpt',
+      command: 'Ociepl zdjęcie',
+      appContext: makeTestAppContext() as unknown as Record<string, unknown>,
+      includeImagePreview: false,
+      cloudImageConsentGranted: false,
+    });
+    assert.equal(noCompletedFail.status, 502);
+    assert.equal(noCompletedFail.json.error.code, 'CHATGPT_STREAM_NO_COMPLETED');
+    assert.equal(noCompletedFail.json.error.errorCategory, 'network_stream');
+    mockOpenAiState.omitResponseCompleted = false;
+
+    mockOpenAiState.forceResponseIncomplete = true;
+    const incompleteFail = await apiCall<{
+      ok: false;
+      error: { code: string; errorCategory: string };
+    }>('/api/providers/plan', 'POST', {
+      providerId: 'chatgpt',
+      command: 'Ociepl zdjęcie',
+      appContext: makeTestAppContext() as unknown as Record<string, unknown>,
+      includeImagePreview: false,
+      cloudImageConsentGranted: false,
+    });
+    assert.equal(incompleteFail.status, 502);
+    assert.equal(incompleteFail.json.error.code, 'CHATGPT_RESPONSE_INCOMPLETE');
+    mockOpenAiState.forceResponseIncomplete = false;
+
+    // 12. [FIX-02] JSON parse error category in Stage 2 (when Stage 1 LUMINA_OK passes, Stage 2 fails JSON)
+    console.log(`12/${TOTAL_TESTS} [FIX-02] Test kategoryzacji błędu json_parse w etapie 2 diagnostyki...`);
+    mockOpenAiState.forceInvalidJsonInPlan = true;
+    const diagJsonFail = await apiCall<{
+      ok: boolean;
+      report: {
+        ok: boolean;
+        errorCategory: string;
+        errorCode: string;
+        minimalInferenceStage: { ok: boolean };
+        structuredPlanStage: { executed: boolean; ok: boolean; errorCategory: string };
+      };
+    }>('/api/providers/chatgpt/diagnostic-test', 'POST', {});
+    assert.equal(diagJsonFail.status, 200);
+    assert.equal(diagJsonFail.json.ok, false);
+    assert.equal(diagJsonFail.json.report.minimalInferenceStage.ok, true);
+    assert.equal(diagJsonFail.json.report.structuredPlanStage.executed, true);
+    assert.equal(diagJsonFail.json.report.structuredPlanStage.ok, false);
+    assert.equal(diagJsonFail.json.report.structuredPlanStage.errorCategory, 'json_parse');
+    assert.equal(diagJsonFail.json.report.errorCategory, 'json_parse');
+    mockOpenAiState.forceInvalidJsonInPlan = false;
+
+    // 13. Photography privacy guard + strict Responses payload keys (no text.format, no temperature, no system role)
+    console.log(`13/${TOTAL_TESTS} Test prywatności fotografii i ścisłego payloadu Responses API...`);
     const dummyPreview = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
     const blockedImg = await apiCall<{ ok: false; error: { code: string } }>(
       '/api/providers/plan',
@@ -737,6 +1177,7 @@ async function runTests() {
     const textOnlyPlan = await apiCall<{
       ok: true;
       providerId: string;
+      modelId: string;
       imageAttached: boolean;
       fallbackUsed: false;
       output: AndyInterpretOutput;
@@ -751,14 +1192,20 @@ async function runTests() {
     });
     assert.equal(textOnlyPlan.status, 200);
     assert.equal(textOnlyPlan.json.providerId, 'chatgpt');
+    assert.equal(textOnlyPlan.json.modelId, 'codex-mini-latest');
     assert.equal(textOnlyPlan.json.imageAttached, false);
     assert.equal(textOnlyPlan.json.fallbackUsed, false);
     assert.equal(mockOpenAiState.lastResponsesPayload?.store, false);
     assert.equal(mockOpenAiState.lastResponsesPayload?.stream, true);
-    assert.equal(
-      Object.prototype.hasOwnProperty.call(mockOpenAiState.lastResponsesPayload || {}, 'temperature'),
-      false
-    );
+    assert.deepEqual(Object.keys(mockOpenAiState.lastResponsesPayload || {}).sort(), [
+      'input',
+      'instructions',
+      'model',
+      'store',
+      'stream',
+    ]);
+    const sentInput = mockOpenAiState.lastResponsesPayload?.input as Array<{ role?: string }>;
+    assert.ok(Array.isArray(sentInput) && sentInput.every((m) => m.role !== 'system'));
 
     await apiCall('/api/providers/privacy', 'POST', {
       providerId: 'chatgpt',
@@ -779,8 +1226,8 @@ async function runTests() {
     assert.equal(imgPlan.status, 200);
     assert.equal(imgPlan.json.imageAttached, true);
 
-    // 7. CreativePlanExecutor -> Preview -> Commit -> Undo -> Redo
-    console.log('7/18 Test wykonania planu wieloetapowego ChatGPT -> Preview -> Commit -> Undo -> Redo...');
+    // 14. CreativePlanExecutor -> Preview -> Commit -> Undo -> Redo
+    console.log(`14/${TOTAL_TESTS} Test wykonania planu wieloetapowego ChatGPT -> Preview -> Commit -> Undo -> Redo...`);
     const harness = makeInMemoryEditorHarness();
     const compiledFromChatGpt = compileAndyProposal(
       textOnlyPlan.json.output,
@@ -820,27 +1267,27 @@ async function runTests() {
     assert.equal(harness.getSnapshot().background.solidColor, '#1D4ED8');
     assert.equal(harness.getSnapshot().lightroom.exposure, 0.25);
 
-    // 8. HTTP 429 quota exhaustion -> no auto fallback
-    console.log('8/18 Test wyczerpania kwoty ChatGPT (429) i braku auto-fallbacku...');
+    // 15. HTTP 429 quota exhaustion -> no auto fallback
+    console.log(`15/${TOTAL_TESTS} Test wyczerpania kwoty ChatGPT (429) i braku auto-fallbacku...`);
     mockOpenAiState.force429OnResponses = true;
-    const quotaFail = await apiCall<{ ok: false; error: { code: string; quotaExhausted?: boolean } }>(
-      '/api/providers/plan',
-      'POST',
-      {
-        providerId: 'chatgpt',
-        command: 'Ociepl zdjęcie',
-        appContext: makeTestAppContext() as unknown as Record<string, unknown>,
-        includeImagePreview: false,
-        cloudImageConsentGranted: false,
-      }
-    );
+    const quotaFail = await apiCall<{
+      ok: false;
+      error: { code: string; quotaExhausted?: boolean; errorCategory?: string };
+    }>('/api/providers/plan', 'POST', {
+      providerId: 'chatgpt',
+      command: 'Ociepl zdjęcie',
+      appContext: makeTestAppContext() as unknown as Record<string, unknown>,
+      includeImagePreview: false,
+      cloudImageConsentGranted: false,
+    });
     assert.equal(quotaFail.status, 429);
     assert.equal(quotaFail.json.error.code, 'CHATGPT_QUOTA_EXHAUSTED');
     assert.equal(quotaFail.json.error.quotaExhausted, true);
+    assert.equal(quotaFail.json.error.errorCategory, 'quota_limit');
     mockOpenAiState.force429OnResponses = false;
 
-    // 9. Gemini mock + missing key 503
-    console.log('9/18 Test adaptera Gemini (mock + brak klucza bez fallbacku)...');
+    // 16. Gemini mock + missing key 503
+    console.log(`16/${TOTAL_TESTS} Test adaptera Gemini (mock + brak klucza bez fallbacku)...`);
     const geminiPlan = await apiCall<{ ok: true; providerId: string; modelId: string }>(
       '/api/providers/plan',
       'POST',
@@ -870,8 +1317,8 @@ async function runTests() {
     );
     if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
 
-    // 10. Deterministic route + separated timings
-    console.log('10/18 Test ścieżki deterministycznej i rozdzielonych pomiarów czasu...');
+    // 17. Deterministic route + separated timings + Router blocking invalid/unselected ChatGPT catalog
+    console.log(`17/${TOTAL_TESTS} Test ścieżki deterministycznej, pomiarów czasu i blokady Routera dla niegotowego katalogu ChatGPT...`);
     const registry = new AIProviderRegistry();
     const router = new AIProviderRouter(registry);
     const service = new CreativePlanService(router);
@@ -901,8 +1348,56 @@ async function runTests() {
     assert.equal(detOutcome.timing.inferenceMs, 0);
     assert.ok(detOutcome.timing.totalMs >= 0);
 
-    // 11. AbortController cancellation
-    console.log('11/18 Test anulowania strumienia SSE przez AbortController...');
+    const statusSnap = await apiCall<AIProvidersStatusResponse>('/api/providers/status', 'GET');
+    assert.equal(statusSnap.status, 200);
+    registry.register({
+      id: 'chatgpt',
+      getCapabilities: (snap) => snap?.providers?.chatgpt ?? null,
+      planCommand: async () => {
+        throw new Error('Not used in blocked route test');
+      },
+    });
+    const invalidCatalogSnap: AIProvidersStatusResponse = {
+      ...statusSnap.json,
+      chatgpt: {
+        ...statusSnap.json.chatgpt,
+        selectedModelId: null,
+        migratedInvalidModelId: 'gpt-5.4-mini',
+      },
+      providers: {
+        ...statusSnap.json.providers,
+        chatgpt: {
+          ...statusSnap.json.providers.chatgpt,
+          available: false,
+          quotaState: {
+            ...statusSnap.json.providers.chatgpt.quotaState,
+            exhausted: false,
+          },
+        },
+      },
+    };
+    const blockedRoute = router.resolvePlanRoute({
+      command: 'Ociepl zdjęcie',
+      routerContext: {
+        canUndo: false,
+        canRedo: false,
+        hasActivePhoto: true,
+        hasExistingMask: false,
+        currentLightroom: { ...DEFAULT_LIGHTROOM },
+        canvasWidth: 800,
+        canvasHeight: 600,
+        templateId: 'original',
+      },
+      selectedProviderId: 'chatgpt',
+      statusSnapshot: invalidCatalogSnap,
+      wantImagePreview: false,
+      cloudImageConsentByProvider: { chatgpt: false, gemini: false },
+    });
+    assert.equal(blockedRoute.providerAvailable, false);
+    assert.ok(blockedRoute.unavailableReason?.includes('gpt-5.4-mini'));
+
+    // 18. AbortController cancellation
+    console.log(`18/${TOTAL_TESTS} Test anulowania strumienia SSE przez AbortController...`);
     mockOpenAiState.hangResponsesMs = 4000;
     const cancelReqId = `cancel-${crypto.randomUUID()}`;
     const pendingReq = apiCall<{ ok: boolean }>('/api/providers/plan', 'POST', {
@@ -924,8 +1419,8 @@ async function runTests() {
     await pendingReq;
     mockOpenAiState.hangResponsesMs = 0;
 
-    // 12. Reject token exchange with dynamic_agent_client (both direct guard and callback)
-    console.log('12/18 Test odrzucenia wymiany kodu z dynamic_agent_client...');
+    // 19. Reject token exchange with dynamic_agent_client (both direct guard and callback)
+    console.log(`19/${TOTAL_TESTS} Test odrzucenia wymiany kodu z dynamic_agent_client...`);
     const guardClient = createTestSiwcClient(path.join(tmpDir, 'siwc-guard-dyn.json'));
     await assert.rejects(
       () =>
@@ -946,6 +1441,8 @@ async function runTests() {
     assert.ok(guardClient.getPublicStatus().lastError?.includes('dynamic_agent_client'));
     mockOpenAiState.callbackClientIdOverride = null;
 
+    // 20. Reject callback missing client_id after dynamic registration
+    console.log(`20/${TOTAL_TESTS} Test odrzucenia callbacku bez wydanego client_id...`);
     mockOpenAiState.callbackOmitClientId = true;
     await guardClient.startAuthFlow({ openBrowser: true });
     assert.equal(guardClient.getPublicStatus().authState, 'signed-out');
@@ -953,22 +1450,17 @@ async function runTests() {
     assert.ok(guardClient.getPublicStatus().lastError?.includes('client_id'));
     mockOpenAiState.callbackOmitClientId = false;
 
-    // 13. Preserve issued client_id when one-time authorization code expires + valid re-login
-    console.log('13/18 Test zachowania wydanego client_id po wygaśnięciu kodu i ponownego logowania...');
+    // 21. Preserve issued client_id when one-time authorization code expires + valid re-login
+    console.log(`21/${TOTAL_TESTS} Test zachowania wydanego client_id po wygaśnięciu kodu i ponownego logowania...`);
     const persistRegPath = path.join(tmpDir, 'siwc-persist-reg.json');
     const regClient = createTestSiwcClient(persistRegPath);
     mockOpenAiState.forceTokenInvalidGrant = true;
     mockOpenAiState.allAuthClientIds = [];
     await regClient.startAuthFlow({ openBrowser: true });
     assert.equal(regClient.getPublicStatus().authState, 'signed-out');
-    assert.equal(
-      regClient.getPublicStatus().clientId,
-      'oaiapp_mock_registered_client_001',
-      'Wydany client_id z callbacku musi zostać zachowany mimo wygaśnięcia kodu!'
-    );
+    assert.equal(regClient.getPublicStatus().clientId, 'oaiapp_mock_registered_client_001');
     assert.ok(regClient.getPublicStatus().lastError);
 
-    // Reload from disk + re-login MUST use persisted issued client_id (not dynamic_agent_client)
     mockOpenAiState.forceTokenInvalidGrant = false;
     const regClientReloaded = createTestSiwcClient(persistRegPath);
     assert.equal(regClientReloaded.getPublicStatus().clientId, 'oaiapp_mock_registered_client_001');
@@ -978,8 +1470,8 @@ async function runTests() {
     assert.equal(regClientReloaded.getPublicStatus().authState, 'authenticated');
     assert.equal(regClientReloaded.getPublicStatus().oidcVerified, true);
 
-    // 14. Invalid OAuth state (CSRF protection)
-    console.log('14/18 Test odrzucenia niepoprawnego state OAuth (CSRF)...');
+    // 22. Invalid OAuth state (CSRF protection)
+    console.log(`22/${TOTAL_TESTS} Test odrzucenia niepoprawnego state OAuth (CSRF)...`);
     const csrfClient = createTestSiwcClient(path.join(tmpDir, 'siwc-csrf.json'));
     mockOpenAiState.callbackOverrideState = 'tampered_wrong_state';
     await csrfClient.startAuthFlow({ openBrowser: true });
@@ -987,8 +1479,8 @@ async function runTests() {
     assert.ok(csrfClient.getPublicStatus().lastError?.includes('state'));
     mockOpenAiState.callbackOverrideState = null;
 
-    // 15. Missing id_token (bare access_token must NOT confirm identity) + invalid nonce
-    console.log('15/18 Test wymagalności id_token oraz odrzucenia niepoprawnego nonce...');
+    // 23. Missing id_token + invalid nonce
+    console.log(`23/${TOTAL_TESTS} Test wymagalności id_token oraz odrzucenia niepoprawnego nonce...`);
     const idTokenCheckClient = createTestSiwcClient(path.join(tmpDir, 'siwc-idcheck.json'));
     mockOpenAiState.omitIdToken = true;
     await idTokenCheckClient.startAuthFlow({ openBrowser: true });
@@ -1002,8 +1494,8 @@ async function runTests() {
     assert.equal(idTokenCheckClient.getPublicStatus().authState, 'signed-out');
     assert.ok(idTokenCheckClient.getPublicStatus().lastError?.includes('nonce'));
 
-    // 16. Invalid JWT signature (tampered JWKS signature) & expired exp
-    console.log('16/18 Test odrzucenia niepoprawnego podpisu JWT i wygasłego exp...');
+    // 24. Invalid JWT signature (tampered JWKS signature) & expired exp
+    console.log(`24/${TOTAL_TESTS} Test odrzucenia niepoprawnego podpisu JWT i wygasłego exp...`);
     mockOpenAiState.idTokenOverrides = { tamperSignature: true };
     await idTokenCheckClient.startAuthFlow({ openBrowser: true });
     assert.equal(idTokenCheckClient.getPublicStatus().authState, 'signed-out');
@@ -1014,8 +1506,8 @@ async function runTests() {
     assert.equal(idTokenCheckClient.getPublicStatus().authState, 'signed-out');
     assert.ok(idTokenCheckClient.getPublicStatus().lastError?.includes('wygasł'));
 
-    // 17. Invalid issuer & invalid audience
-    console.log('17/18 Test odrzucenia niepoprawnego issuer oraz audience w id_token...');
+    // 25. Invalid issuer & invalid audience
+    console.log(`25/${TOTAL_TESTS} Test odrzucenia niepoprawnego issuer oraz audience w id_token...`);
     mockOpenAiState.idTokenOverrides = { iss: 'https://evil-issuer.example.com' };
     await idTokenCheckClient.startAuthFlow({ openBrowser: true });
     assert.equal(idTokenCheckClient.getPublicStatus().authState, 'signed-out');
@@ -1027,8 +1519,8 @@ async function runTests() {
     assert.ok(idTokenCheckClient.getPublicStatus().lastError?.includes('audience'));
     mockOpenAiState.idTokenOverrides = null;
 
-    // 18. Missing required chatgpt.tokens.use.direct scope + logout + parseStrictInterpretJson
-    console.log('18/18 Test braku zakresu chatgpt.tokens.use.direct, parseStrictInterpretJson i wylogowania...');
+    // 26. Missing required chatgpt.tokens.use.direct scope
+    console.log(`26/${TOTAL_TESTS} Test braku zakresu chatgpt.tokens.use.direct...`);
     const restrictedSiwc = createTestSiwcClient(path.join(tmpDir, 'siwc-restricted.json'));
     mockOpenAiState.issuedScope = 'openid profile email offline_access';
     await restrictedSiwc.startAuthFlow({ openBrowser: true });
@@ -1044,6 +1536,8 @@ async function runTests() {
       (e: unknown) => e instanceof Error && (e as { code?: string }).code === 'SIWC_MISSING_REQUIRED_SCOPE'
     );
 
+    // 27. parseStrictInterpretJson + logout preserving issued client_id & revoking token
+    console.log(`27/${TOTAL_TESTS} Test parseStrictInterpretJson oraz wylogowania (logout + oauth/revoke)...`);
     const parsedFence = parseStrictInterpretJson(
       '```json\n{"intent":"Test","needs_clarification":false,"clarification_question":null,"proposed_actions":[{"name":"undo","arguments":{}}],"executed":false}\n```'
     );
@@ -1056,11 +1550,10 @@ async function runTests() {
     );
     assert.equal(logoutRes.status, 200);
     assert.equal(logoutRes.json.status.chatgpt.authState, 'signed-out');
-    // Issued client_id remains persisted after logout for clean re-login
     assert.equal(logoutRes.json.status.chatgpt.clientId, 'oaiapp_mock_registered_client_001');
 
     console.log(
-      '\nWSZYSTKIE 18 TESTÓW ZGODNOŚCI SIWC + WIELOMODELOWOŚCI ZAKOŃCZONE SUKCESEM (MOCK PASS + INTEGRATION PASS).'
+      `\nWSZYSTKIE ${TOTAL_TESTS}/${TOTAL_TESTS} TESTÓW ZGODNOŚCI SIWC + FIX-02 + WIELOMODELOWOŚCI ZAKOŃCZONE SUKCESEM (MOCK PASS + INTEGRATION PASS).`
     );
   } finally {
     await new Promise<void>((resolve) => appServer.close(() => resolve()));

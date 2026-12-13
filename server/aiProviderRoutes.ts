@@ -9,6 +9,7 @@ import {
   AIProvidersStatusResponse,
   ChatGPTAcknowledgePolicySchema,
   ChatGPTAuthStartRequestSchema,
+  ChatGPTDiagnosticTestRequestSchema,
   CloudImageConsentState,
   buildDefaultCapabilitiesMap,
 } from '../src/shared/aiProviderContract';
@@ -48,6 +49,9 @@ export function attachAIProviderRoutes(
   const activePlanRequests = new Map<string, AbortController>();
 
   async function buildStatusSnapshot(forceAndyRefresh = false): Promise<AIProvidersStatusResponse> {
+    if (siwcClient.shouldAutoDiscoverModels()) {
+      await siwcClient.fetchModels().catch(() => {});
+    }
     const chatgpt = siwcClient.getPublicStatus();
     const gemini = geminiClient.getPublicStatus();
     let andy = null;
@@ -60,7 +64,11 @@ export function attachAIProviderRoutes(
     }
 
     const providers = buildDefaultCapabilitiesMap({ chatgpt, gemini, andy });
-    const cgReady = providers.chatgpt.available;
+    const cgReady =
+      chatgpt.authState === 'authenticated' &&
+      chatgpt.oidcVerified &&
+      chatgpt.hasRequiredTokenScope &&
+      !chatgpt.quotaState.exhausted;
     if (!cgReady && switchSuggestionPending) {
       switchSuggestionPending = false;
     }
@@ -91,6 +99,11 @@ export function attachAIProviderRoutes(
           ...('zodErrors' in err && err.zodErrors ? { zodErrors: err.zodErrors } : {}),
           ...(err.retryAfterSeconds !== undefined ? { retryAfterSeconds: err.retryAfterSeconds } : {}),
           ...('quotaExhausted' in err && err.quotaExhausted ? { quotaExhausted: true } : {}),
+          ...('errorCategory' in err && err.errorCategory ? { errorCategory: err.errorCategory } : {}),
+          ...('requestId' in err && err.requestId ? { requestId: err.requestId } : {}),
+          ...('upstreamErrorCode' in err && err.upstreamErrorCode
+            ? { upstreamErrorCode: err.upstreamErrorCode }
+            : {}),
         },
       });
     }
@@ -130,18 +143,22 @@ export function attachAIProviderRoutes(
     }
 
     const { providerId, modelId } = parsed.data;
-    activeProvider = providerId;
-    if (providerId === 'chatgpt') {
-      switchSuggestionPending = false;
-    }
-    if (modelId) {
-      if (providerId === 'chatgpt') siwcClient.setSelectedModelId(modelId);
-      else if (providerId === 'gemini') geminiClient.setSelectedModelId(modelId);
-      else if (providerId === 'andy-local') andyClient.updateConfig({ modelId });
-    }
+    try {
+      if (modelId) {
+        if (providerId === 'chatgpt') siwcClient.setSelectedModelId(modelId);
+        else if (providerId === 'gemini') geminiClient.setSelectedModelId(modelId);
+        else if (providerId === 'andy-local') andyClient.updateConfig({ modelId });
+      }
+      activeProvider = providerId;
+      if (providerId === 'chatgpt') {
+        switchSuggestionPending = false;
+      }
 
-    const status = await buildStatusSnapshot(false);
-    return res.json(status);
+      const status = await buildStatusSnapshot(false);
+      return res.json(status);
+    } catch (err) {
+      return sendProviderError(res, err);
+    }
   });
 
   // 3. Explicit per-provider cloud photo preview consent (never auto-enabled)
@@ -226,7 +243,45 @@ export function attachAIProviderRoutes(
     try {
       const models = await siwcClient.fetchModels();
       const status = await buildStatusSnapshot(false);
-      return res.json({ ok: true, models, status });
+      return res.json({
+        ok: true,
+        models,
+        catalogStatus: status.chatgpt.modelsCatalogStatus,
+        catalogError: status.chatgpt.modelsCatalogError,
+        status,
+      });
+    } catch (err) {
+      return sendProviderError(res, err);
+    }
+  });
+
+  // 7b. Independent ChatGPT SIWC connection & inference diagnostic test (no PlanExecutor, no images, no project mutation)
+  app.post('/api/providers/chatgpt/diagnostic-test', ...guard, async (req, res) => {
+    const parsed = ChatGPTDiagnosticTestRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        ok: false,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: parsed.error.issues[0]?.message || 'Nieprawidłowe parametry testu diagnostycznego ChatGPT.',
+        },
+      });
+    }
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        ac.abort();
+      }
+    });
+
+    try {
+      const report = await siwcClient.runConnectionAndInferenceTest({
+        modelId: parsed.data.modelId,
+        signal: ac.signal,
+      });
+      const status = await buildStatusSnapshot(false);
+      return res.json({ ok: report.ok, report, status });
     } catch (err) {
       return sendProviderError(res, err);
     }

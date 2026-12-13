@@ -4234,7 +4234,20 @@ export default function App() {
     try {
       const res = await pClient.refreshChatGPTModels();
       applyProviderStatusSnapshot(res.status);
-      showToast(`Pobrano listę modeli ChatGPT (${res.models.length}).`);
+      if (res.catalogError || res.models.length === 0) {
+        const msg =
+          res.catalogError ||
+          'Katalog /v1/models konta ChatGPT nie zwrócił żadnego modelu z visibility="list".';
+        setAndyDiagnosticMessage(msg);
+        showToast(msg, 'error');
+      } else if (res.status.chatgpt.migratedInvalidModelId) {
+        const msg = `Zapisany model „${res.status.chatgpt.migratedInvalidModelId}” został unieważniony — wybierz model z listy konta (${res.models.length}).`;
+        setAndyDiagnosticMessage(msg);
+        showToast(msg);
+      } else {
+        setAndyDiagnosticMessage(null);
+        showToast(`Pobrano listę modeli ChatGPT (${res.models.length}).`);
+      }
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Nie udało się odświeżyć modeli ChatGPT.';
@@ -4244,6 +4257,36 @@ export default function App() {
       setProviderBusy(false);
     }
   }, [applyProviderStatusSnapshot, showToast]);
+
+  const handleRunChatGPTDiagnosticTest = useCallback(async () => {
+    const pClient = aiProviderClientRef.current;
+    if (!pClient) return;
+    setProviderBusy(true);
+    try {
+      const res = await pClient.runChatGPTDiagnosticTest(
+        providerStatus?.chatgpt?.selectedModelId ?? undefined
+      );
+      applyProviderStatusSnapshot(res.status);
+      if (res.report.ok) {
+        const msg = `Test połączenia i inferencji ChatGPT (model: ${res.report.selectedModel}) zakończony sukcesem (${res.report.inferenceMs} ms, response.completed OK).`;
+        setAndyDiagnosticMessage(msg);
+        showToast(msg);
+      } else {
+        const msg =
+          res.report.errorMessage ||
+          `Test połączenia ChatGPT nie powiódł się (${res.report.errorCategory}: ${res.report.errorCode ?? 'błąd'}).`;
+        setAndyDiagnosticMessage(msg);
+        showToast(msg, 'error');
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Nie udało się uruchomić testu połączenia ChatGPT.';
+      setAndyDiagnosticMessage(msg);
+      showToast(msg, 'error');
+    } finally {
+      setProviderBusy(false);
+    }
+  }, [applyProviderStatusSnapshot, providerStatus?.chatgpt?.selectedModelId, showToast]);
 
   const handleLogoutChatGPT = useCallback(async () => {
     const pClient = aiProviderClientRef.current;
@@ -4542,7 +4585,7 @@ export default function App() {
             selectedProviderId,
             selectedModelId:
               selectedProviderId === 'chatgpt'
-                ? providerStatus?.chatgpt.selectedModelId
+                ? providerStatus?.chatgpt.selectedModelId ?? undefined
                 : providerStatus?.gemini.selectedModelId,
             statusSnapshot: providerStatus,
             routerContext: {
@@ -5616,6 +5659,7 @@ export default function App() {
             onStartChatGPTLogin: handleStartChatGPTLogin,
             onPollChatGPTAuth: handlePollChatGPTAuth,
             onRefreshChatGPTModels: handleRefreshChatGPTModels,
+            onRunChatGPTDiagnosticTest: handleRunChatGPTDiagnosticTest,
             onLogoutChatGPT: handleLogoutChatGPT,
             onAcknowledgeChatGPTPolicy: handleAcknowledgeChatGPTPolicy,
             onToggleWantCloudImagePreview: setWantCloudImagePreview,
