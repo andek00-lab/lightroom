@@ -222,7 +222,8 @@ function createHarness(withExistingMask = false): InMemoryStudioHarness {
     renderWorkingPreview: async () =>
       `data:image/jpeg;base64,PREVIEW_${harness.working.background.mode}_${harness.working.background.solidColor}`,
     commitWorkingPreviewAsSingleUndo: async (info) => {
-      const committed = cloneSnap(harness.working);
+      const committed = cloneSnap(info.postPreviewSnapshot);
+      harness.working = cloneSnap(info.postPreviewSnapshot);
       const nextStack = harness.history.slice(0, harness.historyIndex + 1);
       nextStack.push(committed);
       harness.history = nextStack;
@@ -703,6 +704,75 @@ async function runTests() {
       (e: unknown) => e instanceof CommandExecutionError && e.code === 'STALE_STATE'
     );
     pass('Test 10 + STALE_STATE: edytor ręczny i deterministyczny działają offline, a STALE_STATE chroni zmiany ręczne');
+  }
+
+  // === LUMINA-ANDY-03-FIX-01: Zamrożony postPreviewSnapshot, terminalny COMMITTED, idempotencja i diagnostyka RAM ===
+  {
+    const h = createHarness(false);
+    const executor = new CreativePlanExecutor();
+    const plan = buildCreativeExecutionPlan({
+      requestId: 'req-fix01-frozen-terminal',
+      goal: 'Zamień tło na niebieskie i dopasuj oświetlenie postaci',
+      backgroundSpec: {
+        mode: 'solid',
+        solidColor: '#1D4ED8',
+        labelPl: 'studyjny niebieski (#1D4ED8)',
+      },
+      currentLightroom: h.working.lightroom,
+      hasExistingMask: false,
+      plannerSource: 'deterministic-router',
+    });
+
+    const session = await executor.executePreview(plan, h.adapter, {
+      expectedState: h.adapter.getStateGuard(),
+    });
+    assert.equal(session.status, 'PREVIEW_READY');
+    assert.ok(session.postPreviewSnapshot);
+    assert.equal(session.postPreviewSnapshot.background.solidColor, '#1D4ED8');
+    assert.equal(hasSubjectMaskOnLayers(session.postPreviewSnapshot.layers), true);
+
+    // Even if working state was externally corrupted right before commit, frozen postPreviewSnapshot must win!
+    h.working.background.solidColor = '#000000';
+    const [r1, r2] = await Promise.all([
+      executor.commitPreview(session, h.adapter, { idempotent: true }),
+      executor.commitPreview(session, h.adapter, { idempotent: true }),
+    ]);
+    assert.equal(r1.status, 'committed');
+    assert.equal(r2.status, 'committed');
+    assert.equal(session.status, 'COMMITTED');
+    assert.equal(h.history.length, 2, 'Podwójne kliknięcie nie może tworzyć 2 kroków Undo');
+    assert.equal(h.history[1].background.solidColor, '#1D4ED8');
+    assert.equal(hasSubjectMaskOnLayers(h.history[1].layers), true);
+
+    // Terminal COMMITTED protection: discardPreview & markStaleWithoutRestore MUST NEVER rollback!
+    const lateDiscard = await executor.discardPreview(session, h.adapter, { reason: 'late_cleanup' });
+    assert.equal(lateDiscard.status, 'committed');
+    assert.equal(lateDiscard.rollbackPerformed, false);
+    executor.markStaleWithoutRestore(session, 'late_stale');
+    assert.equal(session.status, 'COMMITTED');
+    assert.equal(h.working.background.solidColor, '#1D4ED8');
+    assert.equal(hasSubjectMaskOnLayers(h.working.layers), true);
+
+    // Diagnostics assertions (RAM-only, zero base64 image data)
+    const diag = session.diagnostics;
+    assert.equal(diag.sessionId, session.sessionId);
+    assert.equal(diag.planId, plan.plan_id);
+    assert.equal(diag.requestId, plan.request_id);
+    assert.equal(diag.status, 'COMMITTED');
+    assert.ok(diag.preSnapshotHash && diag.postSnapshotHash && diag.finalRuntimeHash);
+    assert.notEqual(diag.preSnapshotHash, diag.postSnapshotHash);
+    assert.equal(diag.finalRuntimeHash, diag.postSnapshotHash);
+    assert.equal(diag.stateRevisionBefore, 1);
+    assert.equal(diag.stateRevisionAfter, 2);
+    assert.equal(diag.historyIndexBefore, 0);
+    assert.equal(diag.historyIndexAfter, 1);
+    assert.deepEqual(
+      diag.transitions.map((t) => `${t.from}->${t.to}`),
+      ['IDLE->EXECUTING', 'EXECUTING->PREVIEW_READY', 'PREVIEW_READY->COMMITTING', 'COMMITTING->COMMITTED']
+    );
+    assert.equal(JSON.stringify(diag).includes('data:image/'), false);
+
+    pass('LUMINA-ANDY-03-FIX-01: zamrożony postPreviewSnapshot, terminalny COMMITTED, idempotencja i diagnostyka RAM');
   }
 
   console.log(`\nALL ${passed} LUMINA-ANDY-03 CREATIVE AGENT TESTS PASSED!`);

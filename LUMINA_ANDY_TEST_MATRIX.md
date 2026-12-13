@@ -1,9 +1,10 @@
-# LUMINA-ANDY-01 / 02 / 03 — Macierz scenariuszy testowych (20 regresji + 12 FIX-08 + 9 FIX-02 + 9 FIX-03 + 9 FIX-04 + 16 ANDY-02 + 8 zestawów ANDY-03)
+# LUMINA-ANDY-01 / 02 / 03 / 03-FIX-01 — Macierz scenariuszy testowych
 
 Legenda statusów:
 - **IMPLEMENTED** — zaimplementowane w kodzie i zweryfikowane statycznie.
 - **MOCK PASS** — sprawdzone automatycznie w `npm run test:andy` na prawdziwym serwerze Luminy + prawdziwym `LuminaCommandEngine` oraz lokalnym serwerze **Mock Andy AI Engine** (z walidacją Pydantic).
 - **HEADLESS/MOCK PASS** — sprawdzone automatycznie w `npm run test:creative` w bezgłowym środowisku Node.js na prawdziwych modułach `TaskRouter`, `CreativePlanExecutor`, `LuminaCommandEngine` i zamockowanym adapterze BiRefNet/płótna.
+- **REACT INTEGRATION PASS** — sprawdzone automatycznie w `npm run test:creative:react` na prawdziwych hookach React 19 (`createRoot` + `act` + `useCreativeTransactionController` + `createBrowserCreativeToolAdapter` + `CreativePlanExecutor` + `LuminaCommandEngine` + autozapis).
 - **CI PASS** — wykonywane automatycznie w GitHub Actions (`.github/workflows/windows-installer.yml`).
 - **WINDOWS/GPU PASS** — zweryfikowane na docelowym laptopie Windows 11 z żywym Andy AI Engine 0.7.0, Ollama i modelem `qwen3.5-9b-heretic`.
 - **USER ACCEPTANCE PASS** — potwierdzone ręcznie przez użytkownika w `PhotoClip Pro.exe`.
@@ -88,3 +89,16 @@ Legenda statusów:
 | A3-9 | Zadanie 7 #9: Oryginalne zdjęcie źródłowe (`activePhoto.src` / `imageSrc`) pozostaje nienaruszone | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** |
 | A3-10 | Zadanie 7 #10 + `STALE_STATE`: Edycja ręczna i komendy deterministyczne działają offline bez Engine, a zmiana ręczna w trakcie podglądu wyzwala `STALE_STATE` | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (`PhotoClip Pro.exe`) |
 | A3-11 | Zadanie 7 #11: Zbieranie kompletnej telemetrii (`contextBuildMs`, `qwenInferenceMs`, `planValidationMs`, `birefnetMs`, `previewRenderMs`, `totalMs`, `qwenCallCount`, `vramInfo`) | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts`) | **NOT TESTED** (pomiar realnego czasu RTX PRO 500 + WebGPU) |
+| A3-12 | **FIX-01**: Zamrożony `postPreviewSnapshot`, maszyna stanów (`IDLE→EXECUTING→PREVIEW_READY→COMMITTING→COMMITTED`), terminalna blokada rollbacku po `COMMITTED` oraz diagnostyka RAM (`CreativeTransactionDiagnostics`) | **HEADLESS/MOCK PASS** (`test-andy-creative-agent.ts` #9) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-1 | Scenariusz React #1: Wykonanie planu wieloetapowego -> `PREVIEW_READY` + zamrożenie `postPreviewSnapshot` bez zmiany historii Undo | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #1) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-2 | Scenariusz React #2: Zatwierdzenie rezultatu (`Zastosuj`) i brak powrotu obrazu do stanu początkowego po kolejnych rerenderach Reacta | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #2) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-3 | Scenariusz React #3: Brak automatycznego `STALE_STATE` rollback przy własnej zmianie `stateRevision` i `historyIndex` podczas commita | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #3) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-4 | Scenariusz React #4: Rozpoczęcie kolejnego polecenia Andy AI po zatwierdzeniu nie cofa wcześniej zatwierdzonych zmian | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #4) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-5 | Scenariusz React #5: Zamknięcie / przełączenie panelu Andy AI po zatwierdzeniu nie cofa zmian; raport pozostaje w osobnym stanie UI | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #5) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-6 | Scenariusz React #6: Pojedyncze `Undo` przywraca dokładny `prePreviewSnapshot` (bez maski, pierwotne tło i oświetlenie) | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #6) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-7 | Scenariusz React #7: Pojedyncze `Redo` przywraca dokładny `postPreviewSnapshot` (maska + tło `#1D4ED8` + oświetlenie) | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #7) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-8 | Scenariusz React #8: Ochrona przed podwójnym kliknięciem „Zastosuj” (równoległym i kolejnym) -> dokładnie 1 wspólny krok Undo | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #8) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-9 | Scenariusz React #9: Odrzucenie niezatwierdzonego podglądu przywraca `prePreviewSnapshot` bez zmiany historii Undo | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #9) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-10 | Scenariusz React #10: Przełączenie projektu podczas aktywnego podglądu (`PREVIEW_READY`) wyzwala `STALE_STATE` bez nadpisania nowego projektu starym snapshotem | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #10) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-11 | Scenariusz React #11: Brak autozapisu podglądu roboczego (`EXECUTING`/`PREVIEW_READY`); autozapis dopiero po `COMMITTED` | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #11) | **NOT TESTED** (`PhotoClip Pro.exe`) |
+| F01-12 | Scenariusz React #12: Ponowne otwarcie zapisanego projektu wiernie przywraca maskę, tło i korekcje | **REACT INTEGRATION PASS** (`test-andy-creative-react.ts` #12) | **NOT TESTED** (`PhotoClip Pro.exe`) |

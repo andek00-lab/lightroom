@@ -50,9 +50,15 @@ export interface BrowserCreativeAdapterHost {
   ensureImageLoaded: (src: string) => Promise<HTMLImageElement>;
   getRenderedCanvas: () => HTMLCanvasElement | null;
   commitSingleUndoSnapshot: (
-    snapshot: EditorSnapshot,
-    info: { plan: CreativeExecutionPlan; reportSummary: string }
+    postPreviewSnapshot: EditorSnapshot,
+    prePreviewSnapshot: EditorSnapshot,
+    info: { sessionId: string; plan: CreativeExecutionPlan; reportSummary: string }
   ) => void;
+  runSegmentationMaskOverride?: (
+    targetLayer: PhotoLayer,
+    args: BiRefNetStepArgs,
+    signal?: AbortSignal
+  ) => Promise<{ maskDataUrl: string; backend?: 'webgpu' | 'wasm'; summary?: string }>;
 }
 
 function cloneEditorSnapshot(snap: EditorSnapshot): EditorSnapshot {
@@ -148,6 +154,8 @@ export function createBrowserCreativeToolAdapter(
 
     captureWorkingSnapshot: () => snapshotFromRuntime(),
 
+    cloneSnapshot: (snapshot) => cloneEditorSnapshot(snapshot),
+
     restoreWorkingSnapshot: (snapshot) => {
       host.applyWorkingSnapshot(cloneEditorSnapshot(snapshot), true);
     },
@@ -181,29 +189,50 @@ export function createBrowserCreativeToolAdapter(
 
       let backendUsed: 'webgpu' | 'wasm' = 'wasm';
       try {
-        const session = await runBiRefNetSegmentation(
-          target.imageSrc,
-          (p) => onProgress?.(p.percent, p.stage),
-          signal,
-          'auto'
-        );
-        backendUsed = session.telemetry.backend;
+        let maskDataUrl: string;
+        let summaryText: string;
 
-        if (signal?.aborted) {
-          throw new CommandExecutionError(
-            'CANCELLED',
-            'Segmentacja BiRefNet została anulowana przez użytkownika.'
+        if (host.runSegmentationMaskOverride) {
+          onProgress?.(40, 'Segmentacja BiRefNet (test harness)...');
+          const res = await host.runSegmentationMaskOverride(target, args, signal);
+          if (signal?.aborted) {
+            throw new CommandExecutionError(
+              'CANCELLED',
+              'Segmentacja BiRefNet została anulowana przez użytkownika.'
+            );
+          }
+          backendUsed = res.backend ?? 'webgpu';
+          maskDataUrl = res.maskDataUrl;
+          summaryText =
+            res.summary ??
+            `Wygenerowano niedestrukcyjną maskę postaci (BiRefNet ${backendUsed.toUpperCase()}).`;
+          onProgress?.(100, 'Zakończono segmentację.');
+        } else {
+          const session = await runBiRefNetSegmentation(
+            target.imageSrc,
+            (p) => onProgress?.(p.percent, p.stage),
+            signal,
+            'auto'
           );
-        }
+          backendUsed = session.telemetry.backend;
 
-        const refined = refineBiRefNetAlpha(session, {
-          guidedMatting: args.guidedMatting,
-          smooth: args.smooth,
-          feather: args.feather,
-          defringe: args.defringe,
-          expand: args.expand,
-        });
-        const maskDataUrl = buildFullResBiRefNetMaskDataUrl(session, refined);
+          if (signal?.aborted) {
+            throw new CommandExecutionError(
+              'CANCELLED',
+              'Segmentacja BiRefNet została anulowana przez użytkownika.'
+            );
+          }
+
+          const refined = refineBiRefNetAlpha(session, {
+            guidedMatting: args.guidedMatting,
+            smooth: args.smooth,
+            feather: args.feather,
+            defringe: args.defringe,
+            expand: args.expand,
+          });
+          maskDataUrl = buildFullResBiRefNetMaskDataUrl(session, refined);
+          summaryText = `Wygenerowano niedestrukcyjną maskę postaci (BiRefNet ${backendUsed.toUpperCase()}, ${Math.round(session.telemetry.totalMs)} ms).`;
+        }
         await host.ensureImageLoaded(maskDataUrl).catch(() => {});
 
         if (signal?.aborted) {
@@ -229,7 +258,7 @@ export function createBrowserCreativeToolAdapter(
 
         return {
           backend: backendUsed,
-          summary: `Wygenerowano niedestrukcyjną maskę postaci (BiRefNet ${backendUsed.toUpperCase()}, ${Math.round(session.telemetry.totalMs)} ms).`,
+          summary: summaryText,
         };
       } catch (err) {
         if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
@@ -247,7 +276,9 @@ export function createBrowserCreativeToolAdapter(
         );
       } finally {
         // Release heavy ONNX worker session to free WebGPU VRAM for Qwen / Canvas 2D
-        releaseBiRefNetSession();
+        if (!host.runSegmentationMaskOverride) {
+          releaseBiRefNetSession();
+        }
       }
     },
 
@@ -310,8 +341,13 @@ export function createBrowserCreativeToolAdapter(
     },
 
     commitWorkingPreviewAsSingleUndo: async (info) => {
-      const finalSnap = snapshotFromRuntime();
-      host.commitSingleUndoSnapshot(finalSnap, info);
+      const frozenPost = cloneEditorSnapshot(info.postPreviewSnapshot);
+      const frozenPre = cloneEditorSnapshot(info.prePreviewSnapshot);
+      host.commitSingleUndoSnapshot(frozenPost, frozenPre, {
+        sessionId: info.sessionId,
+        plan: info.plan,
+        reportSummary: info.reportSummary,
+      });
     },
   };
 }

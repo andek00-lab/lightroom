@@ -1,6 +1,7 @@
 import {
   BackgroundReplaceStepArgs,
   BiRefNetStepArgs,
+  computeSnapshotChecksum,
   CreativeApplyAdjustmentsArgs,
   CreativeExecutionPlan,
   CreativeExecutionPlanSchema,
@@ -8,6 +9,8 @@ import {
   CreativePerformanceMetrics,
   CreativePlanStep,
   CreativeStepExecutionResult,
+  CreativeTransactionDiagnostics,
+  CreativeTransactionStatus,
 } from '../shared/creativeAgentContract';
 import { getPhotographyToolSpec } from '../shared/photographyToolRegistry';
 import { ADJUSTMENT_BOUNDS, CommandErrorCode, NumericAdjustmentKey } from '../shared/mcpContract';
@@ -29,6 +32,7 @@ export interface CreativeToolAdapter<TSnapshot = EditorSnapshot> {
   hasExistingSubjectMask: () => boolean;
   getStateGuard: () => ExpectedProjectStateGuard;
   captureWorkingSnapshot: () => TSnapshot;
+  cloneSnapshot?: (snapshot: TSnapshot) => TSnapshot;
   restoreWorkingSnapshot: (snapshot: TSnapshot) => Promise<void> | void;
   runBiRefNetSegmentation: (
     args: BiRefNetStepArgs,
@@ -52,18 +56,25 @@ export interface CreativeToolAdapter<TSnapshot = EditorSnapshot> {
   }>;
   renderWorkingPreview: (signal?: AbortSignal) => Promise<string | null>;
   commitWorkingPreviewAsSingleUndo: (info: {
+    sessionId: string;
     plan: CreativeExecutionPlan;
+    prePreviewSnapshot: TSnapshot;
+    postPreviewSnapshot: TSnapshot;
     reportSummary: string;
   }) => Promise<void> | void;
 }
 
 export interface CreativePreviewSession<TSnapshot = EditorSnapshot> {
+  sessionId: string;
+  status: CreativeTransactionStatus;
   plan: CreativeExecutionPlan;
   prePreviewSnapshot: TSnapshot;
+  postPreviewSnapshot: TSnapshot;
   prePreviewGuard: ExpectedProjectStateGuard;
   beforePreviewDataUrl: string | null;
   afterPreviewDataUrl: string | null;
   report: CreativeExecutionReport;
+  diagnostics: CreativeTransactionDiagnostics;
 }
 
 export function hasSubjectMaskOnLayers(layers: EditorLayer[]): boolean {
@@ -210,12 +221,91 @@ function guardsEqual(
   );
 }
 
+function cloneGenericSnapshot<TSnapshot>(
+  snapshot: TSnapshot,
+  customClone?: (snap: TSnapshot) => TSnapshot
+): TSnapshot {
+  if (customClone) return customClone(snapshot);
+  return JSON.parse(JSON.stringify(snapshot)) as TSnapshot;
+}
+
+function createSessionId(): string {
+  return `ctx-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+const ALLOWED_TRANSITIONS: Record<CreativeTransactionStatus, CreativeTransactionStatus[]> = {
+  IDLE: ['EXECUTING'],
+  EXECUTING: ['PREVIEW_READY', 'CANCELLING', 'FAILED'],
+  PREVIEW_READY: ['COMMITTING', 'DISCARDING'],
+  COMMITTING: ['COMMITTED', 'FAILED'],
+  COMMITTED: [],
+  DISCARDING: ['DISCARDED'],
+  DISCARDED: [],
+  CANCELLING: ['CANCELLED'],
+  CANCELLED: [],
+  FAILED: ['ROLLED_BACK'],
+  ROLLED_BACK: [],
+};
+
+function cloneDiagnostics(d: CreativeTransactionDiagnostics): CreativeTransactionDiagnostics {
+  return {
+    ...d,
+    transitions: d.transitions.map((t) => ({ ...t })),
+  };
+}
+
 export class CreativePlanExecutor {
   private readonly executedRequestIds = new Set<string>();
+  private readonly committedSessionIds = new Set<string>();
+  private readonly inFlightCommits = new Map<string, Promise<CreativeExecutionReport>>();
   private previewInProgress = false;
+  private lastDiagnostics: CreativeTransactionDiagnostics | null = null;
 
   hasExecutedRequest(requestId: string): boolean {
     return this.executedRequestIds.has(requestId);
+  }
+
+  hasCommittedSession(sessionId: string): boolean {
+    return this.committedSessionIds.has(sessionId);
+  }
+
+  getLastDiagnostics(): CreativeTransactionDiagnostics | null {
+    return this.lastDiagnostics ? cloneDiagnostics(this.lastDiagnostics) : null;
+  }
+
+  private transitionDiagnostics(
+    diag: CreativeTransactionDiagnostics,
+    to: CreativeTransactionStatus,
+    reason?: string
+  ): void {
+    const allowed = ALLOWED_TRANSITIONS[diag.status] ?? [];
+    if (!allowed.includes(to)) {
+      throw new CommandExecutionError(
+        'VALIDATION_ERROR',
+        `Niedozwolone przejście stanu transakcji ${diag.sessionId}: ${diag.status} → ${to}.`
+      );
+    }
+    const at = new Date().toISOString();
+    diag.transitions.push({
+      from: diag.status,
+      to,
+      at,
+      ...(reason ? { reason } : {}),
+    });
+    diag.status = to;
+    diag.updatedAt = at;
+    this.lastDiagnostics = cloneDiagnostics(diag);
+  }
+
+  private transitionSession<TSnapshot>(
+    session: CreativePreviewSession<TSnapshot>,
+    to: CreativeTransactionStatus,
+    reason?: string
+  ): void {
+    this.transitionDiagnostics(session.diagnostics, to, reason);
+    session.status = to;
+    session.report.transactionStatus = to;
+    session.report.transactionDiagnostics = cloneDiagnostics(session.diagnostics);
   }
 
   async executePreview<TSnapshot>(
@@ -273,6 +363,34 @@ export class CreativePlanExecutor {
     }
 
     const plan = validation.plan;
+    const sessionId = createSessionId();
+    const createdAt = new Date().toISOString();
+    const prePreviewSnapshot = cloneGenericSnapshot(
+      adapter.captureWorkingSnapshot(),
+      adapter.cloneSnapshot
+    );
+    const diagnostics: CreativeTransactionDiagnostics = {
+      sessionId,
+      planId: plan.plan_id,
+      requestId: plan.request_id,
+      status: 'IDLE',
+      transitions: [],
+      stateRevisionBefore: startGuard.stateRevision ?? null,
+      stateRevisionAfter: null,
+      historyIndexBefore: startGuard.historyIndex ?? null,
+      historyIndexAfter: null,
+      createdAt,
+      updatedAt: createdAt,
+      committedAt: null,
+      rollbackSource: null,
+      staleReason: null,
+      preSnapshotHash: computeSnapshotChecksum(prePreviewSnapshot),
+      postSnapshotHash: null,
+      finalRuntimeHash: null,
+    };
+
+    this.transitionDiagnostics(diagnostics, 'EXECUTING', 'start_preview_execution');
+
     const totalStart = nowMs();
     const stepResults: CreativeStepExecutionResult[] = plan.steps.map((s) => ({
       stepId: s.step_id,
@@ -283,7 +401,6 @@ export class CreativePlanExecutor {
       summary: s.expected_result,
     }));
 
-    const prePreviewSnapshot = adapter.captureWorkingSnapshot();
     const beforePreviewDataUrl = await adapter.renderWorkingPreview(opts.signal);
 
     let birefnetMs = 0;
@@ -310,16 +427,19 @@ export class CreativePlanExecutor {
           );
         }
 
-        // Verify no external manual history mutation happened while running
+        // Verify no external manual history mutation or project switch happened while running
         const currentGuard = adapter.getStateGuard();
         if (!guardsEqual(startGuard, currentGuard)) {
+          diagnostics.staleReason =
+            currentGuard.projectId !== startGuard.projectId
+              ? 'project_changed_during_execution'
+              : 'state_or_history_changed_during_execution';
           throw new CommandExecutionError(
             'STALE_STATE',
             'Stan projektu lub historia uległy zmianie w trakcie wykonywania planu.'
           );
         }
 
-        // Verify dependencies satisfied
         for (const depId of step.dependencies) {
           if (!completedStepIds.has(depId)) {
             throw new CommandExecutionError(
@@ -424,6 +544,14 @@ export class CreativePlanExecutor {
       previewRenderMs = roundMs(nowMs() - renderStart);
       opts.onProgress?.(100, 'Podgląd Przed / Po gotowy do weryfikacji');
 
+      // Zadanie 1: Capture complete, deeply cloned, frozen final snapshot BEFORE exposing preview
+      const postPreviewSnapshot = cloneGenericSnapshot(
+        adapter.captureWorkingSnapshot(),
+        adapter.cloneSnapshot
+      );
+      diagnostics.postSnapshotHash = computeSnapshotChecksum(postPreviewSnapshot);
+      this.transitionDiagnostics(diagnostics, 'PREVIEW_READY', 'preview_ready');
+
       const totalMs = roundMs(
         (opts.contextBuildMs ?? 0) +
           (opts.qwenInferenceMs ?? 0) +
@@ -449,6 +577,8 @@ export class CreativePlanExecutor {
       };
 
       const report: CreativeExecutionReport = {
+        sessionId,
+        transactionStatus: 'PREVIEW_READY',
         planId: plan.plan_id,
         requestId: plan.request_id,
         status: 'preview-ready',
@@ -456,45 +586,81 @@ export class CreativePlanExecutor {
         rollbackPerformed: false,
         undoStepCreated: false,
         metrics,
+        transactionDiagnostics: cloneDiagnostics(diagnostics),
       };
 
       return {
+        sessionId,
+        status: 'PREVIEW_READY',
         plan,
         prePreviewSnapshot,
+        postPreviewSnapshot,
         prePreviewGuard: startGuard,
         beforePreviewDataUrl,
         afterPreviewDataUrl,
         report,
+        diagnostics,
       };
     } catch (err) {
-      // Automatic deterministic rollback of working state
-      try {
-        await adapter.restoreWorkingSnapshot(prePreviewSnapshot);
-        rollbackPerformed = true;
-        for (const s of stepResults) {
-          if (s.status === 'completed') {
-            s.status = 'rolled_back';
-          }
-        }
-        opts.onStepUpdate?.([...stepResults]);
-      } catch {
-        rollbackPerformed = false;
-      }
-
       const code: CommandErrorCode =
         err instanceof CommandExecutionError
           ? err.code
           : opts.signal?.aborted
             ? 'CANCELLED'
             : 'EXECUTION_ERROR';
+
+      const isCancel = code === 'CANCELLED';
+      if (diagnostics.status === 'EXECUTING') {
+        this.transitionDiagnostics(
+          diagnostics,
+          isCancel ? 'CANCELLING' : 'FAILED',
+          isCancel ? 'execution_cancelled' : `execution_failed:${code}`
+        );
+      }
+
+      // Cross-project safety: NEVER restore previous project's snapshot if active project changed
+      const liveGuard = adapter.getStateGuard();
+      if (liveGuard.projectId === startGuard.projectId) {
+        try {
+          await adapter.restoreWorkingSnapshot(
+            cloneGenericSnapshot(prePreviewSnapshot, adapter.cloneSnapshot)
+          );
+          rollbackPerformed = true;
+          diagnostics.rollbackSource = isCancel
+            ? 'execute:abort_rollback'
+            : `execute:error_rollback:${code}`;
+          for (const s of stepResults) {
+            if (s.status === 'completed') {
+              s.status = 'rolled_back';
+            }
+          }
+          opts.onStepUpdate?.([...stepResults]);
+        } catch {
+          rollbackPerformed = false;
+          diagnostics.rollbackSource = 'execute:rollback_failed';
+        }
+      } else {
+        rollbackPerformed = false;
+        diagnostics.staleReason = diagnostics.staleReason ?? 'project_changed_during_execution';
+        diagnostics.rollbackSource = 'execute:project_changed_skip_restore';
+      }
+
+      if (diagnostics.status === 'CANCELLING') {
+        this.transitionDiagnostics(diagnostics, 'CANCELLED', 'cancelled_cleanly');
+      } else if (diagnostics.status === 'FAILED') {
+        this.transitionDiagnostics(diagnostics, 'ROLLED_BACK', 'rolled_back_after_failure');
+      }
+
       const msg =
         err instanceof Error
           ? err.message
           : 'Nie udało się wykonać planu wieloetapowego.';
 
       throw new CommandExecutionError(code, msg, {
+        sessionId,
         rollbackPerformed,
         steps: stepResults,
+        diagnostics: cloneDiagnostics(diagnostics),
       });
     } finally {
       this.previewInProgress = false;
@@ -503,8 +669,31 @@ export class CreativePlanExecutor {
 
   async commitPreview<TSnapshot>(
     session: CreativePreviewSession<TSnapshot>,
-    adapter: CreativeToolAdapter<TSnapshot>
+    adapter: CreativeToolAdapter<TSnapshot>,
+    opts: { idempotent?: boolean } = {}
   ): Promise<CreativeExecutionReport> {
+    // Coalesce concurrent double-click commits for the same in-flight session
+    if (session.status === 'COMMITTING') {
+      const pending = this.inFlightCommits.get(session.sessionId);
+      if (pending) {
+        return pending;
+      }
+    }
+
+    // Terminal state COMMITTED protection
+    if (
+      session.status === 'COMMITTED' ||
+      this.committedSessionIds.has(session.sessionId)
+    ) {
+      if (opts.idempotent) {
+        return session.report;
+      }
+      throw new CommandExecutionError(
+        'DUPLICATE_REQUEST',
+        `Plan dla żądania ${session.plan.request_id} został już zastosowany.`
+      );
+    }
+
     if (this.executedRequestIds.has(session.plan.request_id)) {
       throw new CommandExecutionError(
         'DUPLICATE_REQUEST',
@@ -512,46 +701,214 @@ export class CreativePlanExecutor {
       );
     }
 
-    const currentGuard = adapter.getStateGuard();
-    if (!guardsEqual(session.prePreviewGuard, currentGuard)) {
-      await adapter.restoreWorkingSnapshot(session.prePreviewSnapshot);
+    if (session.status !== 'PREVIEW_READY') {
       throw new CommandExecutionError(
-        'STALE_STATE',
-        'Projekt zmienił się przed zatwierdzeniem podglądu — przywrócono spójny stan bazowy.'
+        'VALIDATION_ERROR',
+        `Sesja podglądu (${session.sessionId}) jest w stanie ${session.status} i nie może zostać zatwierdzona.`
       );
     }
 
-    const summary = session.plan.steps.map((s) => s.title).join(' → ');
-    await adapter.commitWorkingPreviewAsSingleUndo({
-      plan: session.plan,
-      reportSummary: summary,
-    });
+    const currentGuard = adapter.getStateGuard();
+    if (!guardsEqual(session.prePreviewGuard, currentGuard)) {
+      const projectChanged = currentGuard.projectId !== session.prePreviewGuard.projectId;
+      session.diagnostics.staleReason = projectChanged
+        ? 'project_changed_before_commit'
+        : 'state_or_history_changed_before_commit';
+      this.transitionSession(
+        session,
+        'DISCARDING',
+        session.diagnostics.staleReason
+      );
+      if (!projectChanged) {
+        await adapter.restoreWorkingSnapshot(
+          cloneGenericSnapshot(session.prePreviewSnapshot, adapter.cloneSnapshot)
+        );
+        session.diagnostics.rollbackSource = 'commit_guard:stale_state_restored';
+      } else {
+        session.diagnostics.rollbackSource = 'commit_guard:project_changed_skip_restore';
+      }
+      this.transitionSession(session, 'DISCARDED', 'stale_state_before_commit');
+      throw new CommandExecutionError(
+        'STALE_STATE',
+        projectChanged
+          ? 'Projekt został zmieniony przed zatwierdzeniem — nie nadpisano nowego projektu.'
+          : 'Projekt zmienił się przed zatwierdzeniem podglądu — przywrócono spójny stan bazowy.'
+      );
+    }
 
-    this.executedRequestIds.add(session.plan.request_id);
+    // Atomic state machine transition PREVIEW_READY -> COMMITTING
+    this.transitionSession(session, 'COMMITTING', 'commit_started');
 
-    return {
-      ...session.report,
-      status: 'committed',
-      rollbackPerformed: false,
-      undoStepCreated: true,
-    };
+    const commitPromise = (async (): Promise<CreativeExecutionReport> => {
+      try {
+        const frozenPost = cloneGenericSnapshot(
+          session.postPreviewSnapshot,
+          adapter.cloneSnapshot
+        );
+        const frozenPre = cloneGenericSnapshot(
+          session.prePreviewSnapshot,
+          adapter.cloneSnapshot
+        );
+        const summary = session.plan.steps.map((s) => s.title).join(' → ');
+
+        await adapter.commitWorkingPreviewAsSingleUndo({
+          sessionId: session.sessionId,
+          plan: session.plan,
+          prePreviewSnapshot: frozenPre,
+          postPreviewSnapshot: frozenPost,
+          reportSummary: summary,
+        });
+
+        const postCommitGuard = adapter.getStateGuard();
+        const finalRuntime = adapter.captureWorkingSnapshot();
+        session.diagnostics.stateRevisionAfter = postCommitGuard.stateRevision ?? null;
+        session.diagnostics.historyIndexAfter = postCommitGuard.historyIndex ?? null;
+        session.diagnostics.committedAt = new Date().toISOString();
+        session.diagnostics.finalRuntimeHash = computeSnapshotChecksum(finalRuntime);
+
+        this.committedSessionIds.add(session.sessionId);
+        this.executedRequestIds.add(session.plan.request_id);
+        this.transitionSession(session, 'COMMITTED', 'committed_single_undo');
+
+        const committedReport: CreativeExecutionReport = {
+          ...session.report,
+          sessionId: session.sessionId,
+          transactionStatus: 'COMMITTED',
+          status: 'committed',
+          rollbackPerformed: false,
+          undoStepCreated: true,
+          transactionDiagnostics: cloneDiagnostics(session.diagnostics),
+        };
+        session.report = committedReport;
+        return committedReport;
+      } catch (commitErr) {
+        this.transitionSession(session, 'FAILED', 'mid_commit_error');
+        const liveGuard = adapter.getStateGuard();
+        if (liveGuard.projectId === session.prePreviewGuard.projectId) {
+          try {
+            await adapter.restoreWorkingSnapshot(
+              cloneGenericSnapshot(session.prePreviewSnapshot, adapter.cloneSnapshot)
+            );
+            session.diagnostics.rollbackSource = 'commit:mid_commit_error_rollback';
+          } catch {
+            session.diagnostics.rollbackSource = 'commit:mid_commit_rollback_failed';
+          }
+        } else {
+          session.diagnostics.staleReason = 'project_changed_during_commit_error';
+          session.diagnostics.rollbackSource = 'commit:project_changed_skip_restore';
+        }
+        this.transitionSession(session, 'ROLLED_BACK', 'commit_rolled_back');
+        throw commitErr;
+      } finally {
+        this.inFlightCommits.delete(session.sessionId);
+      }
+    })();
+
+    this.inFlightCommits.set(session.sessionId, commitPromise);
+    return commitPromise;
   }
 
   async discardPreview<TSnapshot>(
     session: CreativePreviewSession<TSnapshot>,
-    adapter: CreativeToolAdapter<TSnapshot>
+    adapter: CreativeToolAdapter<TSnapshot>,
+    opts: { reason?: string } = {}
   ): Promise<CreativeExecutionReport> {
-    await adapter.restoreWorkingSnapshot(session.prePreviewSnapshot);
+    // Zadanie 2: COMMITTED (and COMMITTING) NEVER roll back!
+    if (
+      session.status === 'COMMITTED' ||
+      session.status === 'COMMITTING' ||
+      this.committedSessionIds.has(session.sessionId)
+    ) {
+      return session.report;
+    }
+
+    // Idempotent for already-terminal non-committed states
+    if (
+      session.status === 'DISCARDING' ||
+      session.status === 'DISCARDED' ||
+      session.status === 'CANCELLING' ||
+      session.status === 'CANCELLED' ||
+      session.status === 'ROLLED_BACK'
+    ) {
+      return session.report;
+    }
+
+    if (session.status !== 'PREVIEW_READY') {
+      return session.report;
+    }
+
+    this.transitionSession(session, 'DISCARDING', opts.reason ?? 'discard_preview');
+
+    const liveGuard = adapter.getStateGuard();
+    const sameProject = liveGuard.projectId === session.prePreviewGuard.projectId;
+    let rollbackPerformed = false;
+
+    if (sameProject) {
+      await adapter.restoreWorkingSnapshot(
+        cloneGenericSnapshot(session.prePreviewSnapshot, adapter.cloneSnapshot)
+      );
+      rollbackPerformed = true;
+      session.diagnostics.rollbackSource = opts.reason ?? 'discard_preview';
+    } else {
+      session.diagnostics.staleReason = 'project_changed_before_discard';
+      session.diagnostics.rollbackSource = 'discard:project_changed_skip_restore';
+    }
+
     const rolledSteps: CreativeStepExecutionResult[] = session.report.steps.map((s) =>
       s.status === 'completed' ? { ...s, status: 'rolled_back' } : s
     );
 
-    return {
+    this.transitionSession(session, 'DISCARDED', opts.reason ?? 'discarded');
+
+    const discardedReport: CreativeExecutionReport = {
       ...session.report,
+      sessionId: session.sessionId,
+      transactionStatus: 'DISCARDED',
       status: 'discarded',
       steps: rolledSteps,
-      rollbackPerformed: true,
+      rollbackPerformed,
       undoStepCreated: false,
+      transactionDiagnostics: cloneDiagnostics(session.diagnostics),
     };
+    session.report = discardedReport;
+    return discardedReport;
+  }
+
+  /**
+   * Used when an external project switch or manual Undo/Redo already replaced
+   * workspace state: marks an active PREVIEW_READY session stale/discarded
+   * WITHOUT overwriting the new workspace with prePreviewSnapshot.
+   */
+  markStaleWithoutRestore<TSnapshot>(
+    session: CreativePreviewSession<TSnapshot>,
+    reason: string
+  ): CreativeExecutionReport {
+    if (
+      session.status === 'COMMITTED' ||
+      session.status === 'COMMITTING' ||
+      this.committedSessionIds.has(session.sessionId)
+    ) {
+      return session.report;
+    }
+    if (session.status !== 'PREVIEW_READY') {
+      return session.report;
+    }
+
+    session.diagnostics.staleReason = reason;
+    session.diagnostics.rollbackSource = `stale_without_restore:${reason}`;
+    this.transitionSession(session, 'DISCARDING', reason);
+    this.transitionSession(session, 'DISCARDED', `stale:${reason}`);
+
+    const report: CreativeExecutionReport = {
+      ...session.report,
+      sessionId: session.sessionId,
+      transactionStatus: 'DISCARDED',
+      status: 'discarded',
+      rollbackPerformed: false,
+      undoStepCreated: false,
+      transactionDiagnostics: cloneDiagnostics(session.diagnostics),
+    };
+    session.report = report;
+    return report;
   }
 }

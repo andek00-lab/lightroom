@@ -139,20 +139,32 @@ import {
   AndyAssistantRequestError,
 } from './engine/andyAssistantClient';
 import {
-  CreativeExecutionPlan,
-  CreativeStepExecutionResult,
-  CreativeStudioBlueprint,
-  TaskRouteKind,
   buildCreativeExecutionPlan,
   routePhotographyTask,
 } from './shared/creativeAgentContract';
+import { hasSubjectMaskOnLayers } from './engine/planExecutor';
 import {
-  CreativePlanExecutor,
-  CreativePreviewSession,
-  hasSubjectMaskOnLayers,
-} from './engine/planExecutor';
-import { createBrowserCreativeToolAdapter } from './engine/creativeBrowserAdapter';
+  CreativeRuntimeSnapshotState,
+  useCreativeTransactionController,
+} from './engine/useCreativeTransactionController';
 import { AndyCreativePreviewUiData } from './components/AndyAssistantPanel';
+import {
+  AIProviderId,
+  AIProviderTiming,
+  AIProvidersStatusResponse,
+} from './shared/aiProviderContract';
+import {
+  AIProviderClient,
+  AIProviderClientError,
+} from './engine/providers/aiProviderClient';
+import {
+  AIProviderRegistry,
+  AIProviderRouter,
+} from './engine/aiProviderRegistry';
+import { ChatGPTSubscriptionProvider } from './engine/providers/chatgptSubscriptionProvider';
+import { GeminiProvider } from './engine/providers/geminiProvider';
+import { AndyLocalProvider } from './engine/providers/andyLocalProvider';
+import { CreativePlanService } from './engine/creativePlanService';
 
 const STORAGE_KEYS = {
   colors: 'lumina_custom_colors_v1',
@@ -388,43 +400,62 @@ export default function App() {
   if (!andyClientRef.current) {
     andyClientRef.current = new AndyAssistantClient();
   }
+  const [providerStatus, setProviderStatus] = useState<AIProvidersStatusResponse | null>(null);
+  const [selectedProviderId, setSelectedProviderId] = useState<AIProviderId>('andy-local');
+  const [providerBusy, setProviderBusy] = useState(false);
+  const [wantCloudImagePreview, setWantCloudImagePreview] = useState(false);
+  const [lastProviderTiming, setLastProviderTiming] = useState<AIProviderTiming | null>(null);
+  const [lastProviderMeta, setLastProviderMeta] = useState<{
+    providerId: AIProviderId;
+    modelId: string;
+    imageAttached: boolean;
+  } | null>(null);
+
+  const aiProviderClientRef = useRef<AIProviderClient | null>(null);
+  const aiProviderRegistryRef = useRef<AIProviderRegistry | null>(null);
+  const aiProviderRouterRef = useRef<AIProviderRouter | null>(null);
+  const creativePlanServiceRef = useRef<CreativePlanService | null>(null);
+  const activeCloudRequestIdRef = useRef<string | null>(null);
+  if (!aiProviderClientRef.current) {
+    const pClient = new AIProviderClient();
+    const registry = new AIProviderRegistry();
+    registry.register(new ChatGPTSubscriptionProvider(pClient));
+    registry.register(new GeminiProvider(pClient));
+    registry.register(new AndyLocalProvider(andyClientRef.current));
+    const router = new AIProviderRouter(registry);
+    aiProviderClientRef.current = pClient;
+    aiProviderRegistryRef.current = registry;
+    aiProviderRouterRef.current = router;
+    creativePlanServiceRef.current = new CreativePlanService(router);
+  }
+
   const andyExpectedStateRef = useRef<ExpectedProjectStateGuard | null>(null);
   const andyJobAbortRef = useRef<AbortController | null>(null);
   const andyStaleCancelRef = useRef<boolean>(false);
   const andyApprovalResolveRef = useRef<((approved: boolean) => void) | null>(null);
 
-  // LUMINA-ANDY-03 Creative Agent Foundation state & working-preview tracking
-  const creativeAppliedSnapRef = useRef<EditorSnapshot | null>(null);
-  const creativeExecutorRef = useRef<CreativePlanExecutor | null>(null);
-  if (!creativeExecutorRef.current) {
-    creativeExecutorRef.current = new CreativePlanExecutor();
-  }
-  const creativeAbortRef = useRef<AbortController | null>(null);
-  const [andyRouteNotice, setAndyRouteNotice] = useState<{
-    route: TaskRouteKind;
-    reason: string;
-    qwenCallCount: number;
-  } | null>(null);
-  const [andyCreativePlan, setAndyCreativePlan] = useState<CreativeExecutionPlan | null>(null);
-  const [andyCreativeMeta, setAndyCreativeMeta] = useState<{
-    contextBuildMs: number;
-    qwenInferenceMs: number;
-    qwenCallCount: number;
-    qwenDeviceUsed: string | null;
-  } | null>(null);
-  const [andyCreativeStepResults, setAndyCreativeStepResults] = useState<
-    CreativeStepExecutionResult[]
-  >([]);
-  const [andyCreativeProgress, setAndyCreativeProgress] = useState<{
-    pct: number;
-    stage: string;
-  } | null>(null);
-  const [andyCreativePreviewSession, setAndyCreativePreviewSession] =
-    useState<CreativePreviewSession<EditorSnapshot> | null>(null);
-  const andyCreativePreviewRef = useRef<CreativePreviewSession<EditorSnapshot> | null>(null);
-  andyCreativePreviewRef.current = andyCreativePreviewSession;
-  const [andyCreativeBlueprint, setAndyCreativeBlueprint] =
-    useState<CreativeStudioBlueprint | null>(null);
+  // LUMINA-ANDY-03-FIX-01 Creative Transaction Controller bridge refs & synchronous runtime ref
+  const isCreativeWorkingOrPreviewActiveRef = useRef<() => boolean>(() => false);
+  const disarmCreativeOnManualHistoryRef = useRef<(reason: string) => void>(() => {});
+  const disarmCreativeOnProjectSwitchRef = useRef<(reason: string) => void>(() => {});
+  const runtimeSnapshotRef = useRef<CreativeRuntimeSnapshotState>({
+    activeProjectId,
+    activePhoto: photos.find((p) => p.id === activePhotoId) ?? photos[0] ?? null,
+    activeTemplateId,
+    canvasWidth,
+    canvasHeight,
+    lightroom,
+    retouch,
+    background,
+    layers,
+    layerGroups,
+    guides,
+    histogram,
+    landmarks,
+    mcpSettings,
+    historyIndex: historyIdxRef.current,
+    stateRevision: stateRevisionRef.current,
+  });
 
   const showToast = useCallback((text: string, type: 'info' | 'error' = 'info') => {
     setToast({ text, type });
@@ -521,17 +552,23 @@ export default function App() {
     };
   }, []);
 
-  // Build & save current project into "Ostatnie"
+  // Build & save current project into "Ostatnie" (always uses synchronous runtimeSnapshotRef; blocks silent autosave of uncommitted working preview)
   const persistCurrentProject = useCallback(
     (silent = true) => {
-      if (layers.length === 0) return;
-      const photo = photos.find((p) => p.id === activePhotoId) ?? photos[0];
-      const tpl = CANVAS_TEMPLATES.find((t) => t.id === activeTemplateId) ?? CANVAS_TEMPLATES[0];
+      if (silent && isCreativeWorkingOrPreviewActiveRef.current()) {
+        return;
+      }
+      const cur = runtimeSnapshotRef.current;
+      if (cur.layers.length === 0) return;
+      const photo =
+        cur.activePhoto ?? photos.find((p) => p.id === activePhotoId) ?? photos[0];
+      const tpl =
+        CANVAS_TEMPLATES.find((t) => t.id === cur.activeTemplateId) ?? CANVAS_TEMPLATES[0];
       if (!photo) return;
 
       const thumbnail = createCanvasThumbnail(latestCanvasRef.current, photo.src);
       const project: RecentProject = {
-        id: activeProjectId,
+        id: cur.activeProjectId,
         name: photo.name,
         updatedAt: Date.now(),
         thumbnail,
@@ -539,17 +576,17 @@ export default function App() {
         photoName: photo.name,
         photoSrc: photo.src,
         cameraMeta: photo.cameraMeta,
-        templateId: activeTemplateId,
+        templateId: cur.activeTemplateId,
         templateRatioLabel: tpl.ratioLabel,
-        canvasWidth,
-        canvasHeight,
-        lightroom: JSON.parse(JSON.stringify(lightroom)),
-        retouch: { ...retouch },
-        landmarks: JSON.parse(JSON.stringify(landmarks)),
-        background: JSON.parse(JSON.stringify(background)),
-        layers: JSON.parse(JSON.stringify(layers)),
-        layerGroups: JSON.parse(JSON.stringify(layerGroups)),
-        guides: JSON.parse(JSON.stringify(guides)),
+        canvasWidth: cur.canvasWidth,
+        canvasHeight: cur.canvasHeight,
+        lightroom: JSON.parse(JSON.stringify(cur.lightroom)),
+        retouch: { ...cur.retouch },
+        landmarks: JSON.parse(JSON.stringify(cur.landmarks ?? landmarks)),
+        background: JSON.parse(JSON.stringify(cur.background)),
+        layers: JSON.parse(JSON.stringify(cur.layers)),
+        layerGroups: JSON.parse(JSON.stringify(cur.layerGroups)),
+        guides: JSON.parse(JSON.stringify(cur.guides)),
       };
 
       setRecentProjects((prev) =>
@@ -560,22 +597,7 @@ export default function App() {
         showToast(`Zapisano projekt „${project.name}” w Ostatnich.`);
       }
     },
-    [
-      activeProjectId,
-      activePhotoId,
-      activeTemplateId,
-      background,
-      canvasHeight,
-      canvasWidth,
-      guides,
-      landmarks,
-      layerGroups,
-      layers,
-      lightroom,
-      photos,
-      retouch,
-      showToast,
-    ]
+    [activePhotoId, landmarks, photos, showToast]
   );
 
   const persistCurrentProjectRef = useRef(persistCurrentProject);
@@ -584,10 +606,20 @@ export default function App() {
   const autoSaveEnabledRef = useRef(preferences.autoSaveRecent);
   autoSaveEnabledRef.current = preferences.autoSaveRecent;
 
+  const cancelPendingAutoSave = useCallback(() => {
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+  }, []);
+
   const scheduleAutoSave = useCallback(() => {
     if (!autoSaveEnabledRef.current) return;
+    if (isCreativeWorkingOrPreviewActiveRef.current()) return;
     if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
     autoSaveTimerRef.current = window.setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      if (isCreativeWorkingOrPreviewActiveRef.current()) return;
       persistCurrentProjectRef.current(true);
     }, 260);
   }, []);
@@ -614,8 +646,7 @@ export default function App() {
     scheduleAutoSave();
   }, [activeTemplateId, canvasWidth, canvasHeight, lightroom, retouch, background, layers, layerGroups, guides, scheduleAutoSave]);
 
-  const applySnapshot = useCallback((snap: EditorSnapshot) => {
-    const s = cloneSnapshot(snap);
+  const applySnapshotDirect = useCallback((s: EditorSnapshot) => {
     setActiveTemplateId(s.templateId);
     setCanvasWidth(s.canvasWidth);
     setCanvasHeight(s.canvasHeight);
@@ -635,30 +666,73 @@ export default function App() {
     );
   }, []);
 
+  const applySnapshot = useCallback(
+    (snap: EditorSnapshot) => {
+      applySnapshotDirect(cloneSnapshot(snap));
+    },
+    [applySnapshotDirect]
+  );
+
   const handleUndo = useCallback(() => {
     if (historyIdxRef.current <= 0) return false;
+    disarmCreativeOnManualHistoryRef.current('manual_undo');
     historyIdxRef.current -= 1;
-    applySnapshot(historyRef.current[historyIdxRef.current]);
+    const cloned = cloneSnapshot(historyRef.current[historyIdxRef.current]);
+    cloned.layerGroups = cloned.layerGroups ?? [];
+    cloned.guides = cloned.guides ?? [];
+    runtimeSnapshotRef.current.activeTemplateId = cloned.templateId;
+    runtimeSnapshotRef.current.canvasWidth = cloned.canvasWidth;
+    runtimeSnapshotRef.current.canvasHeight = cloned.canvasHeight;
+    runtimeSnapshotRef.current.lightroom = cloned.lightroom;
+    runtimeSnapshotRef.current.retouch = cloned.retouch;
+    runtimeSnapshotRef.current.background = cloned.background;
+    runtimeSnapshotRef.current.layers = cloned.layers;
+    runtimeSnapshotRef.current.layerGroups = cloned.layerGroups;
+    runtimeSnapshotRef.current.guides = cloned.guides;
+    stateRevisionRef.current += 1;
+    runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
+    runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
+    applySnapshotDirect(cloned);
     setHistoryTick((t) => t + 1);
+    scheduleAutoSave();
     return true;
-  }, [applySnapshot]);
+  }, [applySnapshotDirect, scheduleAutoSave]);
 
   const handleRedo = useCallback(() => {
     if (historyIdxRef.current >= historyRef.current.length - 1) return false;
+    disarmCreativeOnManualHistoryRef.current('manual_redo');
     historyIdxRef.current += 1;
-    applySnapshot(historyRef.current[historyIdxRef.current]);
+    const cloned = cloneSnapshot(historyRef.current[historyIdxRef.current]);
+    cloned.layerGroups = cloned.layerGroups ?? [];
+    cloned.guides = cloned.guides ?? [];
+    runtimeSnapshotRef.current.activeTemplateId = cloned.templateId;
+    runtimeSnapshotRef.current.canvasWidth = cloned.canvasWidth;
+    runtimeSnapshotRef.current.canvasHeight = cloned.canvasHeight;
+    runtimeSnapshotRef.current.lightroom = cloned.lightroom;
+    runtimeSnapshotRef.current.retouch = cloned.retouch;
+    runtimeSnapshotRef.current.background = cloned.background;
+    runtimeSnapshotRef.current.layers = cloned.layers;
+    runtimeSnapshotRef.current.layerGroups = cloned.layerGroups;
+    runtimeSnapshotRef.current.guides = cloned.guides;
+    stateRevisionRef.current += 1;
+    runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
+    runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
+    applySnapshotDirect(cloned);
     setHistoryTick((t) => t + 1);
+    scheduleAutoSave();
     return true;
-  }, [applySnapshot]);
+  }, [applySnapshotDirect, scheduleAutoSave]);
 
   // Load selected photo into studio canvas (starts a fresh project session)
   const initializePhotoWorkspace = useCallback(
     async (photo: SamplePhoto) => {
       try {
         const img = await ensureImageLoaded(photo.src);
+        disarmCreativeOnProjectSwitchRef.current('project_changed');
+        const nextProjectId = makeId('proj');
         setOriginalImageEl(img);
         setActivePhotoId(photo.id);
-        setActiveProjectId(makeId('proj'));
+        setActiveProjectId(nextProjectId);
 
         // Compute clean natural canvas size capped at 1200px working side for 'original'
         const scale = Math.min(1, 1200 / Math.max(img.naturalWidth, img.naturalHeight));
@@ -687,6 +761,10 @@ export default function App() {
         const freshLr: LightroomSettings = JSON.parse(JSON.stringify(DEFAULT_LIGHTROOM));
         const freshRt: FaceRetouchSettings = { ...DEFAULT_RETOUCH };
         const freshBg: BackgroundSettings = { ...DEFAULT_BACKGROUND };
+        const freshLayers: EditorLayer[] = [mainLayer];
+        const freshLandmarks: FaceLandmarks = photo.defaultFaceLandmarks
+          ? photo.defaultFaceLandmarks
+          : { ...DEFAULT_FACE_LANDMARKS, detected: false };
 
         basePhotoCacheRef.current.clear();
         setActiveTemplateId('original');
@@ -695,7 +773,7 @@ export default function App() {
         setLightroom(freshLr);
         setRetouch(freshRt);
         setBackground(freshBg);
-        setLayers([mainLayer]);
+        setLayers(freshLayers);
         setLayerGroups([]);
         setGuides([]);
         setSelectedLayerId(mainLayer.id);
@@ -709,14 +787,9 @@ export default function App() {
         setIsDraggingRelight(false);
         setMaskBrush((prev) => ({ ...prev, active: false, layerId: null }));
         setBeforeAfter({ enabled: false, mode: 'split', position: 50 });
+        setLandmarks(freshLandmarks);
 
-        if (photo.defaultFaceLandmarks) {
-          setLandmarks(photo.defaultFaceLandmarks);
-        } else {
-          setLandmarks({ ...DEFAULT_FACE_LANDMARKS, detected: false });
-        }
-
-        // Seed history
+        // Seed history & sync runtime ref atomically
         const snap: EditorSnapshot = cloneSnapshot({
           templateId: 'original',
           canvasWidth: cw,
@@ -724,12 +797,30 @@ export default function App() {
           lightroom: freshLr,
           retouch: freshRt,
           background: freshBg,
-          layers: [mainLayer],
+          layers: freshLayers,
           layerGroups: [],
           guides: [],
         });
         historyRef.current = [snap];
         historyIdxRef.current = 0;
+        stateRevisionRef.current += 1;
+        runtimeSnapshotRef.current = {
+          ...runtimeSnapshotRef.current,
+          activeProjectId: nextProjectId,
+          activePhoto: photo,
+          activeTemplateId: 'original',
+          canvasWidth: cw,
+          canvasHeight: ch,
+          lightroom: freshLr,
+          retouch: freshRt,
+          background: freshBg,
+          layers: freshLayers,
+          layerGroups: [],
+          guides: [],
+          landmarks: freshLandmarks,
+          historyIndex: 0,
+          stateRevision: stateRevisionRef.current,
+        };
         setHistoryTick((t) => t + 1);
       } catch (err) {
         console.error(err);
@@ -1024,15 +1115,18 @@ export default function App() {
         if (project.background?.imageSrc) extraSrcs.add(project.background.imageSrc);
         await Promise.allSettled(Array.from(extraSrcs).map((src) => ensureImageLoaded(src)));
 
+        // Disarm any active creative preview from the previous project WITHOUT restoring old snapshot over this one
+        disarmCreativeOnProjectSwitchRef.current('project_changed');
+
+        const restoredPhoto: SamplePhoto = {
+          id: project.photoId,
+          name: project.photoName,
+          src: project.photoSrc,
+          category: 'Import',
+          cameraMeta: project.cameraMeta,
+        };
         setPhotos((prev) => {
           if (prev.some((p) => p.id === project.photoId)) return prev;
-          const restoredPhoto: SamplePhoto = {
-            id: project.photoId,
-            name: project.photoName,
-            src: project.photoSrc,
-            category: 'Import',
-            cameraMeta: project.cameraMeta,
-          };
           return [restoredPhoto, ...prev];
         });
 
@@ -1043,20 +1137,26 @@ export default function App() {
         setActiveTemplateId(project.templateId);
         setCanvasWidth(project.canvasWidth);
         setCanvasHeight(project.canvasHeight);
-        setLightroom(JSON.parse(JSON.stringify(project.lightroom)));
-        setSelectedLightId(project.lightroom.studioLights?.[0]?.id ?? null);
-        setIsDraggingRelight(false);
-        setRetouch({ ...project.retouch });
-        setLandmarks({ ...project.landmarks });
-        setBackground(JSON.parse(JSON.stringify(project.background)));
+
+        const restoredLr: LightroomSettings = JSON.parse(JSON.stringify(project.lightroom));
+        const restoredRt: FaceRetouchSettings = { ...project.retouch };
+        const restoredLandmarks: FaceLandmarks = { ...project.landmarks };
+        const restoredBg: BackgroundSettings = JSON.parse(JSON.stringify(project.background));
         const restoredLayers: EditorLayer[] = JSON.parse(JSON.stringify(project.layers));
         const restoredGroups: LayerGroup[] = JSON.parse(JSON.stringify(project.layerGroups ?? []));
         const restoredGuides: CanvasGuide[] = JSON.parse(JSON.stringify(project.guides ?? []));
+
+        setLightroom(restoredLr);
+        setSelectedLightId(restoredLr.studioLights?.[0]?.id ?? null);
+        setIsDraggingRelight(false);
+        setRetouch(restoredRt);
+        setLandmarks(restoredLandmarks);
+        setBackground(restoredBg);
         setLayers(restoredLayers);
         setLayerGroups(restoredGroups);
         setGuides(restoredGuides);
         setSelectedLayerId(restoredLayers[restoredLayers.length - 1]?.id ?? null);
-        setSelectedAdjMaskId(project.lightroom.adjustmentMasks?.[0]?.id ?? null);
+        setSelectedAdjMaskId(restoredLr.adjustmentMasks?.[0]?.id ?? null);
         setMaskBrush((prev) => ({ ...prev, active: false, layerId: null }));
         setBeforeAfter({ enabled: false, mode: 'split', position: 50 });
 
@@ -1064,15 +1164,33 @@ export default function App() {
           templateId: project.templateId,
           canvasWidth: project.canvasWidth,
           canvasHeight: project.canvasHeight,
-          lightroom: project.lightroom,
-          retouch: project.retouch,
-          background: project.background,
+          lightroom: restoredLr,
+          retouch: restoredRt,
+          background: restoredBg,
           layers: restoredLayers,
           layerGroups: restoredGroups,
           guides: restoredGuides,
         });
         historyRef.current = [snap];
         historyIdxRef.current = 0;
+        stateRevisionRef.current += 1;
+        runtimeSnapshotRef.current = {
+          ...runtimeSnapshotRef.current,
+          activeProjectId: project.id,
+          activePhoto: photos.find((p) => p.id === project.photoId) ?? restoredPhoto,
+          activeTemplateId: project.templateId,
+          canvasWidth: project.canvasWidth,
+          canvasHeight: project.canvasHeight,
+          lightroom: restoredLr,
+          retouch: restoredRt,
+          landmarks: restoredLandmarks,
+          background: restoredBg,
+          layers: restoredLayers,
+          layerGroups: restoredGroups,
+          guides: restoredGuides,
+          historyIndex: 0,
+          stateRevision: stateRevisionRef.current,
+        };
         setHistoryTick((t) => t + 1);
         showToast(`Wczytano projekt „${project.name}”.`);
       } catch (err) {
@@ -1080,7 +1198,7 @@ export default function App() {
         showToast('Nie udało się wczytać zapisanego projektu.', 'error');
       }
     },
-    [ensureImageLoaded, showToast]
+    [ensureImageLoaded, photos, showToast]
   );
 
   const handleDeleteRecentProject = useCallback(
@@ -3289,79 +3407,7 @@ export default function App() {
     }
   }, [mcpSettings]);
 
-  // Synchronous runtime ref for LuminaCommandEngine (zero stale React closure)
-  const runtimeSnapshotRef = useRef({
-    activeProjectId,
-    activePhoto,
-    activeTemplateId,
-    canvasWidth,
-    canvasHeight,
-    lightroom,
-    retouch,
-    background,
-    layers,
-    layerGroups,
-    guides,
-    histogram,
-    landmarks,
-    mcpSettings,
-    historyIndex: historyIdxRef.current,
-    stateRevision: stateRevisionRef.current,
-  });
-
-  const prevSnapshot = runtimeSnapshotRef.current;
-  const expectedCreativeSnap = creativeAppliedSnapRef.current;
-  const isCreativeWorkingRender =
-    expectedCreativeSnap !== null &&
-    expectedCreativeSnap.templateId === activeTemplateId &&
-    expectedCreativeSnap.canvasWidth === canvasWidth &&
-    expectedCreativeSnap.canvasHeight === canvasHeight &&
-    expectedCreativeSnap.lightroom === lightroom &&
-    expectedCreativeSnap.retouch === retouch &&
-    expectedCreativeSnap.background === background &&
-    expectedCreativeSnap.layers === layers &&
-    (expectedCreativeSnap.layerGroups ?? []) === layerGroups &&
-    prevSnapshot.activeProjectId === activeProjectId &&
-    prevSnapshot.activePhoto === activePhoto &&
-    prevSnapshot.historyIndex === historyIdxRef.current;
-
-  if (
-    !isCreativeWorkingRender &&
-    (prevSnapshot.activeProjectId !== activeProjectId ||
-      prevSnapshot.activePhoto !== activePhoto ||
-      prevSnapshot.activeTemplateId !== activeTemplateId ||
-      prevSnapshot.canvasWidth !== canvasWidth ||
-      prevSnapshot.canvasHeight !== canvasHeight ||
-      prevSnapshot.lightroom !== lightroom ||
-      prevSnapshot.retouch !== retouch ||
-      prevSnapshot.background !== background ||
-      prevSnapshot.layers !== layers ||
-      prevSnapshot.layerGroups !== layerGroups ||
-      prevSnapshot.historyIndex !== historyIdxRef.current)
-  ) {
-    creativeAppliedSnapRef.current = null;
-    stateRevisionRef.current += 1;
-  }
-  const currentStateRevision = stateRevisionRef.current;
-
-  runtimeSnapshotRef.current = {
-    activeProjectId,
-    activePhoto,
-    activeTemplateId,
-    canvasWidth,
-    canvasHeight,
-    lightroom,
-    retouch,
-    background,
-    layers,
-    layerGroups,
-    guides,
-    histogram,
-    landmarks,
-    mcpSettings,
-    historyIndex: historyIdxRef.current,
-    stateRevision: currentStateRevision,
-  };
+  // runtimeSnapshotRef is declared above and updated synchronously after creativeTx below.
 
   const resolvePendingMcpApproval = useCallback((approved: boolean) => {
     const resolver = pendingApprovalResolveRef.current;
@@ -3443,38 +3489,50 @@ export default function App() {
       },
       performUndo: () => {
         if (historyIdxRef.current <= 0) return false;
+        disarmCreativeOnManualHistoryRef.current('manual_undo');
         historyIdxRef.current -= 1;
-        const target = historyRef.current[historyIdxRef.current];
+        const target = cloneSnapshot(historyRef.current[historyIdxRef.current]);
+        target.layerGroups = target.layerGroups ?? [];
+        target.guides = target.guides ?? [];
         runtimeSnapshotRef.current.lightroom = target.lightroom;
         runtimeSnapshotRef.current.retouch = target.retouch;
         runtimeSnapshotRef.current.background = target.background;
         runtimeSnapshotRef.current.layers = target.layers;
+        runtimeSnapshotRef.current.layerGroups = target.layerGroups;
+        runtimeSnapshotRef.current.guides = target.guides;
         runtimeSnapshotRef.current.canvasWidth = target.canvasWidth;
         runtimeSnapshotRef.current.canvasHeight = target.canvasHeight;
         runtimeSnapshotRef.current.activeTemplateId = target.templateId;
         stateRevisionRef.current += 1;
         runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
         runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
-        applySnapshot(target);
+        applySnapshotDirect(target);
         setHistoryTick((t) => t + 1);
+        scheduleAutoSave();
         return true;
       },
       performRedo: () => {
         if (historyIdxRef.current >= historyRef.current.length - 1) return false;
+        disarmCreativeOnManualHistoryRef.current('manual_redo');
         historyIdxRef.current += 1;
-        const target = historyRef.current[historyIdxRef.current];
+        const target = cloneSnapshot(historyRef.current[historyIdxRef.current]);
+        target.layerGroups = target.layerGroups ?? [];
+        target.guides = target.guides ?? [];
         runtimeSnapshotRef.current.lightroom = target.lightroom;
         runtimeSnapshotRef.current.retouch = target.retouch;
         runtimeSnapshotRef.current.background = target.background;
         runtimeSnapshotRef.current.layers = target.layers;
+        runtimeSnapshotRef.current.layerGroups = target.layerGroups;
+        runtimeSnapshotRef.current.guides = target.guides;
         runtimeSnapshotRef.current.canvasWidth = target.canvasWidth;
         runtimeSnapshotRef.current.canvasHeight = target.canvasHeight;
         runtimeSnapshotRef.current.activeTemplateId = target.templateId;
         stateRevisionRef.current += 1;
         runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
         runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
-        applySnapshot(target);
+        applySnapshotDirect(target);
         setHistoryTick((t) => t + 1);
+        scheduleAutoSave();
         return true;
       },
       requestUserApproval: (pending, signal) =>
@@ -3931,255 +3989,335 @@ export default function App() {
     []
   );
 
-  const creativeAdapterRef = useRef<ReturnType<typeof createBrowserCreativeToolAdapter> | null>(
-    null
+  const appendCreativeAuditEntry = useCallback((entry: McpAuditEntry) => {
+    setMcpAuditLog((prev) => [entry, ...prev].slice(0, 200));
+  }, []);
+
+  const getRenderedCanvasForCreative = useCallback(() => latestCanvasRef.current, []);
+
+  const onExternalCreativeStaleDetected = useCallback(
+    (_reason: string, _projectChanged: boolean) => {
+      andyStaleCancelRef.current = true;
+      const activeJob = andyActiveJobIdRef.current;
+      andyJobAbortRef.current?.abort();
+      andyJobAbortRef.current = null;
+      if (andyApprovalResolveRef.current) {
+        const res = andyApprovalResolveRef.current;
+        andyApprovalResolveRef.current = null;
+        res(false);
+      }
+      if (activeJob) {
+        void confirmCancelActiveAndyJob(activeJob, 'stale');
+        return;
+      }
+      setAndyActiveJobId(null);
+      setAndyCancelPending(false);
+      setAndyQueuePosition(null);
+      setAndyProposal(null);
+      andyPhaseRef.current = 'stale';
+      setAndyPhase('stale');
+    },
+    [confirmCancelActiveAndyJob]
   );
-  if (!creativeAdapterRef.current) {
-    creativeAdapterRef.current = createBrowserCreativeToolAdapter({
-      getRuntime: () => {
-        const cur = runtimeSnapshotRef.current;
-        return {
-          activeProjectId: cur.activeProjectId,
-          activePhoto: cur.activePhoto ?? null,
-          activeTemplateId: cur.activeTemplateId,
-          canvasWidth: cur.canvasWidth,
-          canvasHeight: cur.canvasHeight,
-          lightroom: cur.lightroom,
-          retouch: cur.retouch,
-          background: cur.background,
-          layers: cur.layers,
-          layerGroups: cur.layerGroups,
-          guides: cur.guides,
-          historyIndex: historyIdxRef.current,
-          stateRevision: stateRevisionRef.current,
-        };
-      },
-      applyWorkingSnapshot: (rawSnap, clearGuardTracking) => {
-        const s = cloneSnapshot(rawSnap);
-        creativeAppliedSnapRef.current = clearGuardTracking ? s : s;
-        runtimeSnapshotRef.current.activeTemplateId = s.templateId;
-        runtimeSnapshotRef.current.canvasWidth = s.canvasWidth;
-        runtimeSnapshotRef.current.canvasHeight = s.canvasHeight;
-        runtimeSnapshotRef.current.lightroom = s.lightroom;
-        runtimeSnapshotRef.current.retouch = s.retouch;
-        runtimeSnapshotRef.current.background = s.background;
-        runtimeSnapshotRef.current.layers = s.layers;
-        runtimeSnapshotRef.current.layerGroups = s.layerGroups ?? [];
-        runtimeSnapshotRef.current.guides = s.guides ?? [];
-        setActiveTemplateId(s.templateId);
-        setCanvasWidth(s.canvasWidth);
-        setCanvasHeight(s.canvasHeight);
-        setLightroom(s.lightroom);
-        setRetouch(s.retouch);
-        setBackground(s.background);
-        setLayers(s.layers);
-        setLayerGroups(s.layerGroups ?? []);
-        setGuides(s.guides ?? []);
-      },
-      ensureImageLoaded,
-      getRenderedCanvas: () => latestCanvasRef.current,
-      commitSingleUndoSnapshot: (finalSnap, info) => {
-        const s = cloneSnapshot(finalSnap);
-        creativeAppliedSnapRef.current = null;
-        runtimeSnapshotRef.current.activeTemplateId = s.templateId;
-        runtimeSnapshotRef.current.canvasWidth = s.canvasWidth;
-        runtimeSnapshotRef.current.canvasHeight = s.canvasHeight;
-        runtimeSnapshotRef.current.lightroom = s.lightroom;
-        runtimeSnapshotRef.current.retouch = s.retouch;
-        runtimeSnapshotRef.current.background = s.background;
-        runtimeSnapshotRef.current.layers = s.layers;
-        runtimeSnapshotRef.current.layerGroups = s.layerGroups ?? [];
-        runtimeSnapshotRef.current.guides = s.guides ?? [];
-        applySnapshot(s);
 
-        const nextStack = historyRef.current.slice(0, historyIdxRef.current + 1);
-        nextStack.push(s);
-        if (nextStack.length > 35) nextStack.shift();
-        historyRef.current = nextStack;
-        historyIdxRef.current = nextStack.length - 1;
-        stateRevisionRef.current += 1;
-        runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
-        runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
-        setHistoryTick((t) => t + 1);
-        scheduleAutoSave();
+  const creativeTx = useCreativeTransactionController({
+    activeProjectId,
+    activePhoto: activePhoto ?? null,
+    activeTemplateId,
+    canvasWidth,
+    canvasHeight,
+    lightroom,
+    retouch,
+    background,
+    layers,
+    layerGroups,
+    guides,
+    runtimeSnapshotRef,
+    historyRef,
+    historyIdxRef,
+    stateRevisionRef,
+    setHistoryTick,
+    setActiveTemplateId,
+    setCanvasWidth,
+    setCanvasHeight,
+    setLightroom,
+    setRetouch,
+    setBackground,
+    setLayers,
+    setLayerGroups,
+    setGuides,
+    setSelectedLightId,
+    setSelectedAdjMaskId,
+    setBeforeAfter,
+    ensureImageLoaded,
+    getRenderedCanvas: getRenderedCanvasForCreative,
+    scheduleAutoSave,
+    cancelPendingAutoSave,
+    appendAuditEntry: appendCreativeAuditEntry,
+    showToast,
+    andyPhaseRef,
+    setAndyPhase,
+    andyExpectedStateRef,
+    setAndyDiagnosticMessage,
+    fallbackConnectionPhase: andyStatus?.connectionState ?? 'engine-unavailable',
+    onExternalStaleDetected: onExternalCreativeStaleDetected,
+  });
 
-        setMcpAuditLog((prev) =>
-          [
-            {
-              id: makeId('audit'),
-              timestamp: new Date().toISOString(),
-              source: 'andy' as const,
-              actor: 'Andy Creative Agent',
-              tool: 'apply_adjustments' as const,
-              summary: `[Plan wieloetapowy] ${info.plan.goal} (${info.reportSummary})`.slice(
-                0,
-                240
-              ),
-              status: 'success' as const,
-              undoStepCreated: true,
-              durationMs: 0,
-            },
-            ...prev,
-          ].slice(0, 200)
-        );
-      },
-    });
-  }
+  const {
+    creativeCommitting,
+    andyRouteNotice,
+    setAndyRouteNotice,
+    andyCreativePlan,
+    setAndyCreativePlan,
+    setAndyCreativeMeta,
+    andyCreativeStepResults,
+    andyCreativeProgress,
+    andyCreativePreviewSession,
+    andyCreativePreviewRef,
+    andyLastCreativeReport,
+    andyCreativeTransactionDiag,
+    andyCreativeBlueprint,
+    setAndyCreativeBlueprint,
+    isCommitInFlight,
+    handleExecuteCreativePreview,
+    handleCommitCreativePreview,
+    handleDiscardCreativePlan,
+    clearForNewCommand,
+    cancelCreativeTransaction,
+  } = creativeTx;
 
-  const handleDiscardCreativePlan = useCallback(async () => {
-    creativeAbortRef.current?.abort();
-    creativeAbortRef.current = null;
-    andyExpectedStateRef.current = null;
-    const session = andyCreativePreviewRef.current;
-    const executor = creativeExecutorRef.current;
-    const adapter = creativeAdapterRef.current;
-    if (session && executor && adapter) {
-      await executor.discardPreview(session, adapter).catch(() => {});
-    }
-    setAndyCreativePreviewSession(null);
-    andyCreativePreviewRef.current = null;
-    setAndyCreativePlan(null);
-    setAndyCreativeMeta(null);
-    setAndyCreativeStepResults([]);
-    setAndyCreativeProgress(null);
-    const fallbackPhase = andyStatus?.connectionState ?? 'engine-unavailable';
-    andyPhaseRef.current = fallbackPhase;
-    setAndyPhase(fallbackPhase);
-    showToast('Odrzucono plan / podgląd roboczy — projekt i historia Undo pozostały bez zmian.');
-  }, [andyStatus?.connectionState, showToast]);
+  runtimeSnapshotRef.current = {
+    activeProjectId,
+    activePhoto: activePhoto ?? null,
+    activeTemplateId,
+    canvasWidth,
+    canvasHeight,
+    lightroom,
+    retouch,
+    background,
+    layers,
+    layerGroups,
+    guides,
+    histogram,
+    landmarks,
+    mcpSettings,
+    historyIndex: historyIdxRef.current,
+    stateRevision: creativeTx.currentStateRevision,
+  };
 
-  const handleExecuteCreativePreview = useCallback(async () => {
-    const plan = andyCreativePlan;
-    const executor = creativeExecutorRef.current;
-    const adapter = creativeAdapterRef.current;
-    if (!plan || !executor || !adapter) return;
+  isCreativeWorkingOrPreviewActiveRef.current = creativeTx.isCreativeWorkingOrPreviewActive;
+  disarmCreativeOnManualHistoryRef.current = (reason: string) =>
+    creativeTx.disarmCreativeWithoutRestore(reason, 'preserve');
+  disarmCreativeOnProjectSwitchRef.current = (reason: string) =>
+    creativeTx.disarmCreativeWithoutRestore(reason, 'stale');
 
-    creativeAbortRef.current?.abort();
-    const ac = new AbortController();
-    creativeAbortRef.current = ac;
+  const applyProviderStatusSnapshot = useCallback((snap: AIProvidersStatusResponse) => {
+    setProviderStatus(snap);
+    setSelectedProviderId(snap.activeProvider);
+    aiProviderRegistryRef.current?.setStatusSnapshot(snap);
+  }, []);
 
-    const expectedState =
-      andyExpectedStateRef.current ?? adapter.getStateGuard();
-    andyExpectedStateRef.current = expectedState;
-
-    setAndyCreativeStepResults([]);
-    setAndyCreativeProgress({ pct: 5, stage: 'Walidacja planu wieloetapowego...' });
-    andyPhaseRef.current = 'executing-plan';
-    setAndyPhase('executing-plan');
-
+  const handleRefreshProvidersStatus = useCallback(async () => {
+    const pClient = aiProviderClientRef.current;
+    if (!pClient) return;
     try {
-      const session = await executor.executePreview(plan, adapter, {
-        expectedState,
-        signal: ac.signal,
-        contextBuildMs: andyCreativeMeta?.contextBuildMs ?? 0,
-        qwenInferenceMs: andyCreativeMeta?.qwenInferenceMs ?? 0,
-        qwenCallCount: andyCreativeMeta?.qwenCallCount ?? 0,
-        qwenDeviceUsed: andyCreativeMeta?.qwenDeviceUsed ?? null,
-        onStepUpdate: (steps) => setAndyCreativeStepResults(steps),
-        onProgress: (pct, stage) => setAndyCreativeProgress({ pct, stage }),
-      });
+      const snap = await pClient.getStatus(false);
+      applyProviderStatusSnapshot(snap);
+    } catch {
+      // keep existing snapshot cleanly if backend is restarting
+    }
+  }, [applyProviderStatusSnapshot]);
 
-      if (ac.signal.aborted) return;
+  const handleSelectProvider = useCallback(
+    async (providerId: AIProviderId, modelId?: string) => {
+      const pClient = aiProviderClientRef.current;
+      if (!pClient) return;
+      setProviderBusy(true);
+      try {
+        const snap = await pClient.selectProvider(providerId, modelId);
+        applyProviderStatusSnapshot(snap);
+        setAndyDiagnosticMessage(null);
+        if (
+          andyPhaseRef.current === 'error' ||
+          andyPhaseRef.current === 'rate-limited' ||
+          andyPhaseRef.current === 'engine-unavailable' ||
+          andyPhaseRef.current === 'ready'
+        ) {
+          const nextReady = Boolean(snap.providers[providerId]?.available);
+          const nextPhase: AndyWorkflowPhase =
+            providerId === 'andy-local'
+              ? snap.andy?.connectionState ?? 'engine-unavailable'
+              : nextReady
+                ? 'ready'
+                : 'unauthorized';
+          andyPhaseRef.current = nextPhase;
+          setAndyPhase(nextPhase);
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Nie udało się zmienić dostawcy AI.';
+        showToast(msg, 'error');
+      } finally {
+        setProviderBusy(false);
+      }
+    },
+    [applyProviderStatusSnapshot, showToast]
+  );
 
-      setAndyCreativePreviewSession(session);
-      andyCreativePreviewRef.current = session;
-      setAndyCreativePlan(null);
-      setAndyCreativeProgress(null);
-      andyPhaseRef.current = 'awaiting-approval';
-      setAndyPhase('awaiting-approval');
-      showToast('Podgląd planu wieloetapowego gotowy. Sprawdź efekt Przed/Po i zatwierdź lub odrzuć.');
+  const handleSetCloudImageConsent = useCallback(
+    async (providerId: 'chatgpt' | 'gemini', granted: boolean) => {
+      const pClient = aiProviderClientRef.current;
+      if (!pClient) return;
+      setProviderBusy(true);
+      try {
+        const snap = await pClient.setCloudImageConsent(providerId, granted);
+        applyProviderStatusSnapshot(snap);
+        if (!granted) {
+          setWantCloudImagePreview(false);
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Nie udało się zapisać zgody prywatności.';
+        showToast(msg, 'error');
+      } finally {
+        setProviderBusy(false);
+      }
+    },
+    [applyProviderStatusSnapshot, showToast]
+  );
+
+  const handleStartChatGPTLogin = useCallback(async () => {
+    const pClient = aiProviderClientRef.current;
+    if (!pClient) return;
+    setProviderBusy(true);
+    try {
+      const res = await pClient.startChatGPTAuth(true);
+      applyProviderStatusSnapshot(res.status);
+      if (res.browserOpened) {
+        showToast('Otwarto oficjalną stronę logowania OpenAI w przeglądarce systemowej.');
+      } else {
+        showToast('Użyj linku „Otwórz logowanie OpenAI” w panelu ChatGPT, aby dokończyć autoryzację.');
+      }
     } catch (err) {
-      setAndyCreativeProgress(null);
-      if (err instanceof CommandExecutionError && err.code === 'STALE_STATE') {
-        andyExpectedStateRef.current = null;
-        setAndyCreativePlan(null);
-        andyPhaseRef.current = 'stale';
-        setAndyPhase('stale');
-        return;
-      }
-      if (
-        ac.signal.aborted ||
-        (err instanceof CommandExecutionError && err.code === 'CANCELLED')
-      ) {
-        andyExpectedStateRef.current = null;
-        setAndyCreativePlan(null);
-        andyPhaseRef.current = 'cancelled';
-        setAndyPhase('cancelled');
-        showToast('Anulowano wykonanie planu i cofnięto zmiany robocze.');
-        return;
-      }
-      andyExpectedStateRef.current = null;
       const msg =
-        err instanceof Error
-          ? err.message
-          : 'Nie udało się wykonać planu wieloetapowego.';
-      setAndyDiagnosticMessage(`${msg} Przywrócono stan sprzed podglądu.`);
-      andyPhaseRef.current = 'error';
-      setAndyPhase('error');
+        err instanceof Error ? err.message : 'Nie udało się uruchomić logowania ChatGPT.';
+      setAndyDiagnosticMessage(msg);
       showToast(msg, 'error');
     } finally {
-      if (creativeAbortRef.current === ac) {
-        creativeAbortRef.current = null;
-      }
+      setProviderBusy(false);
     }
-  }, [andyCreativeMeta, andyCreativePlan, showToast]);
+  }, [applyProviderStatusSnapshot, showToast]);
 
-  const handleCommitCreativePreview = useCallback(async () => {
-    const session = andyCreativePreviewRef.current;
-    const executor = creativeExecutorRef.current;
-    const adapter = creativeAdapterRef.current;
-    if (!session || !executor || !adapter) return;
-
+  const handlePollChatGPTAuth = useCallback(async () => {
+    const pClient = aiProviderClientRef.current;
+    if (!pClient) return;
     try {
-      const committedReport = await executor.commitPreview(session, adapter);
-      andyExpectedStateRef.current = null;
-      const updatedSession: CreativePreviewSession<EditorSnapshot> = {
-        ...session,
-        report: committedReport,
-      };
-      setAndyCreativePreviewSession(updatedSession);
-      andyCreativePreviewRef.current = updatedSession;
-      andyPhaseRef.current = 'executed';
-      setAndyPhase('executed');
-      setAndyDiagnosticMessage(null);
-      showToast('Zastosowano cały plan wieloetapowy (+1 wspólny krok Undo).');
-    } catch (err) {
-      if (err instanceof CommandExecutionError && err.code === 'STALE_STATE') {
-        andyExpectedStateRef.current = null;
-        setAndyCreativePreviewSession(null);
-        andyCreativePreviewRef.current = null;
-        andyPhaseRef.current = 'stale';
-        setAndyPhase('stale');
-        return;
+      const res = await pClient.pollChatGPTAuth();
+      applyProviderStatusSnapshot(res.status);
+      if (res.completed) {
+        showToast(
+          res.status.chatgpt.hasRequiredTokenScope
+            ? 'Zalogowano przez ChatGPT (zakres chatgpt.tokens.use.direct potwierdzony).'
+            : 'Zalogowano przez ChatGPT, ale brakuje wymaganego zakresu chatgpt.tokens.use.direct.',
+          res.status.chatgpt.hasRequiredTokenScope ? 'info' : 'error'
+        );
       }
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Nie udało się zapisać zmian planu w historii.';
-      setAndyDiagnosticMessage(msg);
-      andyPhaseRef.current = 'error';
-      setAndyPhase('error');
-      showToast(msg, 'error');
+    } catch {
+      // ignore transient poll errors
     }
-  }, [showToast]);
+  }, [applyProviderStatusSnapshot, showToast]);
+
+  const handleRefreshChatGPTModels = useCallback(async () => {
+    const pClient = aiProviderClientRef.current;
+    if (!pClient) return;
+    setProviderBusy(true);
+    try {
+      const res = await pClient.refreshChatGPTModels();
+      applyProviderStatusSnapshot(res.status);
+      showToast(`Pobrano listę modeli ChatGPT (${res.models.length}).`);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Nie udało się odświeżyć modeli ChatGPT.';
+      setAndyDiagnosticMessage(msg);
+      showToast(msg, 'error');
+    } finally {
+      setProviderBusy(false);
+    }
+  }, [applyProviderStatusSnapshot, showToast]);
+
+  const handleLogoutChatGPT = useCallback(async () => {
+    const pClient = aiProviderClientRef.current;
+    if (!pClient) return;
+    setProviderBusy(true);
+    try {
+      const res = await pClient.logoutChatGPT();
+      applyProviderStatusSnapshot(res.status);
+      showToast('Wylogowano z ChatGPT i usunięto lokalne tokeny SIWC.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Nie udało się wylogować z ChatGPT.';
+      showToast(msg, 'error');
+    } finally {
+      setProviderBusy(false);
+    }
+  }, [applyProviderStatusSnapshot, showToast]);
+
+  const handleAcknowledgeChatGPTPolicy = useCallback(
+    async (acknowledged: boolean) => {
+      const pClient = aiProviderClientRef.current;
+      if (!pClient) return;
+      try {
+        const snap = await pClient.acknowledgeChatGPTPolicy(acknowledged);
+        applyProviderStatusSnapshot(snap);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Nie udało się zapisać potwierdzenia zasad.';
+        showToast(msg, 'error');
+      }
+    },
+    [applyProviderStatusSnapshot, showToast]
+  );
+
+  // Automatic polling while Sign in with ChatGPT flow is pending
+  useEffect(() => {
+    if (providerStatus?.chatgpt?.authState !== 'pending') return;
+    const timer = window.setInterval(() => {
+      void handlePollChatGPTAuth();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [providerStatus?.chatgpt?.authState, handlePollChatGPTAuth]);
+
+  const captureScaledCloudPreviewDataUrl = useCallback((): string | undefined => {
+    const srcCanvas = latestCanvasRef.current;
+    if (!srcCanvas || srcCanvas.width <= 0 || srcCanvas.height <= 0) return undefined;
+    const maxDim = 768;
+    const scale = Math.min(1, maxDim / Math.max(srcCanvas.width, srcCanvas.height));
+    const targetW = Math.max(1, Math.round(srcCanvas.width * scale));
+    const targetH = Math.max(1, Math.round(srcCanvas.height * scale));
+    const tmp = document.createElement('canvas');
+    tmp.width = targetW;
+    tmp.height = targetH;
+    const ctx = tmp.getContext('2d');
+    if (!ctx) return undefined;
+    ctx.drawImage(srcCanvas, 0, 0, targetW, targetH);
+    return tmp.toDataURL('image/jpeg', 0.82);
+  }, []);
 
   const handleCancelAndy = useCallback(() => {
+    // Never abort or rollback while a commit is in flight
+    if (isCommitInFlight()) {
+      return;
+    }
     andyStaleCancelRef.current = false;
     const jobId = andyActiveJobIdRef.current;
+    const cloudReqId = activeCloudRequestIdRef.current;
+    activeCloudRequestIdRef.current = null;
     andyExpectedStateRef.current = null;
     andyJobAbortRef.current?.abort();
     andyJobAbortRef.current = null;
-    creativeAbortRef.current?.abort();
-    creativeAbortRef.current = null;
-    if (andyCreativePreviewRef.current && creativeExecutorRef.current && creativeAdapterRef.current) {
-      void creativeExecutorRef.current
-        .discardPreview(andyCreativePreviewRef.current, creativeAdapterRef.current)
-        .catch(() => {});
-      setAndyCreativePreviewSession(null);
-      andyCreativePreviewRef.current = null;
+    if (cloudReqId) {
+      void aiProviderClientRef.current?.cancelPlanRequest(cloudReqId);
     }
-    setAndyCreativePlan(null);
-    setAndyCreativeProgress(null);
+    cancelCreativeTransaction();
     if (andyApprovalResolveRef.current) {
       const res = andyApprovalResolveRef.current;
       andyApprovalResolveRef.current = null;
@@ -4196,7 +4334,7 @@ export default function App() {
     setAndyProposal(null);
     andyPhaseRef.current = 'cancelled';
     setAndyPhase('cancelled');
-  }, [confirmCancelActiveAndyJob]);
+  }, [cancelCreativeTransaction, confirmCancelActiveAndyJob, isCommitInFlight]);
 
   const handleApproveAndyProposal = useCallback(() => {
     const resolver = andyApprovalResolveRef.current;
@@ -4218,6 +4356,14 @@ export default function App() {
       const engine = commandEngineRef.current;
       if (!client || !engine) return;
 
+      if (isCommitInFlight()) {
+        showToast(
+          'Trwa zapisywanie zatwierdzonego planu w historii Undo — poczekaj chwilę.',
+          'error'
+        );
+        return;
+      }
+
       if (andyActiveJobIdRef.current) {
         showToast(
           'Poprzednie zadanie Andy AI nie zostało jeszcze zakończone ani potwierdzone jako anulowane.',
@@ -4235,16 +4381,11 @@ export default function App() {
         return;
       }
 
-      // Discard any lingering uncommitted working preview before starting a new command
-      if (andyCreativePreviewRef.current && creativeExecutorRef.current && creativeAdapterRef.current) {
-        await creativeExecutorRef.current
-          .discardPreview(andyCreativePreviewRef.current, creativeAdapterRef.current)
-          .catch(() => {});
-      }
+      // Discard ONLY any lingering uncommitted working preview (COMMITTED state is untouched)
+      await clearForNewCommand();
 
       // Cancel any previous unfinished approval prompt cleanly
       andyJobAbortRef.current?.abort();
-      creativeAbortRef.current?.abort();
       if (andyApprovalResolveRef.current) {
         const oldRes = andyApprovalResolveRef.current;
         andyApprovalResolveRef.current = null;
@@ -4267,14 +4408,6 @@ export default function App() {
       setAndyDiagnosticMessage(null);
       setAndyQueuePosition(null);
       setAndyCancelPending(false);
-      setAndyRouteNotice(null);
-      setAndyCreativePlan(null);
-      setAndyCreativeMeta(null);
-      setAndyCreativeStepResults([]);
-      setAndyCreativeProgress(null);
-      setAndyCreativePreviewSession(null);
-      andyCreativePreviewRef.current = null;
-      setAndyCreativeBlueprint(null);
 
       // Zadanie 1 — Task Router (deterministic vs automatic-photo vs creative-plan vs creative-studio-blueprint)
       const ctxStartMs = performance.now();
@@ -4318,6 +4451,7 @@ export default function App() {
           setAndyPhase('clarification');
           return;
         }
+        const execStartMs = performance.now();
         try {
           setAndyProposal(routed.proposal);
           await engine.execute(routed.proposal.tool, routed.proposal.compiledArgs, {
@@ -4327,13 +4461,26 @@ export default function App() {
             expectedState,
             signal: ac.signal,
           });
+          const execMs = Math.round(performance.now() - execStartMs);
+          setLastProviderMeta({
+            providerId: selectedProviderId,
+            modelId: 'deterministic-router',
+            imageAttached: false,
+          });
+          setLastProviderTiming({
+            contextBuildMs: Math.round(performance.now() - ctxStartMs) - execMs,
+            inferenceMs: 0,
+            planValidationMs: 0,
+            planExecutionMs: execMs,
+            totalMs: Math.round(performance.now() - ctxStartMs),
+          });
           andyExpectedStateRef.current = null;
           andyPhaseRef.current = 'executed';
           setAndyPhase('executed');
           showToast(
             routed.proposal.kind === 'history'
-              ? `Wykonano operację historii (${routed.proposal.tool}) bez wywołania Qwen.`
-              : 'Zastosowano korekcję deterministyczną (+1 krok Undo, 0 wywołań Qwen).'
+              ? `Wykonano operację historii (${routed.proposal.tool}) bez wywołania modelu AI.`
+              : 'Zastosowano korekcję deterministyczną (+1 krok Undo, 0 wywołań AI).'
           );
         } catch (err) {
           if (err instanceof CommandExecutionError && err.code === 'STALE_STATE') {
@@ -4372,6 +4519,211 @@ export default function App() {
         return;
       }
 
+      // Multi-Provider branch for ChatGPT (SIWC) & Gemini (Free Tier) via CreativePlanService
+      if (selectedProviderId === 'chatgpt' || selectedProviderId === 'gemini') {
+        const planService = creativePlanServiceRef.current;
+        if (!planService) return;
+        const cloudRequestId = `cloud-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+        activeCloudRequestIdRef.current = cloudRequestId;
+        andyPhaseRef.current = 'processing';
+        setAndyPhase('processing');
+
+        try {
+          const consentMap = providerStatus?.cloudImageConsentByProvider ?? {
+            chatgpt: false,
+            gemini: false,
+          };
+          const allowImg = Boolean(wantCloudImagePreview && consentMap[selectedProviderId]);
+          const previewUrl = allowImg ? captureScaledCloudPreviewDataUrl() : undefined;
+
+          const outcome = await planService.generateActionablePlan({
+            requestId: cloudRequestId,
+            command: text,
+            selectedProviderId,
+            selectedModelId:
+              selectedProviderId === 'chatgpt'
+                ? providerStatus?.chatgpt.selectedModelId
+                : providerStatus?.gemini.selectedModelId,
+            statusSnapshot: providerStatus,
+            routerContext: {
+              canUndo: snap.canUndo,
+              canRedo: snap.canRedo,
+              hasActivePhoto: Boolean(snap.activePhoto),
+              hasExistingMask,
+              currentLightroom: snap.lightroom,
+              canvasWidth: snap.canvasWidth,
+              canvasHeight: snap.canvasHeight,
+              templateId: snap.templateId,
+              landmarks: snap.landmarks,
+            },
+            hasExistingMask,
+            buildAppContext: () => {
+              const liveHistogram = snap.renderedCanvas
+                ? computeHistogram(snap.renderedCanvas)
+                : snap.histogram;
+              return buildAndyInterpretAppContext({
+                lightroom: snap.lightroom,
+                canUndo: snap.canUndo,
+                canRedo: snap.canRedo,
+                historyIndex: snap.historyIndex,
+                historyLength: snap.historyLength,
+                histogram: liveHistogram,
+                landmarks: snap.landmarks,
+                retouch: snap.retouch,
+                background: snap.background,
+                layers: snap.layers,
+                canvasWidth: snap.canvasWidth,
+                canvasHeight: snap.canvasHeight,
+                templateId: snap.templateId,
+              });
+            },
+            currentLightroom: snap.lightroom,
+            historyState: { canUndo: snap.canUndo, canRedo: snap.canRedo },
+            wantImagePreview: allowImg,
+            cloudImageConsentByProvider: consentMap,
+            previewDataUrl: previewUrl,
+            signal: ac.signal,
+          });
+
+          activeCloudRequestIdRef.current = null;
+          if (ac.signal.aborted) return;
+
+          const latestState = engine.getState();
+          if (
+            latestState.projectId !== expectedState.projectId ||
+            (latestState.stateRevision ?? stateRevisionRef.current) !== expectedState.stateRevision ||
+            latestState.historyIndex !== expectedState.historyIndex
+          ) {
+            andyExpectedStateRef.current = null;
+            setAndyProposal(null);
+            andyPhaseRef.current = 'stale';
+            setAndyPhase('stale');
+            return;
+          }
+
+          if (outcome.kind === 'creative-plan') {
+            setLastProviderMeta({
+              providerId: outcome.providerId,
+              modelId: outcome.modelId,
+              imageAttached: outcome.imageAttached,
+            });
+            setLastProviderTiming(outcome.timing);
+            setAndyRouteNotice({
+              route: 'creative-plan',
+              reason: outcome.routeResult.reason,
+              qwenCallCount: outcome.providerOutput ? 1 : 0,
+            });
+            setAndyCreativeMeta({
+              contextBuildMs: outcome.timing.contextBuildMs,
+              qwenInferenceMs: outcome.timing.inferenceMs,
+              qwenCallCount: outcome.providerOutput ? 1 : 0,
+              qwenDeviceUsed: outcome.providerOutput?.deviceUsed ?? outcome.modelId,
+            });
+            setAndyCreativePlan(outcome.plan);
+            andyPhaseRef.current = 'plan-ready';
+            setAndyPhase('plan-ready');
+            return;
+          }
+
+          if (outcome.kind === 'automatic-photo') {
+            setLastProviderMeta({
+              providerId: outcome.providerId,
+              modelId: outcome.modelId,
+              imageAttached: outcome.imageAttached,
+            });
+            setAndyRouteNotice({
+              route: 'automatic-photo',
+              reason: outcome.routeResult.reason,
+              qwenCallCount: 1,
+            });
+
+            if (outcome.compiled.kind === 'clarification') {
+              setLastProviderTiming(outcome.timing);
+              andyExpectedStateRef.current = null;
+              setAndyProposal(outcome.compiled);
+              setAndyClarificationQuestion(outcome.compiled.question);
+              andyPhaseRef.current = 'clarification';
+              setAndyPhase('clarification');
+              return;
+            }
+
+            setAndyProposal(outcome.compiled);
+            setAndyClarificationQuestion(null);
+            const execStart = performance.now();
+            await engine.execute(outcome.compiled.tool, outcome.compiled.compiledArgs, {
+              source: 'andy',
+              actor:
+                selectedProviderId === 'chatgpt'
+                  ? `ChatGPT (${outcome.modelId})`
+                  : `Gemini (${outcome.modelId})`,
+              requestId: outcome.providerOutput.requestId,
+              expectedState,
+              signal: ac.signal,
+            });
+            const execMs = Math.round(performance.now() - execStart);
+            setLastProviderTiming({
+              ...outcome.timing,
+              planExecutionMs: execMs,
+              totalMs: outcome.timing.contextBuildMs + outcome.timing.inferenceMs + outcome.timing.planValidationMs + execMs,
+            });
+            andyExpectedStateRef.current = null;
+            andyPhaseRef.current = 'executed';
+            setAndyPhase('executed');
+            setAndyDiagnosticMessage(null);
+            showToast(
+              `Zastosowano korekcję przez ${selectedProviderId === 'chatgpt' ? 'ChatGPT' : 'Gemini'} (+1 krok Undo).`
+            );
+          }
+        } catch (err) {
+          activeCloudRequestIdRef.current = null;
+          if (
+            andyStaleCancelRef.current ||
+            (err instanceof CommandExecutionError && err.code === 'STALE_STATE')
+          ) {
+            andyExpectedStateRef.current = null;
+            setAndyProposal(null);
+            andyPhaseRef.current = 'stale';
+            setAndyPhase('stale');
+            return;
+          }
+          if (
+            ac.signal.aborted ||
+            (err instanceof CommandExecutionError && err.code === 'CANCELLED')
+          ) {
+            andyExpectedStateRef.current = null;
+            andyPhaseRef.current = 'cancelled';
+            setAndyPhase('cancelled');
+            return;
+          }
+          if (err instanceof CommandExecutionError && err.code === 'USER_REJECTED') {
+            andyExpectedStateRef.current = null;
+            setAndyProposal(null);
+            andyPhaseRef.current = 'ready';
+            setAndyPhase('ready');
+            showToast('Propozycja AI została odrzucona — bez zmian na zdjęciu.');
+            return;
+          }
+          andyExpectedStateRef.current = null;
+          const is429 =
+            err instanceof AIProviderClientError &&
+            (err.httpStatus === 429 || err.quotaExhausted);
+          const nextPhase: AndyWorkflowPhase = is429 ? 'rate-limited' : 'error';
+          andyPhaseRef.current = nextPhase;
+          setAndyPhase(nextPhase);
+          const msg =
+            err instanceof Error ? err.message : 'Błąd komunikacji z dostawcą AI.';
+          setAndyDiagnosticMessage(msg);
+          if (is429) {
+            void handleRefreshProvidersStatus();
+          }
+        } finally {
+          if (andyJobAbortRef.current === ac) {
+            andyJobAbortRef.current = null;
+          }
+        }
+        return;
+      }
+
       const engineReadyForInference = andyStatus?.connectionState === 'ready';
 
       // If creative-plan and Engine is unavailable, create a local deterministic plan (0 Qwen calls)
@@ -4386,6 +4738,18 @@ export default function App() {
           plannerSource: 'deterministic-router',
           wantsWarmTone: routed.wantsWarmTone,
           wantsCoolTone: routed.wantsCoolTone,
+        });
+        setLastProviderMeta({
+          providerId: 'andy-local',
+          modelId: 'deterministic-router',
+          imageAttached: false,
+        });
+        setLastProviderTiming({
+          contextBuildMs,
+          inferenceMs: 0,
+          planValidationMs: 0,
+          planExecutionMs: 0,
+          totalMs: contextBuildMs,
         });
         setAndyRouteNotice({
           route: 'creative-plan',
@@ -4624,6 +4988,7 @@ export default function App() {
           return;
         }
 
+        const valStartMs = performance.now();
         const compiled = compileAndyProposal(
           finalPoll.output,
           latestBeforeCompile.lightroom,
@@ -4632,8 +4997,10 @@ export default function App() {
             canRedo: latestBeforeCompile.canRedo,
           }
         );
+        const planValidationMs = Math.round(performance.now() - valStartMs);
 
         setAndyStatus((prev) => (prev ? { ...prev, inferenceConfirmed: true } : prev));
+        const activeAndyModelId = finalPoll.modelId || andyStatus?.modelId || 'qwen3.5-9b-heretic';
 
         if (routed.route === 'creative-plan') {
           const qwenLightingArgs =
@@ -4648,6 +5015,18 @@ export default function App() {
             qwenLightingArgs,
             wantsWarmTone: routed.wantsWarmTone,
             wantsCoolTone: routed.wantsCoolTone,
+          });
+          setLastProviderMeta({
+            providerId: 'andy-local',
+            modelId: activeAndyModelId,
+            imageAttached: false,
+          });
+          setLastProviderTiming({
+            contextBuildMs,
+            inferenceMs: qwenInferenceMs,
+            planValidationMs,
+            planExecutionMs: 0,
+            totalMs: contextBuildMs + qwenInferenceMs + planValidationMs,
           });
           setAndyRouteNotice({
             route: 'creative-plan',
@@ -4673,6 +5052,18 @@ export default function App() {
         });
 
         if (compiled.kind === 'clarification') {
+          setLastProviderMeta({
+            providerId: 'andy-local',
+            modelId: activeAndyModelId,
+            imageAttached: false,
+          });
+          setLastProviderTiming({
+            contextBuildMs,
+            inferenceMs: qwenInferenceMs,
+            planValidationMs,
+            planExecutionMs: 0,
+            totalMs: contextBuildMs + qwenInferenceMs + planValidationMs,
+          });
           andyExpectedStateRef.current = null;
           setAndyProposal(compiled);
           setAndyClarificationQuestion(compiled.question);
@@ -4684,12 +5075,26 @@ export default function App() {
         setAndyProposal(compiled);
         setAndyClarificationQuestion(null);
 
+        const execStartMs = performance.now();
         await engine.execute(compiled.tool, compiled.compiledArgs, {
           source: 'andy',
           actor: 'Andy AI (Qwen)',
           requestId: finalPoll.requestId,
           expectedState,
           signal: ac.signal,
+        });
+        const planExecutionMs = Math.round(performance.now() - execStartMs);
+        setLastProviderMeta({
+          providerId: 'andy-local',
+          modelId: activeAndyModelId,
+          imageAttached: false,
+        });
+        setLastProviderTiming({
+          contextBuildMs,
+          inferenceMs: qwenInferenceMs,
+          planValidationMs,
+          planExecutionMs,
+          totalMs: contextBuildMs + qwenInferenceMs + planValidationMs + planExecutionMs,
         });
 
         andyExpectedStateRef.current = null;
@@ -4809,9 +5214,21 @@ export default function App() {
     [
       andyCommandText,
       andyStatus?.connectionState,
+      andyStatus?.modelId,
+      captureScaledCloudPreviewDataUrl,
+      clearForNewCommand,
       confirmCancelActiveAndyJob,
       handleRefreshAndyStatus,
+      handleRefreshProvidersStatus,
+      isCommitInFlight,
+      providerStatus,
+      selectedProviderId,
+      setAndyCreativeBlueprint,
+      setAndyCreativeMeta,
+      setAndyCreativePlan,
+      setAndyRouteNotice,
       showToast,
+      wantCloudImagePreview,
     ]
   );
 
@@ -4878,73 +5295,23 @@ export default function App() {
     }
   }, [showToast]);
 
-  // Refresh Andy Engine status when opening the Andy AI module (uses server cache)
+  // Refresh Andy Engine & multi-provider status when opening Centrum AI
   useEffect(() => {
     if (leftModule === 'andy-ai') {
       void handleRefreshAndyStatus(false);
+      void handleRefreshProvidersStatus();
     } else if (
-      andyPhaseRef.current === 'queued' ||
-      andyPhaseRef.current === 'processing' ||
-      andyPhaseRef.current === 'plan-ready' ||
-      andyPhaseRef.current === 'executing-plan' ||
-      andyPhaseRef.current === 'awaiting-approval'
+      !isCommitInFlight() &&
+      andyCreativePreviewRef.current?.status !== 'COMMITTED' &&
+      (andyPhaseRef.current === 'queued' ||
+        andyPhaseRef.current === 'processing' ||
+        andyPhaseRef.current === 'plan-ready' ||
+        andyPhaseRef.current === 'executing-plan' ||
+        andyPhaseRef.current === 'awaiting-approval')
     ) {
       handleCancelAndy();
     }
-  }, [leftModule, handleRefreshAndyStatus, handleCancelAndy]);
-
-  // Real-time stale state detection when project/photo/adjustments/history change mid-flight
-  useEffect(() => {
-    const phase = andyPhaseRef.current;
-    const expected = andyExpectedStateRef.current;
-    if (
-      !expected ||
-      (phase !== 'queued' &&
-        phase !== 'processing' &&
-        phase !== 'plan-ready' &&
-        phase !== 'executing-plan' &&
-        phase !== 'awaiting-approval')
-    ) {
-      return;
-    }
-    if (
-      activeProjectId !== expected.projectId ||
-      currentStateRevision !== expected.stateRevision ||
-      historyIdxRef.current !== expected.historyIndex
-    ) {
-      andyStaleCancelRef.current = true;
-      const activeJob = andyActiveJobIdRef.current;
-      andyExpectedStateRef.current = null;
-      andyJobAbortRef.current?.abort();
-      andyJobAbortRef.current = null;
-      creativeAbortRef.current?.abort();
-      creativeAbortRef.current = null;
-      if (andyCreativePreviewRef.current && creativeExecutorRef.current && creativeAdapterRef.current) {
-        void creativeExecutorRef.current
-          .discardPreview(andyCreativePreviewRef.current, creativeAdapterRef.current)
-          .catch(() => {});
-        setAndyCreativePreviewSession(null);
-        andyCreativePreviewRef.current = null;
-      }
-      setAndyCreativePlan(null);
-      setAndyCreativeProgress(null);
-      if (andyApprovalResolveRef.current) {
-        const res = andyApprovalResolveRef.current;
-        andyApprovalResolveRef.current = null;
-        res(false);
-      }
-      if (activeJob) {
-        void confirmCancelActiveAndyJob(activeJob, 'stale');
-        return;
-      }
-      setAndyActiveJobId(null);
-      setAndyCancelPending(false);
-      setAndyQueuePosition(null);
-      setAndyProposal(null);
-      andyPhaseRef.current = 'stale';
-      setAndyPhase('stale');
-    }
-  }, [activeProjectId, currentStateRevision, confirmCancelActiveAndyJob]);
+  }, [leftModule, handleRefreshAndyStatus, handleRefreshProvidersStatus, handleCancelAndy, isCommitInFlight, andyCreativePreviewRef]);
 
   const currentRoutePreview = andyCommandText.trim()
     ? routePhotographyTask(andyCommandText, {
@@ -4962,11 +5329,13 @@ export default function App() {
   const canSubmitAndyWithoutEngine = Boolean(
     currentRoutePreview && currentRoutePreview.route !== 'automatic-photo'
   );
-  const andyCreativePreviewUi: AndyCreativePreviewUiData | null = andyCreativePreviewSession
+  const activeOrLastCreativePreview =
+    andyCreativePreviewSession ?? andyLastCreativeReport;
+  const andyCreativePreviewUi: AndyCreativePreviewUiData | null = activeOrLastCreativePreview
     ? {
-        beforePreviewDataUrl: andyCreativePreviewSession.beforePreviewDataUrl,
-        afterPreviewDataUrl: andyCreativePreviewSession.afterPreviewDataUrl,
-        report: andyCreativePreviewSession.report,
+        beforePreviewDataUrl: activeOrLastCreativePreview.beforePreviewDataUrl,
+        afterPreviewDataUrl: activeOrLastCreativePreview.afterPreviewDataUrl,
+        report: activeOrLastCreativePreview.report,
       }
     : null;
 
@@ -5233,7 +5602,24 @@ export default function App() {
             creativeStepResults: andyCreativeStepResults,
             creativeProgress: andyCreativeProgress,
             creativePreview: andyCreativePreviewUi,
+            creativeCommitting,
+            creativeTransactionDiagnostics: andyCreativeTransactionDiag,
             creativeBlueprint: andyCreativeBlueprint,
+            providerStatus,
+            selectedProviderId,
+            providerBusy,
+            wantCloudImagePreview,
+            lastProviderTiming,
+            lastProviderMeta,
+            onSelectProvider: handleSelectProvider,
+            onRefreshProvidersStatus: handleRefreshProvidersStatus,
+            onStartChatGPTLogin: handleStartChatGPTLogin,
+            onPollChatGPTAuth: handlePollChatGPTAuth,
+            onRefreshChatGPTModels: handleRefreshChatGPTModels,
+            onLogoutChatGPT: handleLogoutChatGPT,
+            onAcknowledgeChatGPTPolicy: handleAcknowledgeChatGPTPolicy,
+            onToggleWantCloudImagePreview: setWantCloudImagePreview,
+            onSetCloudImageConsent: handleSetCloudImageConsent,
             onChangeCommandText: setAndyCommandText,
             onRefreshStatus: () => void handleRefreshAndyStatus(true),
             onSaveConfig: handleSaveAndyConfig,

@@ -34,7 +34,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'import', label: 'Import', icon: 'import' },
   { id: 'create-ai', label: 'Stwórz z AI', icon: 'ai' },
-  { id: 'andy-ai', label: 'Andy AI', icon: 'andy' },
+  { id: 'andy-ai', label: 'Centrum AI', icon: 'andy' },
   { id: 'presets', label: 'Wywołaj' },
   { id: 'face', label: 'Twarz i cera', icon: 'face' },
   { id: 'restoration', label: 'Renowacja', icon: 'restoration' },

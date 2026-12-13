@@ -620,9 +620,29 @@ async function startEmbeddedBackend(appRoot) {
   process.env.PHOTOCLIP_CACHE_DIR = path.join(app.getPath('userData'), 'models-cache');
   process.env.PHOTOCLIP_MCP_DISCOVERY_PATH = getDiscoveryFilePath();
   process.env.PHOTOCLIP_ANDY_AUTH_PATH = path.join(app.getPath('userData'), 'andy-engine-auth.json');
+  process.env.PHOTOCLIP_SIWC_AUTH_PATH = path.join(app.getPath('userData'), 'siwc-auth.json');
   process.env.PHOTOCLIP_ENV_PATH = resolveEnvFilePath(appRoot);
 
-  // In-process secret storage bridge for server/andyEngineClient.ts (never exposed to renderer)
+  // Allowlisted system browser launcher for official OpenAI SIWC OAuth flow only
+  globalThis.__luminaDesktopOpenExternalBridge = {
+    openExternal: async (rawUrl) => {
+      try {
+        const parsed = new URL(String(rawUrl || ''));
+        if (
+          parsed.protocol === 'https:' &&
+          (parsed.hostname === 'auth.openai.com' || parsed.hostname === 'chatgpt.com')
+        ) {
+          await shell.openExternal(parsed.toString());
+          return true;
+        }
+      } catch {
+        // ignore invalid url
+      }
+      return false;
+    },
+  };
+
+  // In-process secret storage bridge for server/andyEngineClient.ts & server/siwcAuthClient.ts (never exposed to renderer)
   globalThis.__luminaAndySecretBridge = {
     isEncryptionAvailable: () => {
       try {

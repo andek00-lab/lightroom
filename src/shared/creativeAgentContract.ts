@@ -258,7 +258,63 @@ export interface CreativePerformanceMetrics {
   vramInfo: string;
 }
 
+export type CreativeTransactionStatus =
+  | 'IDLE'
+  | 'EXECUTING'
+  | 'PREVIEW_READY'
+  | 'COMMITTING'
+  | 'COMMITTED'
+  | 'DISCARDING'
+  | 'DISCARDED'
+  | 'CANCELLING'
+  | 'CANCELLED'
+  | 'FAILED'
+  | 'ROLLED_BACK';
+
+export interface CreativeTransactionTransition {
+  from: CreativeTransactionStatus;
+  to: CreativeTransactionStatus;
+  at: string;
+  reason?: string;
+}
+
+export interface CreativeTransactionDiagnostics {
+  sessionId: string;
+  planId: string;
+  requestId: string;
+  status: CreativeTransactionStatus;
+  transitions: CreativeTransactionTransition[];
+  stateRevisionBefore: number | null;
+  stateRevisionAfter: number | null;
+  historyIndexBefore: number | null;
+  historyIndexAfter: number | null;
+  createdAt: string;
+  updatedAt: string;
+  committedAt: string | null;
+  rollbackSource: string | null;
+  staleReason: string | null;
+  preSnapshotHash: string | null;
+  postSnapshotHash: string | null;
+  finalRuntimeHash: string | null;
+}
+
+export function computeSnapshotChecksum(snapshot: unknown): string {
+  const json = JSON.stringify(snapshot) ?? 'null';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < json.length; i += 1) {
+    const code = json.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= code + ((i & 0xff) << 3);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `fnv1a-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
 export interface CreativeExecutionReport {
+  sessionId?: string;
+  transactionStatus?: CreativeTransactionStatus;
   planId: string;
   requestId: string;
   status: 'preview-ready' | 'committed' | 'discarded' | 'cancelled' | 'failed';
@@ -268,6 +324,7 @@ export interface CreativeExecutionReport {
   errorCode?: string;
   errorMessage?: string;
   metrics: CreativePerformanceMetrics;
+  transactionDiagnostics?: CreativeTransactionDiagnostics;
 }
 
 export interface CreativeStudioBlueprintStep {
