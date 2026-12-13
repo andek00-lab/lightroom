@@ -28,7 +28,17 @@ import {
 } from '../types/editor';
 import { CommandExecutionError, ExpectedProjectStateGuard } from './commandEngine';
 import { createBrowserCreativeToolAdapter } from './creativeBrowserAdapter';
-import { CreativePlanExecutor, CreativePreviewSession } from './planExecutor';
+import {
+  CreativeDirectExecutionResult,
+  CreativePlanExecutor,
+  CreativePreviewSession,
+} from './planExecutor';
+import {
+  AiPlanUndoAvailability,
+  cloneEditorSnapshotStructural,
+  inspectAiPlanUndoAvailability,
+  MAX_EDITOR_HISTORY_STEPS,
+} from './snapshotClone';
 
 export interface CreativeRuntimeSnapshotState {
   activeProjectId: string;
@@ -54,6 +64,8 @@ export interface CreativeExecutionMeta {
   qwenInferenceMs: number;
   qwenCallCount: number;
   qwenDeviceUsed: string | null;
+  providerId?: string;
+  modelId?: string;
 }
 
 export interface CreativeReportUiData {
@@ -112,10 +124,7 @@ export interface UseCreativeTransactionControllerParams {
 }
 
 export function cloneEditorSnapshotSafe(s: EditorSnapshot): EditorSnapshot {
-  const cloned = JSON.parse(JSON.stringify(s)) as EditorSnapshot;
-  cloned.layerGroups = cloned.layerGroups ?? [];
-  cloned.guides = cloned.guides ?? [];
-  return cloned;
+  return cloneEditorSnapshotStructural(s);
 }
 
 export function useCreativeTransactionController(
@@ -173,6 +182,7 @@ export function useCreativeTransactionController(
   const creativeAbortRef = useRef<AbortController | null>(null);
   const creativeCommittingRef = useRef<boolean>(false);
   const creativeTxOwningCommitRef = useRef<string | null>(null);
+  const directExecutingRef = useRef<boolean>(false);
 
   const [andyRouteNotice, setAndyRouteNotice] = useState<{
     route: TaskRouteKind;
@@ -189,12 +199,12 @@ export function useCreativeTransactionController(
     stage: string;
   } | null>(null);
 
-  // Active uncommitted transaction session ONLY (cleared immediately after COMMITTED / DISCARDED)
+  // Active uncommitted transaction session ONLY (for optional legacy preview paths)
   const [andyCreativePreviewSession, setAndyCreativePreviewSession] =
     useState<CreativePreviewSession<EditorSnapshot> | null>(null);
   const andyCreativePreviewRef = useRef<CreativePreviewSession<EditorSnapshot> | null>(null);
 
-  // Separate UI state for last finished report (Before/After + telemetry) — survives after active session clears
+  // Persistent UI state for last finished execution (Before/After thumbnails + telemetry)
   const [andyLastCreativeReport, setAndyLastCreativeReport] =
     useState<CreativeReportUiData | null>(null);
   const [creativeCommitting, setCreativeCommitting] = useState(false);
@@ -239,7 +249,7 @@ export function useCreativeTransactionController(
     ]
   );
 
-  // Synchronize render state without causing false STALE_STATE during creative working steps or own commit
+  // Synchronize render state without causing false STALE_STATE during creative working/committed steps
   const syncRenderRevision = useCallback((): number => {
     const prevSnapshot = runtimeSnapshotRef.current;
     const expectedCreativeSnap = creativeAppliedSnapRef.current;
@@ -305,10 +315,13 @@ export function useCreativeTransactionController(
   ]);
 
   const isCreativeWorkingOrPreviewActive = useCallback((): boolean => {
+    if (directExecutingRef.current) {
+      return true; // Block autosave mid-step / during incomplete masks
+    }
     const phase = andyPhaseRef.current;
     const session = andyCreativePreviewRef.current;
     if (creativeCommittingRef.current || creativeTxOwningCommitRef.current !== null) {
-      return false; // Commit transition owns saving the committed state
+      return false;
     }
     if (session && session.status !== 'COMMITTED') {
       return (
@@ -364,10 +377,10 @@ export function useCreativeTransactionController(
         };
       },
       applyWorkingSnapshot: (rawSnap, clearGuardTracking) => {
-        // Working preview must NEVER persist uncommitted autosave
+        // Working intermediate state must NEVER persist incomplete autosave
         cancelPendingAutoSaveRef.current();
         const s = cloneEditorSnapshotSafe(rawSnap);
-        if (clearGuardTracking) {
+        if (clearGuardTracking && !directExecutingRef.current) {
           creativeWorkingSnapsRef.current.clear();
         }
         creativeWorkingSnapsRef.current.add(s);
@@ -385,19 +398,20 @@ export function useCreativeTransactionController(
       },
       ensureImageLoaded: (src) => ensureImageLoadedRef.current(src),
       getRenderedCanvas: () => getRenderedCanvasRef.current(),
-      commitSingleUndoSnapshot: (postPreviewSnapshot, prePreviewSnapshot, info) => {
-        // Atomic rollback backup in case any step during commit throws
+      commitStepUndoSnapshot: (postStepSnapshot, preStepSnapshot, info) => {
         const prevHistory = [...historyRef.current];
         const prevHistoryIdx = historyIdxRef.current;
         const prevStateRevision = stateRevisionRef.current;
         const prevRuntime = { ...runtimeSnapshotRef.current };
 
         try {
-          const s = cloneEditorSnapshotSafe(postPreviewSnapshot);
-          creativeAppliedSnapRef.current = null;
-          creativeWorkingSnapsRef.current.clear();
+          const s = cloneEditorSnapshotSafe(postStepSnapshot);
+          s.aiStepMeta = { ...info.aiStepMeta };
 
-          // Update runtime ref synchronously to exact postPreviewSnapshot object references
+          // Keep committed step snapshot tracked in working set while plan continues executing
+          creativeWorkingSnapsRef.current.add(s);
+          creativeAppliedSnapRef.current = s;
+
           runtimeSnapshotRef.current.activeTemplateId = s.templateId;
           runtimeSnapshotRef.current.canvasWidth = s.canvasWidth;
           runtimeSnapshotRef.current.canvasHeight = s.canvasHeight;
@@ -408,7 +422,78 @@ export function useCreativeTransactionController(
           runtimeSnapshotRef.current.layerGroups = s.layerGroups ?? [];
           runtimeSnapshotRef.current.guides = s.guides ?? [];
 
-          // Update React state with the exact same references so render does not double-bump stateRevisionRef
+          applySnapshotExactRef.current(s);
+
+          const baseStack =
+            historyRef.current.length > 0 && historyIdxRef.current >= 0
+              ? historyRef.current.slice(0, historyIdxRef.current + 1)
+              : [cloneEditorSnapshotSafe(preStepSnapshot)];
+          baseStack.push(s);
+          while (baseStack.length > MAX_EDITOR_HISTORY_STEPS) {
+            baseStack.shift();
+          }
+          historyRef.current = baseStack;
+          historyIdxRef.current = baseStack.length - 1;
+          stateRevisionRef.current += 1;
+          runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
+          runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
+
+          if (andyExpectedStateRef.current) {
+            andyExpectedStateRef.current = {
+              projectId: runtimeSnapshotRef.current.activeProjectId,
+              stateRevision: stateRevisionRef.current,
+              historyIndex: historyIdxRef.current,
+            };
+          }
+
+          setHistoryTick((t) => t + 1);
+
+          appendAuditEntryRef.current({
+            id: `audit-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: new Date().toISOString(),
+            source: 'andy',
+            actor: 'Andy AI',
+            tool: 'apply_adjustments',
+            summary: `[Krok ${info.stepIndex + 1}] ${info.step.title}: ${info.summary}`.slice(
+              0,
+              240
+            ),
+            status: 'success',
+            undoStepCreated: true,
+            durationMs: 0,
+          });
+        } catch (commitErr) {
+          historyRef.current = prevHistory;
+          historyIdxRef.current = prevHistoryIdx;
+          stateRevisionRef.current = prevStateRevision;
+          runtimeSnapshotRef.current = prevRuntime;
+          const rollbackSnap = cloneEditorSnapshotSafe(preStepSnapshot);
+          applySnapshotExactRef.current(rollbackSnap);
+          setHistoryTick((t) => t + 1);
+          throw commitErr;
+        }
+      },
+      commitSingleUndoSnapshot: (postPreviewSnapshot, prePreviewSnapshot, info) => {
+        const prevHistory = [...historyRef.current];
+        const prevHistoryIdx = historyIdxRef.current;
+        const prevStateRevision = stateRevisionRef.current;
+        const prevRuntime = { ...runtimeSnapshotRef.current };
+
+        try {
+          const s = cloneEditorSnapshotSafe(postPreviewSnapshot);
+          creativeAppliedSnapRef.current = null;
+          creativeWorkingSnapsRef.current.clear();
+
+          runtimeSnapshotRef.current.activeTemplateId = s.templateId;
+          runtimeSnapshotRef.current.canvasWidth = s.canvasWidth;
+          runtimeSnapshotRef.current.canvasHeight = s.canvasHeight;
+          runtimeSnapshotRef.current.lightroom = s.lightroom;
+          runtimeSnapshotRef.current.retouch = s.retouch;
+          runtimeSnapshotRef.current.background = s.background;
+          runtimeSnapshotRef.current.layers = s.layers;
+          runtimeSnapshotRef.current.layerGroups = s.layerGroups ?? [];
+          runtimeSnapshotRef.current.guides = s.guides ?? [];
+
           applySnapshotExactRef.current(s);
           setBeforeAfter((prev) => (prev.enabled ? { ...prev, enabled: false } : prev));
 
@@ -417,7 +502,9 @@ export function useCreativeTransactionController(
               ? historyRef.current.slice(0, historyIdxRef.current + 1)
               : [cloneEditorSnapshotSafe(prePreviewSnapshot)];
           baseStack.push(s);
-          if (baseStack.length > 35) baseStack.shift();
+          while (baseStack.length > MAX_EDITOR_HISTORY_STEPS) {
+            baseStack.shift();
+          }
           historyRef.current = baseStack;
           historyIdxRef.current = baseStack.length - 1;
           stateRevisionRef.current += 1;
@@ -437,7 +524,6 @@ export function useCreativeTransactionController(
             durationMs: 0,
           });
         } catch (commitErr) {
-          // Restore atomic consistency across history, revision, runtime ref, and React state
           historyRef.current = prevHistory;
           historyIdxRef.current = prevHistoryIdx;
           stateRevisionRef.current = prevStateRevision;
@@ -462,16 +548,16 @@ export function useCreativeTransactionController(
     });
   }
 
-  const handleExecuteCreativePreview = useCallback(
+  const handleExecuteCreativePlan = useCallback(
     async (
       planOverride?: CreativeExecutionPlan,
       metaOverride?: CreativeExecutionMeta | null
-    ) => {
+    ): Promise<CreativeDirectExecutionResult<EditorSnapshot> | null> => {
       const plan = planOverride ?? andyCreativePlan;
       const meta = metaOverride ?? andyCreativeMeta;
       const executor = creativeExecutorRef.current;
       const adapter = creativeAdapterRef.current;
-      if (!plan || !executor || !adapter) return;
+      if (!plan || !executor || !adapter) return null;
 
       cancelPendingAutoSave();
       creativeAbortRef.current?.abort();
@@ -481,67 +567,158 @@ export function useCreativeTransactionController(
       const expectedState = andyExpectedStateRef.current ?? adapter.getStateGuard();
       andyExpectedStateRef.current = expectedState;
 
+      // Track the initial live React reference snapshot before step 0 mutates working state
+      const initialLive = runtimeSnapshotRef.current;
+      creativeWorkingSnapsRef.current.clear();
+      creativeWorkingSnapsRef.current.add({
+        templateId: initialLive.activeTemplateId,
+        canvasWidth: initialLive.canvasWidth,
+        canvasHeight: initialLive.canvasHeight,
+        lightroom: initialLive.lightroom,
+        retouch: initialLive.retouch,
+        background: initialLive.background,
+        layers: initialLive.layers,
+        layerGroups: initialLive.layerGroups,
+        guides: initialLive.guides,
+      });
+
+      directExecutingRef.current = true;
+      setCreativeCommitting(true);
       setAndyLastCreativeReport(null);
       setAndyCreativeStepResults([]);
-      setAndyCreativeProgress({ pct: 5, stage: 'Walidacja planu wieloetapowego...' });
+      setAndyCreativeProgress({ pct: 5, stage: 'Walidacja planu AI...' });
       andyPhaseRef.current = 'executing-plan';
       setAndyPhase('executing-plan');
 
       try {
-        const session = await executor.executePreview(plan, adapter, {
+        const result = await executor.executePlanDirect(plan, adapter, {
           expectedState,
           signal: ac.signal,
           contextBuildMs: meta?.contextBuildMs ?? 0,
           qwenInferenceMs: meta?.qwenInferenceMs ?? 0,
           qwenCallCount: meta?.qwenCallCount ?? 0,
           qwenDeviceUsed: meta?.qwenDeviceUsed ?? null,
+          providerId: meta?.providerId,
+          modelId: meta?.modelId,
           onStepUpdate: (steps) => setAndyCreativeStepResults(steps),
           onProgress: (pct, stage) => setAndyCreativeProgress({ pct, stage }),
         });
 
-        if (ac.signal.aborted) return;
+        directExecutingRef.current = false;
+        setCreativeCommitting(false);
+        andyExpectedStateRef.current = null;
+        creativeAppliedSnapRef.current = null;
+        creativeWorkingSnapsRef.current.clear();
 
-        andyCreativePreviewRef.current = session;
-        setAndyCreativePreviewSession(session);
-        setAndyCreativeTransactionDiag(session.diagnostics);
+        setAndyCreativeTransactionDiag(result.diagnostics);
+        setAndyLastCreativeReport({
+          beforePreviewDataUrl: result.beforePreviewDataUrl,
+          afterPreviewDataUrl: result.afterPreviewDataUrl,
+          report: result.report,
+          diagnostics: result.diagnostics,
+        });
+        setAndyCreativeStepResults(result.report.steps);
         setAndyCreativePlan(null);
         setAndyCreativeProgress(null);
-        andyPhaseRef.current = 'awaiting-approval';
-        setAndyPhase('awaiting-approval');
-        showToast(
-          'Podgląd planu wieloetapowego gotowy. Sprawdź efekt Przed/Po i zatwierdź lub odrzuć.'
-        );
+
+        const phaseAfterExec = andyPhaseRef.current as AndyWorkflowPhase;
+        if (phaseAfterExec === 'stale') {
+          setAndyPhase('stale');
+          return result;
+        }
+
+        const stepsCreated = result.report.undoStepsCreated ?? 0;
+
+        if (result.report.status === 'committed') {
+          andyPhaseRef.current = 'executed';
+          setAndyPhase('executed');
+          setAndyDiagnosticMessage(null);
+          if (stepsCreated > 0) {
+            scheduleAutoSave();
+          }
+          showToast(
+            stepsCreated > 0
+              ? `Wykonano plan AI (${stepsCreated} ${
+                  stepsCreated === 1 ? 'krok' : stepsCreated < 5 ? 'kroki' : 'kroków'
+                } w historii Undo).`
+              : 'Plan AI zakończony — brak nowych zmian do zapisania.'
+          );
+        } else if (result.report.status === 'cancelled') {
+          andyPhaseRef.current = 'cancelled';
+          setAndyPhase('cancelled');
+          if (stepsCreated > 0) {
+            scheduleAutoSave();
+            showToast(
+              `Przerwano plan AI — wycofano bieżący krok, zachowano ${stepsCreated} ukończonych kroków Undo.`
+            );
+          } else {
+            showToast('Anulowano wykonanie planu AI — brak zmian w projekcie.');
+          }
+        } else {
+          const msg =
+            result.report.errorMessage ||
+            'Wykonanie jednego z etapów planu AI nie powiodło się.';
+          setAndyDiagnosticMessage(
+            stepsCreated > 0
+              ? `${msg} Wycofano wyłącznie nieudany krok; ${stepsCreated} wcześniejszych etapów zachowano w historii (Ctrl+Z).`
+              : `${msg} Wycofano nieudany krok — projekt pozostał bez zmian.`
+          );
+          andyPhaseRef.current = 'error';
+          setAndyPhase('error');
+          if (stepsCreated > 0) {
+            scheduleAutoSave();
+          }
+          showToast(msg, 'error');
+        }
+
+        return result;
       } catch (err) {
+        directExecutingRef.current = false;
+        setCreativeCommitting(false);
         setAndyCreativeProgress(null);
         setAndyCreativeTransactionDiag(executor.getLastDiagnostics());
-        if (err instanceof CommandExecutionError && err.code === 'STALE_STATE') {
+
+        const phaseAfterErr = andyPhaseRef.current as AndyWorkflowPhase;
+        if (
+          phaseAfterErr === 'stale' ||
+          (err instanceof CommandExecutionError && err.code === 'STALE_STATE')
+        ) {
           andyExpectedStateRef.current = null;
+          creativeAppliedSnapRef.current = null;
+          creativeWorkingSnapsRef.current.clear();
           setAndyCreativePlan(null);
           andyPhaseRef.current = 'stale';
           setAndyPhase('stale');
-          return;
+          return null;
         }
         if (
           ac.signal.aborted ||
           (err instanceof CommandExecutionError && err.code === 'CANCELLED')
         ) {
           andyExpectedStateRef.current = null;
+          creativeAppliedSnapRef.current = null;
+          creativeWorkingSnapsRef.current.clear();
           setAndyCreativePlan(null);
           andyPhaseRef.current = 'cancelled';
           setAndyPhase('cancelled');
-          showToast('Anulowano wykonanie planu i cofnięto zmiany robocze.');
-          return;
+          showToast('Anulowano wykonanie planu AI.');
+          return null;
         }
         andyExpectedStateRef.current = null;
+        creativeAppliedSnapRef.current = null;
+        creativeWorkingSnapsRef.current.clear();
         const msg =
           err instanceof Error
             ? err.message
-            : 'Nie udało się wykonać planu wieloetapowego.';
-        setAndyDiagnosticMessage(`${msg} Przywrócono stan sprzed podglądu.`);
+            : 'Nie udało się wykonać planu AI.';
+        setAndyDiagnosticMessage(msg);
         andyPhaseRef.current = 'error';
         setAndyPhase('error');
         showToast(msg, 'error');
+        return null;
       } finally {
+        directExecutingRef.current = false;
+        setCreativeCommitting(false);
         if (creativeAbortRef.current === ac) {
           creativeAbortRef.current = null;
         }
@@ -553,11 +730,16 @@ export function useCreativeTransactionController(
       andyExpectedStateRef,
       andyPhaseRef,
       cancelPendingAutoSave,
+      runtimeSnapshotRef,
+      scheduleAutoSave,
       setAndyDiagnosticMessage,
       setAndyPhase,
       showToast,
     ]
   );
+
+  // Backward-compatible alias
+  const handleExecuteCreativePreview = handleExecuteCreativePlan;
 
   const handleCommitCreativePreview = useCallback(async () => {
     const session = andyCreativePreviewRef.current;
@@ -565,7 +747,6 @@ export function useCreativeTransactionController(
     const adapter = creativeAdapterRef.current;
     if (!session || !executor || !adapter) return;
 
-    // Zadanie 2 & 4: Double-click & terminal state guard + atomic ownership before commit starts
     if (creativeCommittingRef.current || creativeTxOwningCommitRef.current !== null) {
       return;
     }
@@ -577,7 +758,6 @@ export function useCreativeTransactionController(
     creativeTxOwningCommitRef.current = session.sessionId;
     setCreativeCommitting(true);
 
-    // Disarm stale-cleanup synchronously BEFORE commit mutates history/stateRevision
     const savedExpectedGuard = andyExpectedStateRef.current;
     andyExpectedStateRef.current = null;
 
@@ -586,7 +766,6 @@ export function useCreativeTransactionController(
         idempotent: true,
       });
 
-      // Clear active transaction session WITHOUT calling rollback/discard
       andyCreativePreviewRef.current = null;
       setAndyCreativePreviewSession(null);
       setAndyCreativePlan(null);
@@ -606,7 +785,6 @@ export function useCreativeTransactionController(
       setAndyPhase('executed');
       setAndyDiagnosticMessage(null);
 
-      // Clear ownership flags BEFORE scheduling autosave of committed state
       creativeTxOwningCommitRef.current = null;
       creativeCommittingRef.current = false;
       setCreativeCommitting(false);
@@ -630,7 +808,6 @@ export function useCreativeTransactionController(
         return;
       }
 
-      // Restore guard if nothing rolled back, or clear if executor rolled back on mid-commit error
       if (session.status === 'PREVIEW_READY') {
         andyExpectedStateRef.current = savedExpectedGuard;
       } else {
@@ -657,10 +834,90 @@ export function useCreativeTransactionController(
     showToast,
   ]);
 
+  const handleUndoEntireAiPlan = useCallback(
+    (planIdOverride?: string): boolean => {
+      if (directExecutingRef.current || isCommitInFlight()) {
+        showToast('Poczekaj na zakończenie wykonywania planu AI.', 'error');
+        return false;
+      }
+      const targetPlanId = planIdOverride ?? andyLastCreativeReport?.report.planId;
+      const availability = inspectAiPlanUndoAvailability(
+        historyRef.current,
+        historyIdxRef.current,
+        targetPlanId
+      );
+      if (!availability.canUndoPlan || availability.targetHistoryIndex < 0) {
+        showToast(
+          availability.blockedReason ||
+            'Nie można cofnąć całego planu AI w jednym kroku — użyj Ctrl+Z.',
+          'error'
+        );
+        return false;
+      }
+
+      const target = cloneEditorSnapshotSafe(historyRef.current[availability.targetHistoryIndex]);
+      historyIdxRef.current = availability.targetHistoryIndex;
+      runtimeSnapshotRef.current.activeTemplateId = target.templateId;
+      runtimeSnapshotRef.current.canvasWidth = target.canvasWidth;
+      runtimeSnapshotRef.current.canvasHeight = target.canvasHeight;
+      runtimeSnapshotRef.current.lightroom = target.lightroom;
+      runtimeSnapshotRef.current.retouch = target.retouch;
+      runtimeSnapshotRef.current.background = target.background;
+      runtimeSnapshotRef.current.layers = target.layers;
+      runtimeSnapshotRef.current.layerGroups = target.layerGroups ?? [];
+      runtimeSnapshotRef.current.guides = target.guides ?? [];
+      stateRevisionRef.current += 1;
+      runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
+      runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
+
+      applySnapshotExactRef.current(target);
+      setHistoryTick((t) => t + 1);
+      scheduleAutoSave();
+
+      appendAuditEntryRef.current({
+        id: `audit-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: new Date().toISOString(),
+        source: 'ui',
+        actor: 'Użytkownik',
+        tool: 'undo',
+        summary: `Cofnięto cały plan AI (${availability.contiguousStepsCount} kroków).`,
+        status: 'success',
+        undoStepCreated: false,
+        durationMs: 0,
+      });
+      showToast(
+        `Cofnięto cały plan AI (${availability.contiguousStepsCount} ${
+          availability.contiguousStepsCount === 1 ? 'krok' : 'kroków'
+        }) — przywrócono stan sprzed planu.`
+      );
+      return true;
+    },
+    [
+      andyLastCreativeReport?.report.planId,
+      historyIdxRef,
+      historyRef,
+      isCommitInFlight,
+      runtimeSnapshotRef,
+      scheduleAutoSave,
+      setHistoryTick,
+      showToast,
+      stateRevisionRef,
+    ]
+  );
+
+  const lastAiPlanUndoInfo: AiPlanUndoAvailability = inspectAiPlanUndoAvailability(
+    historyRef.current,
+    historyIdxRef.current,
+    andyLastCreativeReport?.report.planId
+  );
+
   const handleDiscardCreativePlan = useCallback(
     async (opts?: { silent?: boolean; reason?: string }) => {
-      // Never discard while a commit is in flight or after COMMITTED
-      if (creativeCommittingRef.current || creativeTxOwningCommitRef.current !== null) {
+      if (
+        directExecutingRef.current ||
+        creativeCommittingRef.current ||
+        creativeTxOwningCommitRef.current !== null
+      ) {
         return;
       }
       creativeAbortRef.current?.abort();
@@ -685,7 +942,6 @@ export function useCreativeTransactionController(
       setAndyCreativePreviewSession(null);
       creativeAppliedSnapRef.current = null;
       creativeWorkingSnapsRef.current.clear();
-      setBeforeAfter((prev) => (prev.enabled ? { ...prev, enabled: false } : prev));
       setAndyCreativePlan(null);
       setAndyCreativeMeta(null);
       setAndyCreativeStepResults([]);
@@ -694,9 +950,7 @@ export function useCreativeTransactionController(
       if (!opts?.silent) {
         andyPhaseRef.current = fallbackConnectionPhase;
         setAndyPhase(fallbackConnectionPhase);
-        showToast(
-          'Odrzucono plan / podgląd roboczy — projekt i historia Undo pozostały bez zmian.'
-        );
+        showToast('Anulowano oczekujący plan AI — projekt i historia pozostały bez zmian.');
       }
     },
     [
@@ -705,24 +959,25 @@ export function useCreativeTransactionController(
       cancelPendingAutoSave,
       fallbackConnectionPhase,
       setAndyPhase,
-      setBeforeAfter,
       showToast,
     ]
   );
 
-  // Called on project switch or manual Undo/Redo while an uncommitted preview is open:
-  // never overwrites the new project or Undo target with old prePreviewSnapshot!
   const disarmCreativeWithoutRestore = useCallback(
     (reason: string, targetPhase: 'stale' | 'preserve' = 'stale') => {
       if (creativeCommittingRef.current || creativeTxOwningCommitRef.current !== null) {
         return;
       }
-      creativeAbortRef.current?.abort();
-      creativeAbortRef.current = null;
+      if (directExecutingRef.current) {
+        creativeAbortRef.current?.abort();
+        creativeAbortRef.current = null;
+      }
       andyExpectedStateRef.current = null;
       creativeAppliedSnapRef.current = null;
       creativeWorkingSnapsRef.current.clear();
-      cancelPendingAutoSave();
+      if (!directExecutingRef.current) {
+        cancelPendingAutoSave();
+      }
 
       const session = andyCreativePreviewRef.current;
       const executor = creativeExecutorRef.current;
@@ -736,21 +991,24 @@ export function useCreativeTransactionController(
         if (targetPhase === 'stale') {
           andyPhaseRef.current = 'stale';
           setAndyPhase('stale');
+          setAndyLastCreativeReport(null);
         }
       } else {
         andyCreativePreviewRef.current = null;
         setAndyCreativePreviewSession(null);
         setAndyCreativePlan(null);
         setAndyCreativeProgress(null);
+        if (targetPhase === 'stale') {
+          setAndyLastCreativeReport(null);
+        }
       }
     },
     [andyExpectedStateRef, andyPhaseRef, cancelPendingAutoSave, setAndyPhase]
   );
 
-  // Real-time stale state detection when project/photo/adjustments/history change while preview is open
+  // Real-time stale state detection when project/photo/adjustments/history change externally while planning/executing
   const currentStateRevision = syncRenderRevision();
   useEffect(() => {
-    // Zadanie 4: Do NOT run stale-cleanup during own commit or after COMMITTED!
     if (creativeCommittingRef.current || creativeTxOwningCommitRef.current !== null) {
       return;
     }
@@ -789,7 +1047,6 @@ export function useCreativeTransactionController(
     if (session && executor && adapter) {
       if (session.status !== 'COMMITTED' && session.status !== 'COMMITTING') {
         if (projectChanged) {
-          // Cross-project safety: NEVER restore old project's snapshot onto new project
           executor.markStaleWithoutRestore(session, reason);
           setAndyCreativeTransactionDiag(executor.getLastDiagnostics());
         } else {
@@ -828,7 +1085,6 @@ export function useCreativeTransactionController(
   ]);
 
   const clearForNewCommand = useCallback(async () => {
-    // Discard ONLY uncommitted preview before starting a new command; COMMITTED sessions stay untouched
     const session = andyCreativePreviewRef.current;
     const executor = creativeExecutorRef.current;
     const adapter = creativeAdapterRef.current;
@@ -863,6 +1119,13 @@ export function useCreativeTransactionController(
     }
     creativeAbortRef.current?.abort();
     creativeAbortRef.current = null;
+
+    // If direct execution is actively running, let executePlanDirect abort-handler
+    // cleanly roll back only the active incomplete step and preserve completed Undo steps.
+    if (directExecutingRef.current) {
+      return;
+    }
+
     const session = andyCreativePreviewRef.current;
     const executor = creativeExecutorRef.current;
     const adapter = creativeAdapterRef.current;
@@ -880,10 +1143,9 @@ export function useCreativeTransactionController(
     }
     creativeAppliedSnapRef.current = null;
     creativeWorkingSnapsRef.current.clear();
-    setBeforeAfter((prev) => (prev.enabled ? { ...prev, enabled: false } : prev));
     setAndyCreativePlan(null);
     setAndyCreativeProgress(null);
-  }, [setBeforeAfter]);
+  }, []);
 
   return {
     creativeAppliedSnapRef,
@@ -908,11 +1170,14 @@ export function useCreativeTransactionController(
     andyCreativeBlueprint,
     setAndyCreativeBlueprint,
     currentStateRevision,
+    lastAiPlanUndoInfo,
     applySnapshotExact,
     isCreativeWorkingOrPreviewActive,
     isCommitInFlight,
+    handleExecuteCreativePlan,
     handleExecuteCreativePreview,
     handleCommitCreativePreview,
+    handleUndoEntireAiPlan,
     handleDiscardCreativePlan,
     disarmCreativeWithoutRestore,
     clearForNewCommand,

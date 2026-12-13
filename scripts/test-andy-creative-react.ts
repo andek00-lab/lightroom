@@ -25,6 +25,10 @@ import {
   useCreativeTransactionController,
 } from '../src/engine/useCreativeTransactionController';
 import {
+  AiPlanUndoAvailability,
+  cloneEditorSnapshotStructural,
+} from '../src/engine/snapshotClone';
+import {
   BackgroundSettings,
   BeforeAfterState,
   CanvasGuide,
@@ -152,7 +156,7 @@ function makeInitialLayer(photo: SamplePhoto, width = 960, height = 1200): Photo
 }
 
 function cloneSnap(s: EditorSnapshot): EditorSnapshot {
-  return JSON.parse(JSON.stringify(s)) as EditorSnapshot;
+  return cloneEditorSnapshotStructural(s);
 }
 
 interface HarnessSnapshotView {
@@ -163,6 +167,7 @@ interface HarnessSnapshotView {
   canvasHeight: number;
   leftModule: LeftModuleId;
   andyPhase: AndyWorkflowPhase;
+  beforeAfter: BeforeAfterState;
   lightroom: LightroomSettings;
   background: BackgroundSettings;
   layers: EditorLayer[];
@@ -173,6 +178,7 @@ interface HarnessSnapshotView {
   creativeCommitting: boolean;
   previewSession: ReturnType<typeof useCreativeTransactionController>['andyCreativePreviewSession'];
   lastReport: ReturnType<typeof useCreativeTransactionController>['andyLastCreativeReport'];
+  lastAiPlanUndoInfo: AiPlanUndoAvailability;
   diagnostics: ReturnType<typeof useCreativeTransactionController>['andyCreativeTransactionDiag'];
   auditLog: McpAuditEntry[];
   savedProjects: RecentProject[];
@@ -184,13 +190,16 @@ interface HarnessApi {
   getView: () => HarnessSnapshotView;
   setLeftModule: (m: LeftModuleId) => void;
   forceRerender: () => void;
+  executeCreativePlan: (plan: CreativeExecutionPlan) => Promise<void>;
   executeCreativePreview: (plan: CreativeExecutionPlan) => Promise<void>;
-  commitCreativePreview: () => Promise<void>;
+  undoEntireAiPlan: () => boolean;
   discardCreativePlan: () => Promise<void>;
   clearForNewCommand: () => Promise<void>;
   cancelAndy: () => void;
   undo: () => boolean;
   redo: () => boolean;
+  toggleBeforeAfter: () => void;
+  setSegmentationBehavior: (opts: { delayMs?: number; fail?: boolean }) => void;
   switchProject: (opts: {
     projectId: string;
     photo: SamplePhoto;
@@ -200,6 +209,7 @@ interface HarnessApi {
   openRecentProject: (project: RecentProject) => void;
   triggerManualAutoSaveTick: () => void;
   applyDeterministicAdjustment: (exposure: number) => Promise<void>;
+  applyManualAdjustment: (exposure: number) => Promise<void>;
   resetSavedProjectsCounter: () => void;
 }
 
@@ -247,7 +257,7 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
   const [guides, setGuides] = useState<CanvasGuide[]>([]);
   const [, setSelectedLightId] = useState<string | null>(null);
   const [, setSelectedAdjMaskId] = useState<string | null>(null);
-  const [, setBeforeAfter] = useState<BeforeAfterState>({
+  const [beforeAfter, setBeforeAfter] = useState<BeforeAfterState>({
     enabled: false,
     mode: 'split',
     position: 50,
@@ -263,6 +273,8 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savedProjectsRef = useRef<RecentProject[]>([]);
   const autoSaveCountRef = useRef<number>(0);
+  const segDelayMsRef = useRef<number>(0);
+  const segFailRef = useRef<boolean>(false);
 
   const [andyPhase, setAndyPhase] = useState<AndyWorkflowPhase>('ready');
   const andyPhaseRef = useRef<AndyWorkflowPhase>('ready');
@@ -372,11 +384,37 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
   );
 
   const runSegmentationMaskOverride = useCallback(
-    async (_target: PhotoLayer) => ({
-      maskDataUrl: 'data:image/png;base64,BIREFNET_HARNESS_MASK_V1',
-      backend: 'webgpu' as const,
-      summary: 'Wygenerowano niedestrukcyjną maskę BiRefNet (React Harness).',
-    }),
+    async (_target: PhotoLayer, _args: unknown, signal?: AbortSignal) => {
+      const delayMs = segDelayMsRef.current;
+      if (delayMs > 0) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          }, delayMs);
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(new Error('Segmentacja BiRefNet przerwana przez użytkownika.'));
+          };
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      if (signal?.aborted) {
+        throw new Error('Segmentacja BiRefNet przerwana przez użytkownika.');
+      }
+      if (segFailRef.current) {
+        throw new Error('Symulowany błąd segmentacji BiRefNet w środku planu.');
+      }
+      return {
+        maskDataUrl: 'data:image/png;base64,BIREFNET_HARNESS_MASK_V1',
+        backend: 'webgpu' as const,
+        summary: 'Wygenerowano niedestrukcyjną maskę BiRefNet (React Harness).',
+      };
+    },
     []
   );
 
@@ -424,7 +462,6 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
   });
 
   const {
-    andyCreativePreviewRef,
     isCommitInFlight,
     applySnapshotExact,
     cancelCreativeTransaction,
@@ -458,7 +495,7 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
   disarmCreativeOnProjectSwitchRef.current = (reason: string) =>
     creativeTx.disarmCreativeWithoutRestore(reason, 'stale');
 
-  // Mirror App.tsx panel-close cleanup effect
+  // Matching App.tsx: switching leftModule NEVER cancels or reverts AI plan execution or results.
   const handleCancelAndy = useCallback(() => {
     if (isCommitInFlight()) return;
     andyExpectedStateRef.current = null;
@@ -466,22 +503,6 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
     andyPhaseRef.current = 'cancelled';
     setAndyPhase('cancelled');
   }, [cancelCreativeTransaction, isCommitInFlight]);
-
-  useEffect(() => {
-    if (leftModule !== 'andy-ai') {
-      if (
-        !isCommitInFlight() &&
-        andyCreativePreviewRef.current?.status !== 'COMMITTED' &&
-        (andyPhaseRef.current === 'queued' ||
-          andyPhaseRef.current === 'processing' ||
-          andyPhaseRef.current === 'plan-ready' ||
-          andyPhaseRef.current === 'executing-plan' ||
-          andyPhaseRef.current === 'awaiting-approval')
-      ) {
-        handleCancelAndy();
-      }
-    }
-  }, [leftModule, handleCancelAndy, isCommitInFlight, andyCreativePreviewRef]);
 
   const handleUndo = useCallback(() => {
     if (historyIdxRef.current <= 0) return false;
@@ -725,6 +746,7 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
     canvasHeight,
     leftModule,
     andyPhase,
+    beforeAfter,
     lightroom,
     background,
     layers,
@@ -735,6 +757,7 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
     creativeCommitting: creativeTx.creativeCommitting,
     previewSession: creativeTx.andyCreativePreviewSession,
     lastReport: creativeTx.andyLastCreativeReport,
+    lastAiPlanUndoInfo: creativeTx.lastAiPlanUndoInfo,
     diagnostics: creativeTx.andyCreativeTransactionDiag,
     auditLog,
     savedProjects: savedProjectsRef.current,
@@ -742,32 +765,43 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
     toasts,
   };
 
+  const executePlanImpl = async (plan: CreativeExecutionPlan) => {
+    await creativeTx.clearForNewCommand();
+    andyExpectedStateRef.current = {
+      projectId: runtimeSnapshotRef.current.activeProjectId,
+      stateRevision: runtimeSnapshotRef.current.stateRevision,
+      historyIndex: runtimeSnapshotRef.current.historyIndex,
+    };
+    creativeTx.setAndyCreativePlan(plan);
+    await creativeTx.handleExecuteCreativePlan(plan, {
+      contextBuildMs: 3,
+      qwenInferenceMs: 1200,
+      qwenCallCount: 1,
+      qwenDeviceUsed: 'gpt-6.2-sol',
+      providerId: 'chatgpt',
+      modelId: 'gpt-6.2-sol',
+    });
+  };
+
   const apiRef = useRef<HarnessApi | null>(null);
   apiRef.current = {
     getView: () => latestViewRef.current!,
     setLeftModule: (m) => setLeftModule(m),
     forceRerender: () => setRenderTick((t) => t + 1),
-    executeCreativePreview: async (plan) => {
-      await creativeTx.clearForNewCommand();
-      andyExpectedStateRef.current = {
-        projectId: runtimeSnapshotRef.current.activeProjectId,
-        stateRevision: runtimeSnapshotRef.current.stateRevision,
-        historyIndex: runtimeSnapshotRef.current.historyIndex,
-      };
-      creativeTx.setAndyCreativePlan(plan);
-      await creativeTx.handleExecuteCreativePreview(plan, {
-        contextBuildMs: 3,
-        qwenInferenceMs: 1200,
-        qwenCallCount: 1,
-        qwenDeviceUsed: 'ollama:cuda',
-      });
-    },
-    commitCreativePreview: () => creativeTx.handleCommitCreativePreview(),
+    executeCreativePlan: executePlanImpl,
+    executeCreativePreview: executePlanImpl,
+    undoEntireAiPlan: () => creativeTx.handleUndoEntireAiPlan(),
     discardCreativePlan: () => creativeTx.handleDiscardCreativePlan(),
     clearForNewCommand: () => creativeTx.clearForNewCommand(),
     cancelAndy: handleCancelAndy,
     undo: () => handleUndo(),
     redo: () => handleRedo(),
+    toggleBeforeAfter: () =>
+      setBeforeAfter((prev) => ({ ...prev, enabled: !prev.enabled })),
+    setSegmentationBehavior: (opts) => {
+      if (opts.delayMs !== undefined) segDelayMsRef.current = opts.delayMs;
+      if (opts.fail !== undefined) segFailRef.current = opts.fail;
+    },
     switchProject,
     openRecentProject,
     triggerManualAutoSaveTick: () => scheduleAutoSave(),
@@ -791,6 +825,25 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
       andyPhaseRef.current = 'executed';
       setAndyPhase('executed');
     },
+    applyManualAdjustment: async (exposure: number) => {
+      const engine = commandEngineRef.current!;
+      const st = engine.getState();
+      await engine.execute(
+        'apply_adjustments',
+        { mode: 'set', exposure },
+        {
+          source: 'ui',
+          actor: 'Użytkownik',
+          requestId: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          skipApproval: true,
+          expectedState: {
+            projectId: st.projectId,
+            stateRevision: st.stateRevision!,
+            historyIndex: st.historyIndex,
+          },
+        }
+      );
+    },
     resetSavedProjectsCounter: () => {
       autoSaveCountRef.current = 0;
       savedProjectsRef.current = [];
@@ -802,17 +855,21 @@ const StudioReactHarness: React.FC<HarnessProps> = ({
       getView: () => apiRef.current!.getView(),
       setLeftModule: (m) => apiRef.current!.setLeftModule(m),
       forceRerender: () => apiRef.current!.forceRerender(),
+      executeCreativePlan: (p) => apiRef.current!.executeCreativePlan(p),
       executeCreativePreview: (p) => apiRef.current!.executeCreativePreview(p),
-      commitCreativePreview: () => apiRef.current!.commitCreativePreview(),
+      undoEntireAiPlan: () => apiRef.current!.undoEntireAiPlan(),
       discardCreativePlan: () => apiRef.current!.discardCreativePlan(),
       clearForNewCommand: () => apiRef.current!.clearForNewCommand(),
       cancelAndy: () => apiRef.current!.cancelAndy(),
       undo: () => apiRef.current!.undo(),
       redo: () => apiRef.current!.redo(),
+      toggleBeforeAfter: () => apiRef.current!.toggleBeforeAfter(),
+      setSegmentationBehavior: (opts) => apiRef.current!.setSegmentationBehavior(opts),
       switchProject: (o) => apiRef.current!.switchProject(o),
       openRecentProject: (p) => apiRef.current!.openRecentProject(p),
       triggerManualAutoSaveTick: () => apiRef.current!.triggerManualAutoSaveTick(),
       applyDeterministicAdjustment: (e) => apiRef.current!.applyDeterministicAdjustment(e),
+      applyManualAdjustment: (e) => apiRef.current!.applyManualAdjustment(e),
       resetSavedProjectsCounter: () => apiRef.current!.resetSavedProjectsCounter(),
     });
   }, [onReady]);
@@ -848,374 +905,355 @@ async function runReactIntegrationTests() {
     console.log(`PASS [${passed}]: ${msg}`);
   };
 
-  const makeBluePlan = (reqId: string, color = '#1D4ED8', hasMask = false) =>
+  const makeYtPlan = (reqId: string, hasMask = false) =>
     buildCreativeExecutionPlan({
       requestId: reqId,
-      goal: 'Zamień tło na niebieskie i dopasuj oświetlenie postaci',
+      goal: 'Zrób miniaturkę na YouTube z napisem „AI W PRAKTYCE”',
       backgroundSpec: {
-        mode: 'solid',
-        solidColor: color,
-        labelPl: `kolor (${color})`,
+        mode: 'gradient',
+        solidColor: '#0F172A',
+        gradientType: 'linear',
+        gradientAngle: 135,
+        gradientStops: ['#0F172A', '#1D4ED8'],
+        labelPl: 'gradient YouTube',
       },
       currentLightroom: api.getView().lightroom,
       hasExistingMask: hasMask,
-      plannerSource: 'qwen-assisted',
+      plannerSource: 'ai-planner',
+      intentKind: 'youtube-thumbnail',
+      landmarks: DEFAULT_FACE_LANDMARKS,
+      requestedText: 'AI W PRAKTYCE',
+      requestedSubjectSide: 'left',
+      requestedTextSide: 'right',
     });
 
-  // === Scenariusz 1: Wykonanie planu wieloetapowego i poprawny podgląd ===
+  // === Test 1: Plan wykonuje się bez potrzeby dodatkowego „Zastosuj” ===
+  const ytPlan1 = makeYtPlan('react-fix01-1');
+  assert.equal(ytPlan1.steps.length, 6);
   await act(async () => {
-    await api.executeCreativePreview(makeBluePlan('react-req-1'));
+    await api.executeCreativePlan(ytPlan1);
+    await sleep(40);
   });
   {
     const v = api.getView();
-    assert.equal(v.andyPhase, 'awaiting-approval');
-    assert.ok(v.previewSession);
-    assert.equal(v.previewSession.status, 'PREVIEW_READY');
-    assert.ok(v.previewSession.postPreviewSnapshot);
+    assert.equal(v.andyPhase, 'executed', 'Bezpośrednie wykonanie kończy w phase=executed bez awaiting-approval');
+    assert.equal(v.previewSession, null);
+    assert.equal(v.lastReport?.report.status, 'committed');
+    assert.equal(v.lastReport?.report.undoStepsCreated, 6);
+    assert.equal(v.activeTemplateId, 'yt-thumb');
+    assert.equal(v.canvasWidth, 1280);
+    assert.equal(v.canvasHeight, 720);
     assert.equal(hasSubjectMaskOnLayers(v.layers), true);
-    assert.equal(v.background.mode, 'solid');
-    assert.equal(v.background.solidColor, '#1D4ED8');
-    assert.notEqual(v.lightroom.shadows, DEFAULT_LIGHTROOM.shadows);
-    assert.equal(v.history.length, 1);
-    assert.equal(v.historyIndex, 0);
-    assert.equal(v.previewSession.report.undoStepCreated, false);
+    assert.equal(v.background.mode, 'gradient');
+    assert.equal(v.layers.some((l) => l.type === 'text' && l.text === 'AI W PRAKTYCE'), true);
   }
-  pass('Scenariusz 1: wykonanie planu wieloetapowego ustawia PREVIEW_READY i zamraża postPreviewSnapshot bez zmiany historii');
+  pass('Test 1: Plan AI wykonuje się bezpośrednio bez dodatkowego „Zastosuj”');
 
-  // === Scenariusz 2: Zatwierdzenie rezultatu i brak powrotu po kolejnych rerenderach Reacta ===
-  const stateRevBeforeCommit = api.getView().stateRevision;
-  await act(async () => {
-    await api.commitCreativePreview();
-  });
+  // === Test 2: Kliknięcie poza panelem / rerendery Reacta nie cofają efektu ===
   for (let i = 0; i < 3; i += 1) {
     await act(async () => {
       api.forceRerender();
-      await sleep(15);
+      await sleep(10);
     });
   }
   {
     const v = api.getView();
-    assert.equal(v.previewSession, null, 'Aktywna sesja podglądu zostaje zamknięta po commitcie');
-    assert.ok(v.lastReport, 'Raport wykonania jest zachowany niezależnie od aktywnej sesji');
-    assert.equal(v.lastReport.diagnostics.status, 'COMMITTED');
-    assert.equal(v.history.length, 2);
-    assert.equal(v.historyIndex, 1);
-    assert.equal(hasSubjectMaskOnLayers(v.layers), true);
-    assert.equal(v.background.mode, 'solid');
-    assert.equal(v.background.solidColor, '#1D4ED8');
-    assert.notEqual(v.lightroom.shadows, DEFAULT_LIGHTROOM.shadows);
-    assert.equal(hasSubjectMaskOnLayers(v.runtime.layers), true);
-    assert.equal(v.runtime.background.solidColor, '#1D4ED8');
-    assert.equal(v.runtime.historyIndex, 1);
-  }
-  pass('Scenariusz 2: zatwierdzenie zachowuje postPreviewSnapshot po kolejnych rerenderach Reacta');
-
-  // === Scenariusz 3: Brak automatycznego STALE_STATE rollback przy własnej zmianie stateRevision i historyIndex ===
-  {
-    const v = api.getView();
-    assert.equal(v.andyPhase, 'executed', 'Phase musi pozostać executed (NIE stale!)');
-    assert.equal(v.lastReport?.diagnostics.staleReason, null);
-    assert.equal(v.lastReport?.diagnostics.rollbackSource, null);
-    assert.equal(v.lastReport?.diagnostics.stateRevisionBefore, stateRevBeforeCommit);
-    assert.equal(v.lastReport?.diagnostics.stateRevisionAfter, stateRevBeforeCommit + 1);
-    assert.equal(v.lastReport?.diagnostics.historyIndexBefore, 0);
-    assert.equal(v.lastReport?.diagnostics.historyIndexAfter, 1);
-  }
-  pass('Scenariusz 3: brak automatycznego STALE_STATE rollback przy własnej zmianie stateRevision i historyIndex');
-
-  // === Scenariusz 4: Rozpoczęcie kolejnego polecenia po zatwierdzeniu nie cofa zmian ===
-  await act(async () => {
-    await api.clearForNewCommand();
-    await api.applyDeterministicAdjustment(0.35);
-    await sleep(35);
-  });
-  {
-    const v = api.getView();
     assert.equal(v.andyPhase, 'executed');
-    assert.equal(hasSubjectMaskOnLayers(v.layers), true, 'Maska z planu nie może zniknąć');
-    assert.equal(v.background.solidColor, '#1D4ED8', 'Tło z planu nie może zniknąć');
-    assert.equal(v.lightroom.exposure, 0.35);
-    assert.equal(v.history.length, 3);
-    assert.equal(v.historyIndex, 2);
+    assert.equal(v.activeTemplateId, 'yt-thumb');
+    assert.equal(v.layers.some((l) => l.type === 'text'), true);
   }
-  pass('Scenariusz 4: kolejne polecenie po zatwierdzeniu nie cofa wcześniej zatwierdzonych zmian planu');
+  pass('Test 2: Kliknięcie poza panelem / rerendery Reacta zachowują rezultat');
 
-  // Cofnij deterministyczną korekcję, żeby mieć czysty stan tuż po planie (historyIdx=1)
+  // === Test 3: Zamknięcie lub przełączenie panelu AI (leftModule -> text / presets) nie cofa zmian ===
   await act(async () => {
-    assert.equal(api.undo(), true);
-  });
-  assert.equal(api.getView().historyIndex, 1);
-  assert.equal(api.getView().background.solidColor, '#1D4ED8');
-
-  // === Scenariusz 5: Zamknięcie / zmiana panelu Andy AI po zatwierdzeniu nie cofa zmian ===
-  await act(async () => {
+    api.setLeftModule('text');
+    await sleep(15);
     api.setLeftModule('presets');
-    await sleep(20);
+    await sleep(15);
   });
   {
     const v = api.getView();
     assert.equal(v.leftModule, 'presets');
+    assert.equal(v.activeTemplateId, 'yt-thumb');
     assert.equal(hasSubjectMaskOnLayers(v.layers), true);
-    assert.equal(v.background.solidColor, '#1D4ED8');
-    assert.notEqual(v.lightroom.shadows, DEFAULT_LIGHTROOM.shadows);
+    assert.equal(v.layers.some((l) => l.type === 'text'), true);
   }
   await act(async () => {
     api.setLeftModule('andy-ai');
-    await sleep(10);
   });
-  pass('Scenariusz 5: zamknięcie/przełączenie panelu Andy AI po zatwierdzeniu nie cofa zmian');
+  pass('Test 3: Zamknięcie / przełączenie panelu AI (np. kliknięcie tekstu) nie cofa zmian');
 
-  // === Scenariusz 6: Pojedyncze Undo przywraca dokładny prePreviewSnapshot ===
+  // === Test 4: 6-krokowy plan tworzy 6 wpisów w historii Undo + pominięty BiRefNet tworzy 5 ===
+  {
+    const v = api.getView();
+    assert.equal(v.history.length, 7);
+    assert.equal(v.historyIndex, 6);
+    for (let i = 1; i <= 6; i += 1) {
+      assert.equal(v.history[i].aiStepMeta?.source, 'andy-ai-plan');
+      assert.equal(v.history[i].aiStepMeta?.planId, ytPlan1.plan_id);
+      assert.equal(v.history[i].aiStepMeta?.stepIndex, i - 1);
+    }
+    assert.equal(v.lastAiPlanUndoInfo.canUndoPlan, true);
+    assert.equal(v.lastAiPlanUndoInfo.contiguousStepsCount, 6);
+  }
+  pass('Test 4: 6-krokowy plan tworzy dokładnie 6 oznaczonych wpisów w historii Undo');
+
+  // === Test 5: Pierwsze Ctrl+Z cofa wyłącznie dodany napis (krok 6) ===
   await act(async () => {
     assert.equal(api.undo(), true);
     await sleep(10);
   });
   {
     const v = api.getView();
-    assert.equal(v.historyIndex, 0);
-    assert.equal(hasSubjectMaskOnLayers(v.layers), false);
-    assert.equal(v.background.mode, 'photo');
-    assert.equal(v.lightroom.shadows, DEFAULT_LIGHTROOM.shadows);
-    assert.equal(v.runtime.background.mode, 'photo');
+    assert.equal(v.historyIndex, 5);
+    assert.equal(v.layers.some((l) => l.type === 'text'), false, 'Krok 6 (napis) cofnięty');
+    assert.notEqual(v.lightroom.shadows, DEFAULT_LIGHTROOM.shadows, 'Krok 5 (światło) zachowany');
+    assert.equal(v.background.mode, 'gradient', 'Krok 3 (tło) zachowany');
+    assert.equal(hasSubjectMaskOnLayers(v.layers), true, 'Krok 2 (maska) zachowany');
+    assert.equal(v.activeTemplateId, 'yt-thumb', 'Krok 1 (format) zachowany');
   }
-  pass('Scenariusz 6: pojedyncze Undo przywraca dokładny prePreviewSnapshot');
+  pass('Test 5: Pierwsze Ctrl+Z cofa wyłącznie dodany napis (krok 6)');
 
-  // === Scenariusz 7: Pojedyncze Redo przywraca dokładny postPreviewSnapshot ===
-  await act(async () => {
-    assert.equal(api.redo(), true);
-    await sleep(10);
-  });
-  {
-    const v = api.getView();
-    assert.equal(v.historyIndex, 1);
-    assert.equal(hasSubjectMaskOnLayers(v.layers), true);
-    assert.equal(v.background.mode, 'solid');
-    assert.equal(v.background.solidColor, '#1D4ED8');
-    assert.notEqual(v.lightroom.shadows, DEFAULT_LIGHTROOM.shadows);
-  }
-  pass('Scenariusz 7: pojedyncze Redo przywraca dokładny postPreviewSnapshot');
-
-  // === Scenariusz 8: Ochrona przed podwójnym kliknięciem „Zastosuj” ===
-  await act(async () => {
-    await api.executeCreativePreview(makeBluePlan('react-req-8-double', '#0EA5E9', true));
-  });
-  const historyIdxBeforeDoubleCommit = api.getView().historyIndex;
-  await act(async () => {
-    await Promise.all([api.commitCreativePreview(), api.commitCreativePreview()]);
-    await api.commitCreativePreview();
-    await sleep(20);
-  });
-  {
-    const v = api.getView();
-    assert.equal(
-      v.historyIndex,
-      historyIdxBeforeDoubleCommit + 1,
-      'Podwójne kliknięcie może przesunąć historyIndex dokładnie o 1'
-    );
-    assert.equal(
-      v.history.length,
-      historyIdxBeforeDoubleCommit + 2,
-      'Podwójne kliknięcie nie może dodać 2 kroków historii'
-    );
-    assert.equal(v.background.solidColor, '#0EA5E9');
-    assert.equal(v.andyPhase, 'executed');
-  }
-  pass('Scenariusz 8: ochrona przed podwójnym kliknięciem „Zastosuj” tworzy dokładnie 1 krok Undo');
-
-  // === Scenariusz 9: Odrzucenie niezatwierdzonego podglądu przywraca prePreviewSnapshot bez zmiany historii ===
-  const historyBeforeDiscard = api.getView().history.length;
-  const colorBeforeDiscard = api.getView().background.solidColor;
-  await act(async () => {
-    await api.executeCreativePreview(makeBluePlan('react-req-9-discard', '#DC2626', true));
-  });
-  assert.equal(api.getView().background.solidColor, '#DC2626');
-  await act(async () => {
-    await api.discardCreativePlan();
-    await sleep(15);
-  });
-  {
-    const v = api.getView();
-    assert.equal(v.previewSession, null);
-    assert.equal(v.background.solidColor, colorBeforeDiscard);
-    assert.equal(v.history.length, historyBeforeDiscard);
-  }
-  pass('Scenariusz 9: odrzucenie niezatwierdzonego podglądu przywraca dokładny prePreviewSnapshot bez zmiany historii');
-
-  // === Scenariusz 10: Przełączenie projektu w trakcie podglądu nie nadpisuje nowego projektu starym snapshotem ===
-  await act(async () => {
-    await api.executeCreativePreview(makeBluePlan('react-req-10-stale-switch', '#7C3AED', true));
-  });
-  assert.equal(api.getView().previewSession?.status, 'PREVIEW_READY');
-  await act(async () => {
-    api.switchProject({
-      projectId: 'proj-B',
-      photo: makeMainPhoto('photo-B', 'Projekt B', '/assets/portrait_b.jpg'),
-      lightroom: { exposure: 1.25 },
-      background: { mode: 'gradient', solidColor: '#111827' },
+  // === Test 6: Kolejne Ctrl+Z cofają korekcje -> kadrowanie -> tło -> maskę -> format aż do stanu bazowego ===
+  const expectedToolsRemoved = [
+    'apply_adjustments',
+    'crop_and_framing',
+    'background_replace',
+    'birefnet_segmentation',
+    'templates_and_presets',
+  ];
+  for (let i = 0; i < expectedToolsRemoved.length; i += 1) {
+    const idxBefore = api.getView().historyIndex;
+    assert.equal(api.getView().history[idxBefore].aiStepMeta?.tool, expectedToolsRemoved[i]);
+    await act(async () => {
+      assert.equal(api.undo(), true);
     });
-    await sleep(20);
-  });
-  {
-    const v = api.getView();
-    assert.equal(v.activeProjectId, 'proj-B');
-    assert.equal(v.activePhoto.id, 'photo-B');
-    assert.equal(v.lightroom.exposure, 1.25);
-    assert.equal(v.background.mode, 'gradient');
-    assert.equal(v.previewSession, null);
-    assert.equal(v.diagnostics?.status, 'DISCARDED');
-    assert.equal(v.diagnostics?.staleReason, 'project_changed');
   }
-  pass('Scenariusz 10: przełączenie projektu w trakcie podglądu nie nadpisuje nowego projektu starym prePreviewSnapshotem');
-
-  // === Scenariusz 11: Brak autozapisu niezakończonego podglądu; autozapis dopiero po COMMITTED ===
-  await act(async () => {
-    api.resetSavedProjectsCounter();
-    await api.executeCreativePreview(makeBluePlan('react-req-11-autosave', '#1D4ED8', false));
-    api.triggerManualAutoSaveTick();
-    await sleep(60);
-  });
-  assert.equal(
-    api.getView().autoSaveCount,
-    0,
-    'Podgląd roboczy (PREVIEW_READY) nie może zostać autozapisany!'
-  );
-  await act(async () => {
-    await api.commitCreativePreview();
-    await sleep(60);
-  });
-  {
-    const v = api.getView();
-    assert.equal(v.autoSaveCount, 1, 'Autozapis musi zapisać dokładnie zatwierdzony stan COMMITTED');
-    assert.equal(v.savedProjects.length, 1);
-    assert.equal(v.savedProjects[0].id, 'proj-B');
-    assert.equal(v.savedProjects[0].background.solidColor, '#1D4ED8');
-    assert.equal(hasSubjectMaskOnLayers(v.savedProjects[0].layers), true);
-  }
-  pass('Scenariusz 11: brak autozapisu podglądu roboczego; autozapis uruchamia się dopiero po COMMITTED');
-
-  // === Scenariusz 12: Ponowne otwarcie zapisanego projektu wiernie przywraca maskę, tło i korekcje ===
-  const savedProjectToReopen = api.getView().savedProjects[0];
-  await act(async () => {
-    api.switchProject({
-      projectId: 'proj-temp',
-      photo: makeMainPhoto('photo-temp', 'Tymczasowy', '/assets/temp.jpg'),
-    });
-    await sleep(10);
-  });
-  assert.equal(api.getView().activeProjectId, 'proj-temp');
-  await act(async () => {
-    api.openRecentProject(savedProjectToReopen);
-    await sleep(20);
-  });
-  {
-    const v = api.getView();
-    assert.equal(v.activeProjectId, savedProjectToReopen.id);
-    assert.equal(hasSubjectMaskOnLayers(v.layers), true);
-    assert.equal(v.background.mode, 'solid');
-    assert.equal(v.background.solidColor, '#1D4ED8');
-    assert.equal(v.lightroom.shadows, savedProjectToReopen.lightroom.shadows);
-  }
-  pass('Scenariusz 12: ponowne otwarcie zapisanego projektu przywraca maskę, tło i korekcje');
-
-  // === Scenariusz 13: LUMINA-ANDY-04 — Pełny 6-krokowy plan YouTube (1280×720) + edytowalne warstwy + 1× Undo/Redo ===
-  await act(async () => {
-    api.switchProject({
-      projectId: 'proj-yt-react',
-      photo: makeMainPhoto('photo-yt', 'Portret YouTube', '/assets/portrait_yt.jpg'),
-    });
-    await sleep(15);
-  });
-  const ytPlan = buildCreativeExecutionPlan({
-    requestId: 'react-req-13-yt',
-    goal: 'Zrób miniaturkę na YouTube z napisem „AI W PRAKTYCE”',
-    backgroundSpec: {
-      mode: 'gradient',
-      solidColor: '#0F172A',
-      gradientType: 'linear',
-      gradientAngle: 135,
-      gradientStops: ['#0F172A', '#1D4ED8'],
-      labelPl: 'gradient YouTube',
-    },
-    currentLightroom: api.getView().lightroom,
-    hasExistingMask: false,
-    plannerSource: 'ai-planner',
-    intentKind: 'youtube-thumbnail',
-    landmarks: DEFAULT_FACE_LANDMARKS,
-    requestedText: 'AI W PRAKTYCE',
-    requestedSubjectSide: 'left',
-    requestedTextSide: 'right',
-  });
-  assert.equal(ytPlan.steps.length, 6);
-
-  await act(async () => {
-    await api.executeCreativePreview(ytPlan);
-  });
-  {
-    const v = api.getView();
-    assert.equal(v.andyPhase, 'awaiting-approval');
-    assert.equal(v.activeTemplateId, 'yt-thumb');
-    assert.equal(v.canvasWidth, 1280);
-    assert.equal(v.canvasHeight, 720);
-    assert.equal(hasSubjectMaskOnLayers(v.layers), true);
-    assert.equal(v.background.mode, 'gradient');
-    const photoL = v.layers.find((l): l is PhotoLayer => l.type === 'photo');
-    const textL = v.layers.find((l): l is TextLayer => l.type === 'text');
-    assert.ok(photoL && photoL.x < 640);
-    assert.ok(textL && textL.text === 'AI W PRAKTYCE' && textL.x > 640);
-    assert.equal(v.history.length, 1);
-  }
-
-  await act(async () => {
-    await api.commitCreativePreview();
-    api.setLeftModule('text');
-    await sleep(20);
-  });
-  {
-    const v = api.getView();
-    assert.equal(v.leftModule, 'text');
-    assert.equal(v.activeTemplateId, 'yt-thumb');
-    assert.equal(v.canvasWidth, 1280);
-    assert.equal(v.canvasHeight, 720);
-    assert.equal(v.layers.some((l) => l.type === 'text'), true);
-    assert.equal(v.history.length, 2);
-    assert.equal(v.historyIndex, 1);
-  }
-
-  await act(async () => {
-    assert.equal(api.undo(), true);
-    await sleep(10);
-  });
   {
     const v = api.getView();
     assert.equal(v.historyIndex, 0);
     assert.equal(v.activeTemplateId, 'original');
     assert.equal(v.canvasWidth, 960);
     assert.equal(v.canvasHeight, 1200);
-    assert.equal(v.layers.some((l) => l.type === 'text'), false);
     assert.equal(hasSubjectMaskOnLayers(v.layers), false);
     assert.equal(v.background.mode, 'photo');
   }
+  pass('Test 6: Kolejne Ctrl+Z cofają wszystkie etapy po kolei aż do stanu wyjściowego');
 
-  await act(async () => {
-    assert.equal(api.redo(), true);
-    await sleep(10);
-  });
+  // === Test 7: Ctrl+Y przywraca poszczególne etapy w odwrotnej kolejności ===
+  for (let r = 1; r <= 6; r += 1) {
+    await act(async () => {
+      assert.equal(api.redo(), true);
+    });
+    assert.equal(api.getView().historyIndex, r);
+  }
   {
     const v = api.getView();
-    assert.equal(v.historyIndex, 1);
     assert.equal(v.activeTemplateId, 'yt-thumb');
-    assert.equal(v.canvasWidth, 1280);
-    assert.equal(v.canvasHeight, 720);
     assert.equal(v.layers.some((l) => l.type === 'text'), true);
     assert.equal(hasSubjectMaskOnLayers(v.layers), true);
   }
-  pass('Scenariusz 13: LUMINA-ANDY-04 pełny 6-krokowy plan YouTube, edytowalne warstwy i 1× Undo/Redo');
+  pass('Test 7: Ctrl+Y przywraca wszystkie 6 etapów w dokładnej kolejności');
+
+  // === Test 8: Kolejne polecenie AI nie cofa poprzedniego planu ===
+  await act(async () => {
+    await api.clearForNewCommand();
+    await api.applyDeterministicAdjustment(0.4);
+    await sleep(35);
+  });
+  {
+    const v = api.getView();
+    assert.equal(v.activeTemplateId, 'yt-thumb');
+    assert.equal(v.layers.some((l) => l.type === 'text'), true);
+    assert.equal(v.lightroom.exposure, 0.4);
+    assert.equal(v.historyIndex, 7);
+  }
+  pass('Test 8: Rozpoczęcie kolejnego polecenia AI nie cofa pracy poprzedniego planu');
+
+  // === Test 9: Edycje ręczne po AI działają normalnie i bezpiecznie blokują „Cofnij cały plan AI” ===
+  await act(async () => {
+    api.switchProject({
+      projectId: 'proj-manual-guard',
+      photo: makeMainPhoto('photo-guard', 'Manual Guard Test', '/assets/portrait_guard.jpg'),
+    });
+    await sleep(10);
+  });
+  await act(async () => {
+    await api.executeCreativePlan(makeYtPlan('react-fix01-9-guard'));
+    await sleep(30);
+    await api.applyManualAdjustment(0.6);
+    await sleep(20);
+  });
+  {
+    const v = api.getView();
+    assert.equal(v.lastAiPlanUndoInfo.canUndoPlan, false, 'Późniejsza zmiana ręczna musi blokować grupowe cofnięcie całego planu');
+    assert.ok(v.lastAiPlanUndoInfo.blockedReason);
+    assert.equal(api.undoEntireAiPlan(), false, 'Wywołanie undoEntireAiPlan po zmianie ręcznej musi zostać bezpiecznie odrzucone');
+    assert.equal(api.getView().lightroom.exposure, 0.6, 'Zmiana ręczna pozostała nienaruszona');
+  }
+  // Undo the manual edit, then test that whole-plan undo works when no later edits sit above it!
+  await act(async () => {
+    assert.equal(api.undo(), true);
+  });
+  assert.equal(api.getView().lastAiPlanUndoInfo.canUndoPlan, true);
+  await act(async () => {
+    assert.equal(api.undoEntireAiPlan(), true);
+    await sleep(20);
+  });
+  assert.equal(api.getView().historyIndex, 0);
+  assert.equal(api.getView().activeTemplateId, 'original');
+  pass('Test 9: Edycje ręczne po AI działają i bezpiecznie chronią przed nadpisaniem przy „Cofnij cały plan AI”');
+
+  // === Test 10: Błąd w trakcie planu (krok 2 BiRefNet) zachowuje krok 1 (format) i cofa tylko błędny krok ===
+  await act(async () => {
+    api.switchProject({
+      projectId: 'proj-err-react',
+      photo: makeMainPhoto('photo-err', 'Błąd w kroku 2', '/assets/portrait_err.jpg'),
+    });
+    api.setSegmentationBehavior({ fail: true, delayMs: 0 });
+    await sleep(10);
+  });
+  await act(async () => {
+    await api.executeCreativePlan(makeYtPlan('react-fix01-10-fail'));
+    await sleep(40);
+  });
+  {
+    const v = api.getView();
+    assert.equal(v.andyPhase, 'error');
+    assert.equal(v.lastReport?.report.status, 'failed');
+    assert.equal(v.lastReport?.report.undoStepsCreated, 1);
+    assert.equal(v.lastReport?.report.rollbackPerformed, true);
+    assert.equal(v.activeTemplateId, 'yt-thumb', 'Ukończony krok 1 (format 1280×720) został zachowany');
+    assert.equal(hasSubjectMaskOnLayers(v.layers), false, 'Błędny krok 2 nie zostawił pół-maski');
+    assert.equal(v.history.length, 2);
+    assert.equal(v.historyIndex, 1);
+  }
+  api.setSegmentationBehavior({ fail: false, delayMs: 0 });
+  pass('Test 10: Błąd w trakcie planu zachowuje ukończone wcześniejsze etapy i cofa tylko nieudany krok');
+
+  // === Test 11: Anulowanie w trakcie planu (AbortSignal) + przełączenie panelu podczas wykonywania ===
+  await act(async () => {
+    api.switchProject({
+      projectId: 'proj-abort-react',
+      photo: makeMainPhoto('photo-abort', 'Abort w kroku 2', '/assets/portrait_abort.jpg'),
+    });
+    api.setSegmentationBehavior({ delayMs: 90, fail: false });
+    api.resetSavedProjectsCounter();
+    await sleep(10);
+  });
+  await act(async () => {
+    const execPromise = api.executeCreativePlan(makeYtPlan('react-fix01-11-abort'));
+    // Switch leftModule mid-execution -> MUST NOT cancel execution!
+    setTimeout(() => {
+      api.setLeftModule('presets');
+    }, 10);
+    // Explicitly check autosave blocked while executing-plan & abort at 35ms (after step 0 committed, during step 1 BiRefNet)
+    setTimeout(() => {
+      api.triggerManualAutoSaveTick();
+      assert.equal(api.getView().autoSaveCount, 0, 'Autozapis zablokowany w trakcie niepełnej segmentacji!');
+      api.cancelAndy();
+    }, 35);
+    await execPromise;
+    await sleep(45);
+  });
+  {
+    const v = api.getView();
+    assert.equal(v.andyPhase, 'cancelled');
+    assert.equal(v.lastReport?.report.status, 'cancelled');
+    assert.equal(v.lastReport?.report.undoStepsCreated, 1);
+    assert.equal(v.activeTemplateId, 'yt-thumb', 'Krok 1 wykonany przed przerwaniem został zachowany');
+    assert.equal(hasSubjectMaskOnLayers(v.layers), false, 'Przerwany krok 2 wycofany bez niekompletnej maski');
+    assert.equal(v.autoSaveCount, 1, 'Autozapis wykonał się dopiero po czystym zatrzymaniu');
+  }
+  api.setSegmentationBehavior({ delayMs: 0, fail: false });
+  pass('Test 11: Anulowanie (AbortSignal) zachowuje ukończone kroki, przełączenie panelu w trakcie nie przerywa planu');
+
+  // === Test 12: Autozapis i ponowne otwarcie projektu wiernie przywraca zapisany stan ===
+  await act(async () => {
+    api.switchProject({
+      projectId: 'proj-autosave-fix01',
+      photo: makeMainPhoto('photo-as', 'Autozapis FIX-01', '/assets/portrait_as.jpg'),
+    });
+    api.resetSavedProjectsCounter();
+    await sleep(10);
+  });
+  await act(async () => {
+    await api.executeCreativePlan(makeYtPlan('react-fix01-12-autosave'));
+    await sleep(50);
+  });
+  const savedSnap = api.getView().savedProjects[0];
+  assert.ok(savedSnap);
+  assert.equal(api.getView().autoSaveCount, 1, 'Autozapis uruchamia się raz po spójnym zakończeniu planu');
+  await act(async () => {
+    api.switchProject({
+      projectId: 'proj-other',
+      photo: makeMainPhoto('photo-other', 'Inny projekt', '/assets/other.jpg'),
+    });
+    await sleep(10);
+    api.openRecentProject(savedSnap);
+    await sleep(15);
+  });
+  {
+    const v = api.getView();
+    assert.equal(v.activeProjectId, 'proj-autosave-fix01');
+    assert.equal(v.activeTemplateId, 'yt-thumb');
+    assert.equal(hasSubjectMaskOnLayers(v.layers), true);
+    assert.equal(v.background.mode, 'gradient');
+    assert.equal(v.layers.some((l) => l.type === 'text' && l.text === 'AI W PRAKTYCE'), true);
+  }
+  pass('Test 12: Autozapis nie zapisuje stanów pośrednich i wiernie przywraca projekt po ponownym otwarciu');
+
+  // === Test 13: Porównanie Przed/Po działa niezależnie i nie modyfikuje historii Undo ===
+  {
+    const histLenBefore = api.getView().history.length;
+    const histIdxBefore = api.getView().historyIndex;
+    await act(async () => {
+      api.toggleBeforeAfter();
+    });
+    assert.equal(api.getView().beforeAfter.enabled, true);
+    assert.equal(api.getView().history.length, histLenBefore);
+    assert.equal(api.getView().historyIndex, histIdxBefore);
+    await act(async () => {
+      api.toggleBeforeAfter();
+    });
+    assert.equal(api.getView().beforeAfter.enabled, false);
+    assert.equal(api.getView().history.length, histLenBefore);
+    assert.equal(api.getView().historyIndex, histIdxBefore);
+  }
+  pass('Test 13: Porównanie Przed/Po działa niezależnie i nie tworzy wpisów w historii Undo');
+
+  // === Test 14: Strukturalne klonowanie współdzieli ciężkie stringi imageSrc/maskSrc + brak modyfikacji oryginału ===
+  await act(async () => {
+    api.switchProject({
+      projectId: 'proj-mem-test',
+      photo: makeMainPhoto('photo-mem', 'Memory Test', '/assets/original_immutable_hi_res.jpg'),
+    });
+    await sleep(10);
+  });
+  await act(async () => {
+    await api.executeCreativePlan(makeYtPlan('react-fix01-14-mem'));
+    await sleep(40);
+  });
+  {
+    const v = api.getView();
+    assert.equal(v.activePhoto.src, '/assets/original_immutable_hi_res.jpg');
+    assert.equal(v.history.length, 7);
+    const step0Photo = v.history[0].layers.find((l): l is PhotoLayer => l.type === 'photo')!;
+    const step6Photo = v.history[6].layers.find((l): l is PhotoLayer => l.type === 'photo')!;
+    const step2Photo = v.history[2].layers.find((l): l is PhotoLayer => l.type === 'photo')!;
+    assert.equal(step0Photo.imageSrc, v.activePhoto.src);
+    assert.equal(step6Photo.imageSrc, step0Photo.imageSrc);
+    // Verify structural sharing of maskSrc from step 2 through step 6
+    assert.ok(step2Photo.maskSrc);
+    assert.equal(step6Photo.maskSrc, step2Photo.maskSrc);
+  }
+  pass('Test 14: Wydajność pamięciowa klonowania strukturalnego i nienaruszalność źródłowej fotografii');
 
   await act(async () => {
     root.unmount();
   });
 
-  console.log(`\nALL ${passed}/13 REAL REACT INTEGRATION TESTS PASSED!`);
+  console.log(`\nALL ${passed}/14 LUMINA-ANDY-04-FIX-01 REAL REACT ACCEPTANCE TESTS PASSED!`);
 }
 
 runReactIntegrationTests().catch((err) => {

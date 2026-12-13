@@ -306,6 +306,7 @@ export interface CreativeStepExecutionResult {
   status: CreativeStepStatus;
   durationMs: number;
   summary: string;
+  historyStepCreated?: boolean;
   skipReason?: string;
   errorMessage?: string;
 }
@@ -363,7 +364,11 @@ export interface CreativeTransactionDiagnostics {
 }
 
 export function computeSnapshotChecksum(snapshot: unknown): string {
-  const json = JSON.stringify(snapshot) ?? 'null';
+  const normalized =
+    snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) && 'aiStepMeta' in snapshot
+      ? { ...(snapshot as Record<string, unknown>), aiStepMeta: undefined }
+      : snapshot;
+  const json = JSON.stringify(normalized) ?? 'null';
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
   for (let i = 0; i < json.length; i += 1) {
@@ -385,6 +390,12 @@ export interface CreativeExecutionReport {
   steps: CreativeStepExecutionResult[];
   rollbackPerformed: boolean;
   undoStepCreated: boolean;
+  undoStepsCreated?: number;
+  completedStepsCount?: number;
+  failedStepId?: string;
+  stoppedReason?: string;
+  providerId?: string;
+  modelId?: string;
   errorCode?: string;
   errorMessage?: string;
   metrics: CreativePerformanceMetrics;

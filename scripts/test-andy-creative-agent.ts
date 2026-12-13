@@ -29,6 +29,10 @@ import {
 } from '../src/engine/planExecutor';
 import { DEFAULT_MCP_BRIDGE_SETTINGS } from '../src/shared/mcpContract';
 import {
+  cloneEditorSnapshotStructural,
+  inspectAiPlanUndoAvailability,
+} from '../src/engine/snapshotClone';
+import {
   BackgroundSettings,
   EditorSnapshot,
   LightroomSettings,
@@ -53,7 +57,7 @@ interface InMemoryStudioHarness {
 }
 
 function cloneSnap(s: EditorSnapshot): EditorSnapshot {
-  return JSON.parse(JSON.stringify(s)) as EditorSnapshot;
+  return cloneEditorSnapshotStructural(s);
 }
 
 function createHarness(withExistingMask = false): InMemoryStudioHarness {
@@ -140,6 +144,7 @@ function createHarness(withExistingMask = false): InMemoryStudioHarness {
     captureWorkingSnapshot: () => cloneSnap(harness.working),
     restoreWorkingSnapshot: (snap) => {
       harness.working = cloneSnap(snap);
+      delete harness.working.aiStepMeta;
     },
     runBiRefNetSegmentation: async (_args, signal) => {
       harness.birefnetInvocationCount += 1;
@@ -235,6 +240,18 @@ function createHarness(withExistingMask = false): InMemoryStudioHarness {
       harness.stateRevision += 1;
       harness.auditLog.push(info.plan.plan_id);
     },
+    commitStepAsUndo: async (info) => {
+      const committed = cloneSnap(info.postStepSnapshot);
+      committed.aiStepMeta = { ...info.aiStepMeta };
+      harness.working = cloneSnap(info.postStepSnapshot);
+      delete harness.working.aiStepMeta;
+      const nextStack = harness.history.slice(0, harness.historyIndex + 1);
+      nextStack.push(committed);
+      harness.history = nextStack;
+      harness.historyIndex = nextStack.length - 1;
+      harness.stateRevision += 1;
+      harness.auditLog.push(`${info.plan.plan_id}:${info.step.step_id}`);
+    },
   };
 
   // Wire real browser adapter composition methods (template, crop, text) into the harness
@@ -294,8 +311,11 @@ function createHarness(withExistingMask = false): InMemoryStudioHarness {
     setPreviewConsent: () => {},
     applyLightroomAtomic: (nextLr) => {
       harness.working.lightroom = nextLr;
+      delete harness.working.aiStepMeta;
+      const manualSnap = cloneSnap(harness.working);
+      delete manualSnap.aiStepMeta;
       const nextStack = harness.history.slice(0, harness.historyIndex + 1);
-      nextStack.push(cloneSnap(harness.working));
+      nextStack.push(manualSnap);
       harness.history = nextStack;
       harness.historyIndex = nextStack.length - 1;
       harness.stateRevision += 1;
@@ -304,6 +324,7 @@ function createHarness(withExistingMask = false): InMemoryStudioHarness {
       if (harness.historyIndex <= 0) return false;
       harness.historyIndex -= 1;
       harness.working = cloneSnap(harness.history[harness.historyIndex]);
+      delete harness.working.aiStepMeta;
       harness.stateRevision += 1;
       return true;
     },
@@ -311,6 +332,7 @@ function createHarness(withExistingMask = false): InMemoryStudioHarness {
       if (harness.historyIndex >= harness.history.length - 1) return false;
       harness.historyIndex += 1;
       harness.working = cloneSnap(harness.history[harness.historyIndex]);
+      delete harness.working.aiStepMeta;
       harness.stateRevision += 1;
       return true;
     },
@@ -1093,7 +1115,223 @@ async function runTests() {
     pass('LUMINA-ANDY-04 Test C: ścisłe odrzucenie niezaimplementowanych narzędzi przez Zod i parseStrictPlannerResponse');
   }
 
-  console.log(`\nALL ${passed} LUMINA-ANDY-03 / LUMINA-ANDY-04 CREATIVE AGENT TESTS PASSED!`);
+  // === LUMINA-ANDY-04-FIX-01 TEST D: Bezpośrednie wykonanie 6-krokowego planu YouTube -> 6 kroków Undo -> Ctrl+Z/Ctrl+Y krok po kroku + bezpieczne Cofnij cały plan AI ===
+  {
+    const h = createHarness(false);
+    const executor = new CreativePlanExecutor();
+    const ytDirectPlan = buildCreativeExecutionPlan({
+      requestId: 'req-fix01-direct-yt-6',
+      goal: 'Zrób miniaturę YouTube z napisem „DIRECT AI” po prawej i mną po lewej',
+      backgroundSpec: {
+        mode: 'gradient',
+        solidColor: '#0F172A',
+        gradientType: 'linear',
+        gradientAngle: 135,
+        gradientStops: ['#0F172A', '#1D4ED8'],
+        labelPl: 'gradient YouTube',
+      },
+      currentLightroom: h.working.lightroom,
+      hasExistingMask: false,
+      plannerSource: 'ai-planner',
+      requestedText: 'DIRECT AI',
+      requestedSubjectSide: 'left',
+      requestedTextSide: 'right',
+      intentKind: 'youtube-thumbnail',
+    });
+    assert.equal(ytDirectPlan.steps.length, 6);
+
+    const directResult = await executor.executePlanDirect(ytDirectPlan, h.adapter, {
+      expectedState: h.adapter.getStateGuard(),
+      qwenInferenceMs: 1470,
+      qwenCallCount: 1,
+      qwenDeviceUsed: 'chatgpt:gpt-6.2-sol',
+      providerId: 'chatgpt',
+      modelId: 'gpt-6.2-sol',
+    });
+
+    assert.equal(directResult.report.status, 'committed');
+    assert.equal(directResult.report.undoStepsCreated, 6);
+    assert.equal(directResult.report.completedStepsCount, 6);
+    assert.equal(directResult.report.providerId, 'chatgpt');
+    assert.equal(directResult.report.modelId, 'gpt-6.2-sol');
+    assert.equal(h.history.length, 7);
+    assert.equal(h.historyIndex, 6);
+    for (let i = 1; i <= 6; i += 1) {
+      assert.equal(h.history[i].aiStepMeta?.source, 'andy-ai-plan');
+      assert.equal(h.history[i].aiStepMeta?.planId, ytDirectPlan.plan_id);
+      assert.equal(h.history[i].aiStepMeta?.stepIndex, i - 1);
+      assert.equal(h.history[i].aiStepMeta?.providerId, 'chatgpt');
+    }
+
+    // Safe whole-plan undo availability right after plan
+    const availBeforeManual = inspectAiPlanUndoAvailability(
+      h.history,
+      h.historyIndex,
+      ytDirectPlan.plan_id
+    );
+    assert.equal(availBeforeManual.canUndoPlan, true);
+    assert.equal(availBeforeManual.targetHistoryIndex, 0);
+    assert.equal(availBeforeManual.contiguousStepsCount, 6);
+
+    // 1st Undo reverses ONLY step 6 (text_overlay)
+    await h.commandEngine.execute('undo', {}, { source: 'ui', actor: 'User', requestId: 'd-u1', skipApproval: true });
+    assert.equal(h.historyIndex, 5);
+    assert.equal(h.working.layers.some((l) => l.type === 'text'), false);
+    assert.notEqual(h.working.lightroom.shadows, DEFAULT_LIGHTROOM.shadows);
+    assert.equal(h.working.background.mode, 'gradient');
+    assert.equal(h.working.templateId, 'yt-thumb');
+
+    // 2nd Undo reverses ONLY step 5 (apply_adjustments)
+    await h.commandEngine.execute('undo', {}, { source: 'ui', actor: 'User', requestId: 'd-u2', skipApproval: true });
+    assert.equal(h.historyIndex, 4);
+    assert.equal(h.working.lightroom.shadows, DEFAULT_LIGHTROOM.shadows);
+    assert.equal(h.working.background.mode, 'gradient');
+
+    // 3rd Undo reverses ONLY step 4 (crop_and_framing)
+    await h.commandEngine.execute('undo', {}, { source: 'ui', actor: 'User', requestId: 'd-u3', skipApproval: true });
+    assert.equal(h.historyIndex, 3);
+    assert.equal((h.working.layers[0] as PhotoLayer).cropBox, undefined);
+    assert.equal(h.working.background.mode, 'gradient');
+
+    // 4th Undo reverses ONLY step 3 (background_replace)
+    await h.commandEngine.execute('undo', {}, { source: 'ui', actor: 'User', requestId: 'd-u4', skipApproval: true });
+    assert.equal(h.historyIndex, 2);
+    assert.equal(h.working.background.mode, 'transparent');
+    assert.equal(hasSubjectMaskOnLayers(h.working.layers), true);
+
+    // 5th Undo reverses ONLY step 2 (birefnet_segmentation)
+    await h.commandEngine.execute('undo', {}, { source: 'ui', actor: 'User', requestId: 'd-u5', skipApproval: true });
+    assert.equal(h.historyIndex, 1);
+    assert.equal(hasSubjectMaskOnLayers(h.working.layers), false);
+    assert.equal(h.working.templateId, 'yt-thumb');
+
+    // 6th Undo reverses step 1 (templates_and_presets) back to original
+    await h.commandEngine.execute('undo', {}, { source: 'ui', actor: 'User', requestId: 'd-u6', skipApproval: true });
+    assert.equal(h.historyIndex, 0);
+    assert.equal(h.working.templateId, 'original');
+    assert.equal(h.working.canvasWidth, 960);
+
+    // 6 Redos restore every step in exact order
+    for (let r = 1; r <= 6; r += 1) {
+      await h.commandEngine.execute('redo', {}, { source: 'ui', actor: 'User', requestId: `d-r${r}`, skipApproval: true });
+      assert.equal(h.historyIndex, r);
+    }
+    assert.equal(h.working.layers.some((l) => l.type === 'text'), true);
+    assert.equal(h.working.templateId, 'yt-thumb');
+
+    // Manual edit after plan must safely block whole-plan Undo
+    await h.commandEngine.execute(
+      'apply_adjustments',
+      { mode: 'set', exposure: 0.4 },
+      { source: 'ui', actor: 'User', requestId: 'd-manual-1', skipApproval: true }
+    );
+    const availAfterManual = inspectAiPlanUndoAvailability(
+      h.history,
+      h.historyIndex,
+      ytDirectPlan.plan_id
+    );
+    assert.equal(availAfterManual.canUndoPlan, false);
+    assert.ok(availAfterManual.blockedReason);
+
+    pass('LUMINA-ANDY-04-FIX-01 Test D: 6-step executePlanDirect -> 6 wpisów Undo, cofanie/ponawianie krok po kroku i bezpieczne Cofnij cały plan AI');
+  }
+
+  // === LUMINA-ANDY-04-FIX-01 TEST E: Skipped BiRefNet i No-Op krok nie tworzą nadmiarowych wpisów Undo ===
+  {
+    const h = createHarness(true);
+    const executor = new CreativePlanExecutor();
+    const skipPlan = buildCreativeExecutionPlan({
+      requestId: 'req-fix01-skip-noop',
+      goal: 'Zamień tło na niebieskie bez zmian oświetlenia',
+      backgroundSpec: { mode: 'solid', solidColor: '#1D4ED8', labelPl: 'niebieski' },
+      currentLightroom: h.working.lightroom,
+      hasExistingMask: true,
+      plannerSource: 'deterministic-router',
+    });
+    // Keep only segment + background, then append an explicit no-op adjustment step
+    skipPlan.steps = skipPlan.steps.filter(
+      (s) => s.tool === 'birefnet_segmentation' || s.tool === 'background_replace'
+    );
+    skipPlan.steps.push({
+      step_id: 'step-noop',
+      title: 'Korekta bez zmian',
+      tool: 'apply_adjustments',
+      arguments: { mode: 'delta', exposure: 0, reason: 'Brak zmiany ekspozycji (no-op)' },
+      dependencies: [skipPlan.steps[skipPlan.steps.length - 1].step_id],
+      preconditions: ['valid_lightroom_bounds'],
+      expected_result: 'Brak zmian stanu',
+    });
+
+    const res = await executor.executePlanDirect(skipPlan, h.adapter);
+    assert.equal(res.report.status, 'committed');
+    assert.equal(res.report.steps[0].status, 'skipped');
+    assert.equal(res.report.steps[0].historyStepCreated, false);
+    const noopStepRes = res.report.steps.find((s) => s.stepId === 'step-noop')!;
+    assert.equal(noopStepRes.status, 'completed');
+    assert.equal(noopStepRes.historyStepCreated, false);
+    assert.equal(res.report.undoStepsCreated, 1, 'Tylko background_replace zmienił stan -> 1 wpis Undo');
+    assert.equal(h.history.length, 2);
+
+    pass('LUMINA-ANDY-04-FIX-01 Test E: kroki skipped i no-op nie tworzą nadmiarowych wpisów Undo');
+  }
+
+  // === LUMINA-ANDY-04-FIX-01 TEST F: Błąd w kroku 2 i AbortSignal w trakcie planu zachowują ukończone kroki i cofają tylko przerwany krok ===
+  {
+    // Mid-plan failure: step 1 (BiRefNet) commits, step 2 (background) fails -> step 1 preserved, step 2 rolled back
+    const hErr = createHarness(false);
+    hErr.failBackgroundStep = true;
+    const execErr = new CreativePlanExecutor();
+    const errPlan = buildCreativeExecutionPlan({
+      requestId: 'req-fix01-mid-fail',
+      goal: 'Zamień tło na niebieskie i dopasuj oświetlenie',
+      backgroundSpec: { mode: 'solid', solidColor: '#1D4ED8', labelPl: 'niebieski' },
+      currentLightroom: hErr.working.lightroom,
+      hasExistingMask: false,
+      plannerSource: 'deterministic-router',
+    });
+    const errRes = await execErr.executePlanDirect(errPlan, hErr.adapter);
+    assert.equal(errRes.report.status, 'failed');
+    assert.equal(errRes.report.rollbackPerformed, true);
+    assert.equal(errRes.report.undoStepsCreated, 1);
+    assert.equal(errRes.report.steps[0].status, 'completed');
+    assert.equal(errRes.report.steps[1].status, 'failed');
+    assert.equal(errRes.report.steps[2].status, 'cancelled');
+    assert.equal(hasSubjectMaskOnLayers(hErr.working.layers), true, 'Ukończony krok 1 (maska) pozostaje');
+    assert.equal(hErr.working.background.mode, 'transparent', 'Nieudany krok 2 cofnięty do stanu sprzed kroku 2');
+    assert.equal(hErr.history.length, 2);
+
+    // AbortSignal during step 2 (BiRefNet delayed) after step 1 (template) committed
+    const hAbort = createHarness(false);
+    hAbort.birefnetDelayMs = 80;
+    const execAbort = new CreativePlanExecutor();
+    const abortPlan = buildCreativeExecutionPlan({
+      requestId: 'req-fix01-mid-abort',
+      goal: 'Miniaturka YouTube',
+      backgroundSpec: { mode: 'solid', solidColor: '#0F172A', labelPl: 'ciemny' },
+      currentLightroom: hAbort.working.lightroom,
+      hasExistingMask: false,
+      plannerSource: 'deterministic-router',
+      intentKind: 'youtube-thumbnail',
+      wantsNoText: true,
+    });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 20);
+    const abortRes = await execAbort.executePlanDirect(abortPlan, hAbort.adapter, {
+      signal: ac.signal,
+    });
+    assert.equal(abortRes.report.status, 'cancelled');
+    assert.equal(abortRes.report.rollbackPerformed, true);
+    assert.equal(abortRes.report.undoStepsCreated, 1);
+    assert.equal(abortRes.report.steps[0].status, 'completed');
+    assert.equal(abortRes.report.steps[1].status, 'cancelled');
+    assert.equal(hAbort.working.templateId, 'yt-thumb', 'Ukończony krok 1 (szablon) zachowany');
+    assert.equal(hasSubjectMaskOnLayers(hAbort.working.layers), false, 'Przerwany krok 2 wycofany czysto');
+    assert.equal(hAbort.history.length, 2);
+
+    pass('LUMINA-ANDY-04-FIX-01 Test F: błąd w środku planu i AbortSignal cofają wyłącznie bieżący krok i zachowują wcześniejsze kroki Undo');
+  }
+
+  console.log(`\nALL ${passed} LUMINA-ANDY-03 / LUMINA-ANDY-04 / FIX-01 CREATIVE AGENT TESTS PASSED!`);
 }
 
 runTests().catch((err) => {

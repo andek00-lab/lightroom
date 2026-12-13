@@ -479,6 +479,18 @@ export interface BeforeAfterState {
   position: number; // 0..100
 }
 
+export interface AiHistoryStepMetadata {
+  source: 'andy-ai-plan';
+  planId: string;
+  requestId: string;
+  stepId: string;
+  stepIndex: number;
+  operationName: string;
+  tool: string;
+  providerId?: string;
+  modelId?: string;
+}
+
 export interface EditorSnapshot {
   templateId: string;
   canvasWidth: number;
@@ -489,6 +501,7 @@ export interface EditorSnapshot {
   layers: EditorLayer[];
   layerGroups?: LayerGroup[];
   guides?: CanvasGuide[];
+  aiStepMeta?: AiHistoryStepMetadata;
 }
 
 export interface RecentProject {

@@ -19,7 +19,13 @@ import { getPhotographyToolSpec } from '../shared/photographyToolRegistry';
 import { ADJUSTMENT_BOUNDS, CommandErrorCode, NumericAdjustmentKey } from '../shared/mcpContract';
 import { clampAdjustmentValue } from '../shared/andyEngineContract';
 import { CommandExecutionError, ExpectedProjectStateGuard } from './commandEngine';
-import { EditorLayer, EditorSnapshot, LightroomSettings, PhotoLayer } from '../types/editor';
+import {
+  AiHistoryStepMetadata,
+  EditorLayer,
+  EditorSnapshot,
+  LightroomSettings,
+  PhotoLayer,
+} from '../types/editor';
 
 export interface CreativePlanValidationResult {
   valid: boolean;
@@ -83,6 +89,16 @@ export interface CreativeToolAdapter<TSnapshot = EditorSnapshot> {
     postPreviewSnapshot: TSnapshot;
     reportSummary: string;
   }) => Promise<void> | void;
+  commitStepAsUndo?: (info: {
+    sessionId: string;
+    plan: CreativeExecutionPlan;
+    step: CreativePlanStep;
+    stepIndex: number;
+    preStepSnapshot: TSnapshot;
+    postStepSnapshot: TSnapshot;
+    aiStepMeta: AiHistoryStepMetadata;
+    summary: string;
+  }) => Promise<void> | void;
 }
 
 export interface CreativePreviewSession<TSnapshot = EditorSnapshot> {
@@ -92,6 +108,17 @@ export interface CreativePreviewSession<TSnapshot = EditorSnapshot> {
   prePreviewSnapshot: TSnapshot;
   postPreviewSnapshot: TSnapshot;
   prePreviewGuard: ExpectedProjectStateGuard;
+  beforePreviewDataUrl: string | null;
+  afterPreviewDataUrl: string | null;
+  report: CreativeExecutionReport;
+  diagnostics: CreativeTransactionDiagnostics;
+}
+
+export interface CreativeDirectExecutionResult<TSnapshot = EditorSnapshot> {
+  sessionId: string;
+  plan: CreativeExecutionPlan;
+  prePlanSnapshot: TSnapshot;
+  postPlanSnapshot: TSnapshot;
   beforePreviewDataUrl: string | null;
   afterPreviewDataUrl: string | null;
   report: CreativeExecutionReport;
@@ -256,7 +283,7 @@ function createSessionId(): string {
 
 const ALLOWED_TRANSITIONS: Record<CreativeTransactionStatus, CreativeTransactionStatus[]> = {
   IDLE: ['EXECUTING'],
-  EXECUTING: ['PREVIEW_READY', 'CANCELLING', 'FAILED'],
+  EXECUTING: ['PREVIEW_READY', 'COMMITTING', 'COMMITTED', 'CANCELLING', 'FAILED'],
   PREVIEW_READY: ['COMMITTING', 'DISCARDING'],
   COMMITTING: ['COMMITTED', 'FAILED'],
   COMMITTED: [],
@@ -327,6 +354,676 @@ export class CreativePlanExecutor {
     session.status = to;
     session.report.transactionStatus = to;
     session.report.transactionDiagnostics = cloneDiagnostics(session.diagnostics);
+  }
+
+  private async runSingleCreativeStep<TSnapshot>(
+    step: CreativePlanStep,
+    entry: CreativeStepExecutionResult,
+    stepIdx: number,
+    totalSteps: number,
+    adapter: CreativeToolAdapter<TSnapshot>,
+    opts: {
+      signal?: AbortSignal;
+      onStepUpdate?: (steps: CreativeStepExecutionResult[]) => void;
+      onProgress?: (pct: number, stage: string) => void;
+    },
+    completedStepIds: Set<string>,
+    stepResults: CreativeStepExecutionResult[]
+  ): Promise<{
+    skipped: boolean;
+    birefnetMsDelta: number;
+    compositionMsDelta: number;
+    birefnetBackendUpdate?: string;
+  }> {
+    const stepStart = nowMs();
+    entry.status = 'running';
+    opts.onStepUpdate?.([...stepResults]);
+
+    try {
+      if (step.tool === 'birefnet_segmentation') {
+        if (
+          step.arguments.reuseExistingMask !== false &&
+          adapter.hasExistingSubjectMask()
+        ) {
+          entry.status = 'skipped';
+          entry.durationMs = 0;
+          entry.historyStepCreated = false;
+          entry.skipReason =
+            'Istniejąca maska obiektu została ponownie wykorzystana bez ponownej segmentacji BiRefNet.';
+          entry.summary = entry.skipReason;
+          completedStepIds.add(step.step_id);
+          opts.onStepUpdate?.([...stepResults]);
+          opts.onProgress?.(
+            Math.round(((stepIdx + 1) / totalSteps) * 90),
+            'Pominięto BiRefNet — wykorzystano istniejącą maskę'
+          );
+          return {
+            skipped: true,
+            birefnetMsDelta: 0,
+            compositionMsDelta: 0,
+            birefnetBackendUpdate: 'maska z projektu (BiRefNet pominięty)',
+          };
+        }
+
+        const segRes = await adapter.runBiRefNetSegmentation(
+          step.arguments,
+          opts.signal,
+          (pct, stage) => {
+            const overall = Math.round(
+              (stepIdx / totalSteps) * 90 + (pct / 100) * (90 / totalSteps)
+            );
+            opts.onProgress?.(overall, stage);
+          }
+        );
+        const dur = roundMs(nowMs() - stepStart);
+        entry.status = 'completed';
+        entry.durationMs = dur;
+        entry.summary = segRes.summary;
+        completedStepIds.add(step.step_id);
+        return {
+          skipped: false,
+          birefnetMsDelta: dur,
+          compositionMsDelta: 0,
+          birefnetBackendUpdate: segRes.backend ?? 'onnx',
+        };
+      }
+
+      if (step.tool === 'background_replace') {
+        if (!adapter.hasExistingSubjectMask()) {
+          throw new CommandExecutionError(
+            'VALIDATION_ERROR',
+            'Brak maski obiektu do bezpiecznej podmiany tła.'
+          );
+        }
+        const bgRes = await adapter.applyWorkingBackground(step.arguments, opts.signal);
+        const dur = roundMs(nowMs() - stepStart);
+        entry.status = 'completed';
+        entry.durationMs = dur;
+        entry.summary = bgRes.summary;
+        completedStepIds.add(step.step_id);
+        return { skipped: false, birefnetMsDelta: 0, compositionMsDelta: dur };
+      }
+
+      if (step.tool === 'apply_adjustments') {
+        const adjRes = await adapter.applyWorkingAdjustments(step.arguments, opts.signal);
+        const dur = roundMs(nowMs() - stepStart);
+        entry.status = 'completed';
+        entry.durationMs = dur;
+        entry.summary = adjRes.summary;
+        completedStepIds.add(step.step_id);
+        return { skipped: false, birefnetMsDelta: 0, compositionMsDelta: dur };
+      }
+
+      if (step.tool === 'templates_and_presets') {
+        if (!adapter.applyWorkingTemplateOrPreset) {
+          throw new CommandExecutionError(
+            'EXECUTION_ERROR',
+            'Adapter wykonawczy nie obsługuje narzędzia templates_and_presets.'
+          );
+        }
+        const tplRes = await adapter.applyWorkingTemplateOrPreset(
+          step.arguments,
+          opts.signal
+        );
+        const dur = roundMs(nowMs() - stepStart);
+        entry.status = 'completed';
+        entry.durationMs = dur;
+        entry.summary = tplRes.summary;
+        completedStepIds.add(step.step_id);
+        return { skipped: false, birefnetMsDelta: 0, compositionMsDelta: dur };
+      }
+
+      if (step.tool === 'crop_and_framing') {
+        if (!adapter.applyWorkingCropAndFraming) {
+          throw new CommandExecutionError(
+            'EXECUTION_ERROR',
+            'Adapter wykonawczy nie obsługuje narzędzia crop_and_framing.'
+          );
+        }
+        const cropRes = await adapter.applyWorkingCropAndFraming(
+          step.arguments,
+          opts.signal
+        );
+        const dur = roundMs(nowMs() - stepStart);
+        entry.status = 'completed';
+        entry.durationMs = dur;
+        entry.summary = cropRes.summary;
+        completedStepIds.add(step.step_id);
+        return { skipped: false, birefnetMsDelta: 0, compositionMsDelta: dur };
+      }
+
+      if (step.tool === 'text_overlay') {
+        if (!adapter.applyWorkingTextOverlay) {
+          throw new CommandExecutionError(
+            'EXECUTION_ERROR',
+            'Adapter wykonawczy nie obsługuje narzędzia text_overlay.'
+          );
+        }
+        const txtRes = await adapter.applyWorkingTextOverlay(step.arguments, opts.signal);
+        const dur = roundMs(nowMs() - stepStart);
+        entry.status = 'completed';
+        entry.durationMs = dur;
+        entry.summary = txtRes.summary;
+        completedStepIds.add(step.step_id);
+        return { skipped: false, birefnetMsDelta: 0, compositionMsDelta: dur };
+      }
+
+      throw new CommandExecutionError(
+        'VALIDATION_ERROR',
+        `Nieznane narzędzie planu: ${String((step as { tool?: unknown }).tool)}.`
+      );
+    } catch (stepErr) {
+      entry.durationMs = roundMs(nowMs() - stepStart);
+      const isCancel =
+        opts.signal?.aborted ||
+        (stepErr instanceof CommandExecutionError && stepErr.code === 'CANCELLED');
+      entry.status = isCancel ? 'cancelled' : 'failed';
+      entry.historyStepCreated = false;
+      entry.errorMessage =
+        stepErr instanceof Error ? stepErr.message : 'Błąd wykonania kroku planu.';
+      throw stepErr;
+    }
+  }
+
+  /**
+   * Direct step-level execution (LUMINA-ANDY-04-FIX-01):
+   * Each completed logical tool step that modifies the project commits
+   * atomically into its own Undo history entry tagged with AiHistoryStepMetadata.
+   * Skipped or no-op steps never create history entries.
+   * Mid-plan failure or cancellation rolls back ONLY the current incomplete step
+   * while preserving all previously completed steps in editor state & Undo history.
+   */
+  async executePlanDirect<TSnapshot>(
+    planInput: CreativeExecutionPlan,
+    adapter: CreativeToolAdapter<TSnapshot>,
+    opts: {
+      expectedState?: ExpectedProjectStateGuard;
+      signal?: AbortSignal;
+      contextBuildMs?: number;
+      qwenInferenceMs?: number;
+      qwenCallCount?: number;
+      qwenDeviceUsed?: string | null;
+      providerId?: string;
+      modelId?: string;
+      onStepUpdate?: (steps: CreativeStepExecutionResult[]) => void;
+      onProgress?: (pct: number, stage: string) => void;
+    } = {}
+  ): Promise<CreativeDirectExecutionResult<TSnapshot>> {
+    if (this.previewInProgress) {
+      throw new CommandExecutionError(
+        'VALIDATION_ERROR',
+        'Trwa już wykonywanie innego planu wieloetapowego.'
+      );
+    }
+
+    if (opts.signal?.aborted) {
+      throw new CommandExecutionError('CANCELLED', 'Wykonanie planu zostało anulowane.');
+    }
+
+    if (this.executedRequestIds.has(planInput.request_id)) {
+      throw new CommandExecutionError(
+        'DUPLICATE_REQUEST',
+        `Żądanie ${planInput.request_id} zostało już wykonane.`
+      );
+    }
+
+    const startGuard = adapter.getStateGuard();
+    if (opts.expectedState && !guardsEqual(opts.expectedState, startGuard)) {
+      throw new CommandExecutionError(
+        'STALE_STATE',
+        'Stan projektu zmienił się przed rozpoczęciem wykonywania planu.'
+      );
+    }
+
+    const layers = adapter.getLayers();
+    const validation = validateCreativePlan(planInput, {
+      hasActivePhoto: adapter.hasActivePhoto(),
+      hasExistingMask: adapter.hasExistingSubjectMask(),
+      hasPhotoLayer: layers.some((l) => l.type === 'photo'),
+    });
+
+    if (!validation.valid || !validation.plan) {
+      throw new CommandExecutionError(
+        'VALIDATION_ERROR',
+        `Plan wieloetapowy jest niepoprawny: ${validation.errors.join(' ')}`
+      );
+    }
+
+    if (!adapter.commitStepAsUndo) {
+      throw new CommandExecutionError(
+        'EXECUTION_ERROR',
+        'Adapter wykonawczy nie obsługuje zapisu pojedynczych kroków historii (commitStepAsUndo).'
+      );
+    }
+
+    const plan = validation.plan;
+    const sessionId = createSessionId();
+    const createdAt = new Date().toISOString();
+    const prePlanSnapshot = cloneGenericSnapshot(
+      adapter.captureWorkingSnapshot(),
+      adapter.cloneSnapshot
+    );
+    const diagnostics: CreativeTransactionDiagnostics = {
+      sessionId,
+      planId: plan.plan_id,
+      requestId: plan.request_id,
+      status: 'IDLE',
+      transitions: [],
+      stateRevisionBefore: startGuard.stateRevision ?? null,
+      stateRevisionAfter: startGuard.stateRevision ?? null,
+      historyIndexBefore: startGuard.historyIndex ?? null,
+      historyIndexAfter: startGuard.historyIndex ?? null,
+      createdAt,
+      updatedAt: createdAt,
+      committedAt: null,
+      rollbackSource: null,
+      staleReason: null,
+      preSnapshotHash: computeSnapshotChecksum(prePlanSnapshot),
+      postSnapshotHash: null,
+      finalRuntimeHash: null,
+    };
+
+    this.transitionDiagnostics(diagnostics, 'EXECUTING', 'start_direct_plan_execution');
+
+    const totalStart = nowMs();
+    const stepResults: CreativeStepExecutionResult[] = plan.steps.map((s) => ({
+      stepId: s.step_id,
+      title: s.title,
+      tool: s.tool,
+      status: 'pending',
+      durationMs: 0,
+      summary: s.expected_result,
+      historyStepCreated: false,
+    }));
+
+    const beforePreviewDataUrl = await adapter
+      .renderWorkingPreview(opts.signal)
+      .catch(() => null);
+
+    let birefnetMs = 0;
+    let compositionMs = 0;
+    let birefnetBackend: string | null = null;
+    let rollbackPerformed = false;
+    let undoStepsCreated = 0;
+    let completedStepsCount = 0;
+    let outcomeStatus: 'committed' | 'cancelled' | 'failed' = 'committed';
+    let failedStepId: string | undefined;
+    let stopErrorCode: CommandErrorCode | undefined;
+    let stopErrorMessage: string | undefined;
+    let expectedStepGuard: ExpectedProjectStateGuard = { ...startGuard };
+
+    this.previewInProgress = true;
+
+    const markRemainingPendingCancelled = (fromIdx: number, reasonText: string) => {
+      for (let j = fromIdx; j < stepResults.length; j += 1) {
+        if (stepResults[j].status === 'pending') {
+          stepResults[j].status = 'cancelled';
+          stepResults[j].historyStepCreated = false;
+          stepResults[j].summary = reasonText;
+        }
+      }
+    };
+
+    try {
+      opts.onStepUpdate?.([...stepResults]);
+      const completedStepIds = new Set<string>();
+
+      for (let idx = 0; idx < plan.steps.length; idx += 1) {
+        const step = plan.steps[idx];
+        const entry = stepResults[idx];
+
+        if (opts.signal?.aborted) {
+          outcomeStatus = 'cancelled';
+          stopErrorCode = 'CANCELLED';
+          stopErrorMessage = 'Wykonanie planu zostało przerwane przez użytkownika.';
+          markRemainingPendingCancelled(
+            idx,
+            'Pominięto po anulowaniu wykonywania planu.'
+          );
+          break;
+        }
+
+        const currentGuard = adapter.getStateGuard();
+        if (!guardsEqual(expectedStepGuard, currentGuard)) {
+          diagnostics.staleReason =
+            currentGuard.projectId !== expectedStepGuard.projectId
+              ? 'project_changed_during_execution'
+              : 'state_or_history_changed_during_execution';
+          throw new CommandExecutionError(
+            'STALE_STATE',
+            'Stan projektu lub historia uległy zmianie w trakcie wykonywania planu.',
+            {
+              sessionId,
+              undoStepsCreated,
+              completedStepsCount,
+              steps: stepResults,
+              diagnostics: cloneDiagnostics(diagnostics),
+            }
+          );
+        }
+
+        const missingDep = step.dependencies.find((depId) => !completedStepIds.has(depId));
+        if (missingDep) {
+          outcomeStatus = 'failed';
+          failedStepId = step.step_id;
+          stopErrorCode = 'EXECUTION_ERROR';
+          stopErrorMessage = `Krok ${step.step_id} wymaga ukończenia zależności ${missingDep}.`;
+          entry.status = 'failed';
+          entry.errorMessage = stopErrorMessage;
+          markRemainingPendingCancelled(
+            idx + 1,
+            'Przerwano z powodu niespełnionej zależności wcześniejszego kroku.'
+          );
+          break;
+        }
+
+        const preStepSnapshot = cloneGenericSnapshot(
+          adapter.captureWorkingSnapshot(),
+          adapter.cloneSnapshot
+        );
+        const preStepChecksum = computeSnapshotChecksum(preStepSnapshot);
+
+        let stepRan = false;
+        try {
+          const res = await this.runSingleCreativeStep(
+            step,
+            entry,
+            idx,
+            plan.steps.length,
+            adapter,
+            opts,
+            completedStepIds,
+            stepResults
+          );
+          birefnetMs += res.birefnetMsDelta;
+          compositionMs += res.compositionMsDelta;
+          if (res.birefnetBackendUpdate) {
+            birefnetBackend = res.birefnetBackendUpdate;
+          }
+          if (res.skipped) {
+            continue;
+          }
+          stepRan = true;
+        } catch (stepErr) {
+          const isCancel =
+            opts.signal?.aborted ||
+            (stepErr instanceof CommandExecutionError && stepErr.code === 'CANCELLED');
+          const code: CommandErrorCode =
+            stepErr instanceof CommandExecutionError
+              ? stepErr.code
+              : isCancel
+                ? 'CANCELLED'
+                : 'EXECUTION_ERROR';
+
+          const liveGuard = adapter.getStateGuard();
+          if (liveGuard.projectId === startGuard.projectId) {
+            try {
+              await adapter.restoreWorkingSnapshot(
+                cloneGenericSnapshot(preStepSnapshot, adapter.cloneSnapshot)
+              );
+              rollbackPerformed = true;
+              diagnostics.rollbackSource = isCancel
+                ? `step_cancel_rollback:${step.step_id}`
+                : `step_error_rollback:${step.step_id}`;
+            } catch {
+              diagnostics.rollbackSource = `step_rollback_failed:${step.step_id}`;
+            }
+          } else {
+            diagnostics.staleReason = 'project_changed_during_step_error';
+            diagnostics.rollbackSource = 'step:project_changed_skip_restore';
+          }
+
+          outcomeStatus = isCancel ? 'cancelled' : 'failed';
+          stopErrorCode = code;
+          stopErrorMessage =
+            stepErr instanceof Error
+              ? stepErr.message
+              : 'Nie udało się wykonać kroku planu AI.';
+          if (!isCancel) {
+            failedStepId = step.step_id;
+          }
+          markRemainingPendingCancelled(
+            idx + 1,
+            isCancel
+              ? 'Anulowano kolejny etap po przerwaniu przez użytkownika.'
+              : `Przerwano zależny etap po błędzie w kroku „${step.title}”.`
+          );
+          opts.onStepUpdate?.([...stepResults]);
+          break;
+        }
+
+        if (stepRan && opts.signal?.aborted) {
+          const liveGuard = adapter.getStateGuard();
+          if (liveGuard.projectId === startGuard.projectId) {
+            await adapter.restoreWorkingSnapshot(
+              cloneGenericSnapshot(preStepSnapshot, adapter.cloneSnapshot)
+            );
+            rollbackPerformed = true;
+            diagnostics.rollbackSource = `step_cancel_rollback_pre_commit:${step.step_id}`;
+          }
+          entry.status = 'cancelled';
+          entry.historyStepCreated = false;
+          completedStepIds.delete(step.step_id);
+          outcomeStatus = 'cancelled';
+          stopErrorCode = 'CANCELLED';
+          stopErrorMessage = 'Przerwano krok przed zapisaniem do historii.';
+          markRemainingPendingCancelled(
+            idx + 1,
+            'Anulowano kolejny etap po przerwaniu przez użytkownika.'
+          );
+          opts.onStepUpdate?.([...stepResults]);
+          break;
+        }
+
+        // Capture post-step snapshot and record Undo history ONLY if project state actually changed
+        const postStepSnapshot = cloneGenericSnapshot(
+          adapter.captureWorkingSnapshot(),
+          adapter.cloneSnapshot
+        );
+        const postStepChecksum = computeSnapshotChecksum(postStepSnapshot);
+
+        if (postStepChecksum === preStepChecksum) {
+          entry.historyStepCreated = false;
+          completedStepsCount += 1;
+          opts.onStepUpdate?.([...stepResults]);
+          opts.onProgress?.(
+            Math.round(((idx + 1) / plan.steps.length) * 90),
+            step.title
+          );
+          continue;
+        }
+
+        const aiStepMeta: AiHistoryStepMetadata = {
+          source: 'andy-ai-plan',
+          planId: plan.plan_id,
+          requestId: plan.request_id,
+          stepId: step.step_id,
+          stepIndex: idx,
+          operationName: step.title,
+          tool: step.tool,
+          ...(opts.providerId ? { providerId: opts.providerId } : {}),
+          ...(opts.modelId ? { modelId: opts.modelId } : {}),
+        };
+
+        try {
+          await adapter.commitStepAsUndo({
+            sessionId,
+            plan,
+            step,
+            stepIndex: idx,
+            preStepSnapshot: cloneGenericSnapshot(preStepSnapshot, adapter.cloneSnapshot),
+            postStepSnapshot,
+            aiStepMeta,
+            summary: entry.summary,
+          });
+          expectedStepGuard = adapter.getStateGuard();
+          undoStepsCreated += 1;
+          completedStepsCount += 1;
+          entry.historyStepCreated = true;
+        } catch (commitErr) {
+          const liveGuard = adapter.getStateGuard();
+          if (liveGuard.projectId === startGuard.projectId) {
+            try {
+              await Promise.resolve(
+                adapter.restoreWorkingSnapshot(
+                  cloneGenericSnapshot(preStepSnapshot, adapter.cloneSnapshot)
+                )
+              );
+            } catch {
+              // ignore rollback restore error
+            }
+            rollbackPerformed = true;
+            diagnostics.rollbackSource = `step_commit_error_rollback:${step.step_id}`;
+          }
+          entry.status = 'failed';
+          entry.historyStepCreated = false;
+          entry.errorMessage =
+            commitErr instanceof Error
+              ? commitErr.message
+              : 'Nie udało się zapisać kroku w historii Undo.';
+          completedStepIds.delete(step.step_id);
+          outcomeStatus = 'failed';
+          failedStepId = step.step_id;
+          stopErrorCode = 'EXECUTION_ERROR';
+          stopErrorMessage = entry.errorMessage;
+          markRemainingPendingCancelled(
+            idx + 1,
+            `Przerwano kolejny etap po błędzie zapisu kroku „${step.title}”.`
+          );
+          opts.onStepUpdate?.([...stepResults]);
+          break;
+        }
+
+        opts.onStepUpdate?.([...stepResults]);
+        opts.onProgress?.(
+          Math.round(((idx + 1) / plan.steps.length) * 90),
+          step.title
+        );
+      }
+
+      if (undoStepsCreated > 0 || outcomeStatus === 'committed') {
+        this.executedRequestIds.add(plan.request_id);
+      }
+
+      const renderStart = nowMs();
+      const afterPreviewDataUrl = await adapter
+        .renderWorkingPreview()
+        .catch(() => null);
+      const previewRenderMs = roundMs(nowMs() - renderStart);
+      opts.onProgress?.(
+        100,
+        outcomeStatus === 'committed'
+          ? 'Plan AI wykonany i zapisany w historii Undo'
+          : outcomeStatus === 'cancelled'
+            ? 'Zatrzymano plan AI — ukończone etapy zachowane'
+            : 'Plan zatrzymany na błędzie — wcześniejsze etapy zachowane'
+      );
+
+      const postPlanSnapshot = cloneGenericSnapshot(
+        adapter.captureWorkingSnapshot(),
+        adapter.cloneSnapshot
+      );
+      const finalGuard = adapter.getStateGuard();
+      diagnostics.stateRevisionAfter = finalGuard.stateRevision ?? null;
+      diagnostics.historyIndexAfter = finalGuard.historyIndex ?? null;
+      diagnostics.postSnapshotHash = computeSnapshotChecksum(postPlanSnapshot);
+      diagnostics.finalRuntimeHash = diagnostics.postSnapshotHash;
+
+      if (outcomeStatus === 'committed') {
+        diagnostics.committedAt = new Date().toISOString();
+        this.transitionDiagnostics(diagnostics, 'COMMITTED', 'direct_steps_committed');
+      } else if (outcomeStatus === 'cancelled') {
+        this.transitionDiagnostics(diagnostics, 'CANCELLING', 'direct_execution_cancelled');
+        this.transitionDiagnostics(diagnostics, 'CANCELLED', 'cancelled_preserving_completed_steps');
+      } else {
+        this.transitionDiagnostics(
+          diagnostics,
+          'FAILED',
+          `direct_step_failed:${failedStepId ?? 'unknown'}`
+        );
+        this.transitionDiagnostics(
+          diagnostics,
+          'ROLLED_BACK',
+          'failed_step_rolled_back_earlier_preserved'
+        );
+      }
+
+      const totalMs = roundMs(
+        (opts.contextBuildMs ?? 0) +
+          (opts.qwenInferenceMs ?? 0) +
+          validation.validationMs +
+          (nowMs() - totalStart)
+      );
+
+      const qwenDeviceText =
+        (opts.qwenCallCount ?? plan.estimated_qwen_calls) > 0
+          ? opts.qwenDeviceUsed || 'device engine niezgłoszone'
+          : '0 wywołań AI';
+      const birefText = birefnetBackend || 'nieuruchomiony';
+
+      const metrics: CreativePerformanceMetrics = {
+        contextBuildMs: roundMs(opts.contextBuildMs ?? 0),
+        qwenInferenceMs: roundMs(opts.qwenInferenceMs ?? 0),
+        planValidationMs: Math.round(validation.validationMs * 100) / 100,
+        birefnetMs,
+        compositionMs,
+        previewRenderMs,
+        totalMs,
+        qwenCallCount: opts.qwenCallCount ?? plan.estimated_qwen_calls,
+        vramInfo: `AI: ${qwenDeviceText} | BiRefNet: ${birefText}`,
+      };
+
+      const report: CreativeExecutionReport = {
+        sessionId,
+        transactionStatus: diagnostics.status,
+        planId: plan.plan_id,
+        requestId: plan.request_id,
+        status: outcomeStatus,
+        steps: stepResults,
+        rollbackPerformed,
+        undoStepCreated: undoStepsCreated > 0,
+        undoStepsCreated,
+        completedStepsCount,
+        ...(failedStepId ? { failedStepId } : {}),
+        ...(stopErrorMessage ? { stoppedReason: stopErrorMessage } : {}),
+        ...(opts.providerId ? { providerId: opts.providerId } : {}),
+        ...(opts.modelId ? { modelId: opts.modelId } : {}),
+        ...(stopErrorCode ? { errorCode: stopErrorCode } : {}),
+        ...(stopErrorMessage ? { errorMessage: stopErrorMessage } : {}),
+        metrics,
+        transactionDiagnostics: cloneDiagnostics(diagnostics),
+      };
+
+      return {
+        sessionId,
+        plan,
+        prePlanSnapshot,
+        postPlanSnapshot,
+        beforePreviewDataUrl,
+        afterPreviewDataUrl,
+        report,
+        diagnostics,
+      };
+    } catch (err) {
+      if (err instanceof CommandExecutionError && err.code === 'STALE_STATE') {
+        if (diagnostics.status === 'EXECUTING') {
+          this.transitionDiagnostics(diagnostics, 'FAILED', 'stale_state_mid_plan');
+          this.transitionDiagnostics(
+            diagnostics,
+            'ROLLED_BACK',
+            'aborted_on_external_state_change'
+          );
+        }
+        throw err;
+      }
+      if (diagnostics.status === 'EXECUTING') {
+        this.transitionDiagnostics(diagnostics, 'FAILED', 'unexpected_direct_error');
+        this.transitionDiagnostics(diagnostics, 'ROLLED_BACK', 'unexpected_error_stopped');
+      }
+      throw err;
+    } finally {
+      this.previewInProgress = false;
+    }
   }
 
   async executePreview<TSnapshot>(

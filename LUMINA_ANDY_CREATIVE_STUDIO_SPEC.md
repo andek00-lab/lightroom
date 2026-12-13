@@ -20,7 +20,18 @@ Polecenie referencyjne: *„Zrób z tego miniaturę na YouTube”*
 | Margines zewnętrzny (`safeMarginPct`) | `8%` z każdej strony |
 | Kolizja z nakładką YouTube | Prawy dolny róg (`~20% × 18%` / min. `18% × 14%` kadru) automatycznie omijany w `applyWorkingTextOverlay` |
 | Zmyślone napisy | Gdy użytkownik nie poda tematu filmu lub poprosi o wersję bez napisów, `text_overlay` nie dodaje fikcyjnego tytułu |
-| Odwracalność i edytowalność | Wszystkie warstwy (maska, tło, warstwa foto z `cropBox`, `TextLayer`) w pełni edytowalne po zatwierdzeniu + **1 wspólny krok Undo** |
+| Odwracalność i edytowalność | Wszystkie warstwy (maska, tło, warstwa foto z `cropBox`, `TextLayer`) w pełni edytowalne bezpośrednio po wykonaniu + **1 indywidualny krok Undo na każdy zakończony logiczny etap zmieniający stan** oraz bezpieczne opcjonalne **„Cofnij cały plan AI”** (zablokowane po późniejszych edycjach ręcznych). |
+
+---
+
+## 1a. Bezpośrednia edycja AI i krokowe Undo (`LUMINA-ANDY-04-FIX-01`)
+
+- Przycisk wykonawczy planu nazywa się **„Wykonaj plan AI”** — po świadomym uruchomieniu planu każdy ukończony etap zmieniający stan staje się bezpośrednio częścią projektu i historii Undo (`executePlanDirect`), bez wymuszonego przycisku końcowego **„Zastosuj”** ani cofania rezultatu przy kliknięciu poza panel, zamknięciu Centrum AI czy zmianie zakładki edytora.
+- Każdy realnie mutujący krok (`templates_and_presets`, `birefnet_segmentation`, `background_replace`, `crop_and_framing`, `apply_adjustments`, `text_overlay`) tworzy dokładnie **1 wpis Undo** z metadanymi `aiStepMeta` (`source: 'andy-ai-plan'`, `planId`, `stepId`, `stepIndex`, `tool`, `providerId`, `modelId`). Kroki pominięte (`skipped`) i bez zmian (`postStepChecksum === preStepChecksum`) nie tworzą pustych wpisów Undo.
+- Błąd lub przerwanie (`AbortSignal`) w trakcie planu wycofuje atomowo **wyłącznie przerwany krok** do `preStepSnapshot` i zatrzymuje kolejne kroki, zachowując wcześniejsze ukończone etapy w projekcie i historii.
+- Autozapis jest blokowany w trakcie aktywnego wykonywania kroku i uruchamia się dopiero po osiągnięciu spójnego stanu końcowego lub czystym zatrzymaniu.
+- Porównanie Przed/Po (`Porównaj na płótnie`) działa niezależnie od historii Undo/Redo.
+- Klonowanie snapshotów historii (`src/engine/snapshotClone.ts`, limit `MAX_EDITOR_HISTORY_STEPS = 50`) współdzieli strukturalnie ciężkie niemutowalne ciągi `imageSrc` / `maskSrc` / `cutoutSrc` bez `JSON.parse(JSON.stringify(...))`.
 
 ---
 

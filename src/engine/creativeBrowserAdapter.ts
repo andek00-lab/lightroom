@@ -25,6 +25,7 @@ import {
 } from './planExecutor';
 import { CommandExecutionError, ExpectedProjectStateGuard } from './commandEngine';
 import {
+  AiHistoryStepMetadata,
   BackgroundSettings,
   CanvasGuide,
   EditorLayer,
@@ -37,6 +38,7 @@ import {
   SamplePhoto,
   TextLayer,
 } from '../types/editor';
+import { cloneEditorSnapshotStructural } from './snapshotClone';
 
 export interface BrowserCreativeAdapterRuntime {
   activeProjectId: string;
@@ -65,6 +67,18 @@ export interface BrowserCreativeAdapterHost {
     prePreviewSnapshot: EditorSnapshot,
     info: { sessionId: string; plan: CreativeExecutionPlan; reportSummary: string }
   ) => void;
+  commitStepUndoSnapshot?: (
+    postStepSnapshot: EditorSnapshot,
+    preStepSnapshot: EditorSnapshot,
+    info: {
+      sessionId: string;
+      plan: CreativeExecutionPlan;
+      step: CreativeExecutionPlan['steps'][number];
+      stepIndex: number;
+      aiStepMeta: AiHistoryStepMetadata;
+      summary: string;
+    }
+  ) => void;
   runSegmentationMaskOverride?: (
     targetLayer: PhotoLayer,
     args: BiRefNetStepArgs,
@@ -73,7 +87,7 @@ export interface BrowserCreativeAdapterHost {
 }
 
 function cloneEditorSnapshot(snap: EditorSnapshot): EditorSnapshot {
-  return JSON.parse(JSON.stringify(snap)) as EditorSnapshot;
+  return cloneEditorSnapshotStructural(snap);
 }
 
 function findTargetPhotoLayer(layers: EditorLayer[], targetRole: 'main' | 'subject-cutout' | 'active' = 'main'): PhotoLayer | undefined {
@@ -686,5 +700,25 @@ export function createBrowserCreativeToolAdapter(
         reportSummary: info.reportSummary,
       });
     },
+
+    ...(host.commitStepUndoSnapshot
+      ? {
+          commitStepAsUndo: async (info) => {
+            const frozenPost: EditorSnapshot = {
+              ...cloneEditorSnapshot(info.postStepSnapshot),
+              aiStepMeta: { ...info.aiStepMeta },
+            };
+            const frozenPre = cloneEditorSnapshot(info.preStepSnapshot);
+            host.commitStepUndoSnapshot!(frozenPost, frozenPre, {
+              sessionId: info.sessionId,
+              plan: info.plan,
+              step: info.step,
+              stepIndex: info.stepIndex,
+              aiStepMeta: { ...info.aiStepMeta },
+              summary: info.summary,
+            });
+          },
+        }
+      : {}),
   };
 }

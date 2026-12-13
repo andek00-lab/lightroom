@@ -24,6 +24,7 @@ import {
   Sparkles,
   SplitSquareHorizontal,
   Trash2,
+  Undo2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -50,6 +51,7 @@ import {
   CreativeTransactionDiagnostics,
   TaskRouteKind,
 } from '../shared/creativeAgentContract';
+import { AiPlanUndoAvailability } from '../engine/snapshotClone';
 
 export interface AndyCreativePreviewUiData {
   beforePreviewDataUrl: string | null;
@@ -86,6 +88,7 @@ export interface AndyAssistantPanelProps {
   creativeCommitting?: boolean;
   creativeTransactionDiagnostics?: CreativeTransactionDiagnostics | null;
   creativeBlueprint?: CreativeStudioBlueprint | null;
+  lastAiPlanUndoInfo?: AiPlanUndoAvailability | null;
   // Multi-provider Centrum AI extensions (optional for backwards compatibility)
   providerStatus?: AIProvidersStatusResponse | null;
   selectedProviderId?: AIProviderId;
@@ -123,8 +126,10 @@ export interface AndyAssistantPanelProps {
   onCancel: () => void;
   onApproveProposal: () => void;
   onRejectProposal: () => void;
+  onExecuteCreativePlan?: () => void;
   onExecuteCreativePreview?: () => void;
   onCommitCreativePreview?: () => void;
+  onUndoEntireAiPlan?: () => void;
   onDiscardCreativePlan?: () => void;
   onToggleBeforeAfterCanvas?: () => void;
   onRunSyncDiagnostic: () => void;
@@ -163,12 +168,12 @@ function getPhaseBadge(
       };
     case 'plan-ready':
       return {
-        label: 'Plan gotowy (podgląd)',
+        label: 'Plan AI gotowy',
         cls: 'bg-[#172554]/70 border-[#3B82F6] text-[#93C5FD]',
       };
     case 'executing-plan':
       return {
-        label: 'Wykonywanie na stanie roboczym',
+        label: 'Wykonywanie planu AI',
         cls: 'bg-[#172554]/70 border-[#2563EB] text-[#60A5FA]',
       };
     case 'blueprint-ready':
@@ -193,7 +198,7 @@ function getPhaseBadge(
       };
     case 'executed':
       return {
-        label: 'Wykonano (+1 Undo)',
+        label: 'Wykonano',
         cls: 'bg-[#052E16]/70 border-[#166534] text-[#4ADE80]',
       };
     case 'cancelled':
@@ -377,6 +382,7 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
   creativeCommitting = false,
   creativeTransactionDiagnostics = null,
   creativeBlueprint = null,
+  lastAiPlanUndoInfo = null,
   providerStatus = null,
   selectedProviderId = 'andy-local',
   providerBusy = false,
@@ -401,8 +407,9 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
   onCancel,
   onApproveProposal,
   onRejectProposal,
+  onExecuteCreativePlan,
   onExecuteCreativePreview,
-  onCommitCreativePreview,
+  onUndoEntireAiPlan,
   onDiscardCreativePlan,
   onToggleBeforeAfterCanvas,
   onRunSyncDiagnostic,
@@ -1468,7 +1475,7 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold text-white flex items-center gap-1.5">
               <Layers className="w-3.5 h-3.5 text-[#38BDF8]" />
-              <span>Plan wykonania (stan roboczy)</span>
+              <span>Plan AI (kolejne etapy edycji)</span>
             </span>
             <span className="text-[9.5px] font-mono-num text-[#93C5FD]">
               {creativePlan.planner_source !== 'deterministic-router'
@@ -1521,17 +1528,17 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
           </div>
 
           <p className="text-[9.5px] text-[#94A3B8] leading-snug">
-            Podgląd zostanie wykonany na roboczym stanie projektu. Oryginalne zdjęcie i historia Undo pozostaną nienaruszone do momentu kliknięcia „Zastosuj”.
+            Każdy wykonany etap zostanie zapisany bezpośrednio w projekcie jako osobny krok w historii Undo (Ctrl+Z), bez konieczności dodatkowego zatwierdzania.
           </p>
 
           <div className="flex items-center gap-2 pt-0.5">
             <button
               type="button"
-              onClick={onExecuteCreativePreview}
+              onClick={onExecuteCreativePlan ?? onExecuteCreativePreview}
               className="flex-1 py-2 px-3 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-[11.5px] font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
-              <span>Wykonaj podgląd</span>
+              <span>Wykonaj plan AI</span>
             </button>
             <button
               type="button"
@@ -1539,19 +1546,19 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
               className="py-2 px-3 rounded-md bg-[#2B1418] hover:bg-[#3F1D22] border border-[#7F1D1D] text-[11.5px] font-semibold text-[#FCA5A5] flex items-center gap-1 cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
-              <span>Odrzuć</span>
+              <span>Anuluj</span>
             </button>
           </div>
         </div>
       )}
 
-      {/* Executing Multi-step Plan on Working State */}
+      {/* Executing Multi-step Plan Directly */}
       {phase === 'executing-plan' && (
         <div className="p-3 rounded-lg bg-[#0F172A]/80 border border-[#1E3A8A] space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold text-[#BFDBFE] flex items-center gap-1.5">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-[#60A5FA]" />
-              <span>Wykonywanie planu na stanie roboczym</span>
+              <span>Wykonywanie planu AI</span>
             </span>
             {creativeProgress && (
               <span className="text-[10px] font-mono-num text-[#93C5FD]">
@@ -1573,7 +1580,19 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
                 >
                   <span className="text-[#E2E8F0] truncate">{s.title}</span>
                   <span className="font-mono-num text-[9.5px] text-[#93C5FD] shrink-0">
-                    {s.status}
+                    {s.status === 'completed'
+                      ? s.historyStepCreated
+                        ? 'zapisano (+1 Undo)'
+                        : 'wykonano'
+                      : s.status === 'skipped'
+                        ? 'pominięto'
+                        : s.status === 'running'
+                          ? 'w trakcie...'
+                          : s.status === 'failed'
+                            ? 'błąd (cofnięto)'
+                            : s.status === 'cancelled'
+                              ? 'anulowano'
+                              : 'oczekuje'}
                   </span>
                 </div>
               ))}
@@ -1582,155 +1601,182 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
         </div>
       )}
 
-      {/* Creative Preview Before/After + Step Report + Telemetry + Apply/Discard */}
+      {/* Creative Execution Report + Independent Before/After + Step-level Undo & Optional Whole-Plan Undo */}
       {creativePreview &&
-        (phase === 'awaiting-approval' || phase === 'executed') && (
-          <div
-            className={`p-3 rounded-lg border space-y-2.5 ${
-              phase === 'executed'
-                ? 'bg-[#052E16]/30 border-[#166534]'
-                : 'bg-[#141722] border-[#2D4A78]'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-white">
-                {phase === 'executed'
-                  ? 'Zastosowano plan (+1 wspólny krok Undo)'
-                  : 'Podgląd rezultatu (Przed / Po)'}
-              </span>
-              {onToggleBeforeAfterCanvas && (
-                <button
-                  type="button"
-                  onClick={onToggleBeforeAfterCanvas}
-                  className="px-2 py-0.5 rounded bg-[#1B2234] hover:bg-[#242F47] border border-[#334155] text-[9.5px] text-[#93C5FD] flex items-center gap-1 cursor-pointer"
-                >
-                  <SplitSquareHorizontal className="w-3 h-3" />
-                  <span>Porównaj na płótnie</span>
-                </button>
+        phase !== 'executing-plan' &&
+        phase !== 'plan-ready' &&
+        phase !== 'stale' && (() => {
+          const stepsCreated =
+            creativePreview.report.undoStepsCreated ??
+            creativePreview.report.steps.filter((s) => s.historyStepCreated).length;
+          const reportStatus = creativePreview.report.status;
+          const isFailed = reportStatus === 'failed';
+          const isCancelled = reportStatus === 'cancelled';
+
+          return (
+            <div
+              className={`p-3 rounded-lg border space-y-2.5 ${
+                isFailed
+                  ? 'bg-[#2B1418]/40 border-[#991B1B]'
+                  : isCancelled
+                    ? 'bg-[#18181B]/80 border-[#3F3F46]'
+                    : 'bg-[#052E16]/30 border-[#166534]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-white">
+                  {isFailed
+                    ? `Plan zatrzymany na błędzie (${stepsCreated} kroków Undo zachowano)`
+                    : isCancelled
+                      ? `Plan przerwany (${stepsCreated} kroków Undo zachowano)`
+                      : stepsCreated > 0
+                        ? `Wykonano plan AI (+${stepsCreated} ${
+                            stepsCreated === 1 ? 'krok' : stepsCreated < 5 ? 'kroki' : 'kroków'
+                          } Undo)`
+                        : 'Plan AI zakończony'}
+                </span>
+                {onToggleBeforeAfterCanvas && (
+                  <button
+                    type="button"
+                    onClick={onToggleBeforeAfterCanvas}
+                    className="px-2 py-0.5 rounded bg-[#1B2234] hover:bg-[#242F47] border border-[#334155] text-[9.5px] text-[#93C5FD] flex items-center gap-1 cursor-pointer"
+                  >
+                    <SplitSquareHorizontal className="w-3 h-3" />
+                    <span>Porównaj na płótnie</span>
+                  </button>
+                )}
+              </div>
+
+              {(creativePreview.beforePreviewDataUrl ||
+                creativePreview.afterPreviewDataUrl) && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <div className="text-[9.5px] font-semibold text-[#94A3B8]">
+                      Przed (stan bazowy)
+                    </div>
+                    <div className="aspect-video rounded overflow-hidden bg-[#0B0D12] border border-[#262B3A] flex items-center justify-center">
+                      {creativePreview.beforePreviewDataUrl ? (
+                        <img
+                          src={creativePreview.beforePreviewDataUrl}
+                          alt="Podgląd przed wykonaniem planu"
+                          className="w-full h-full object-contain"
+                        />
+                      ) : (
+                        <span className="text-[9px] text-[#64748B]">Brak miniatury</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-[9.5px] font-semibold text-[#60A5FA]">
+                      Po (stan bieżący)
+                    </div>
+                    <div className="aspect-video rounded overflow-hidden bg-[#0B0D12] border border-[#2D4A78] flex items-center justify-center">
+                      {creativePreview.afterPreviewDataUrl ? (
+                        <img
+                          src={creativePreview.afterPreviewDataUrl}
+                          alt="Podgląd po wykonaniu planu"
+                          className="w-full h-full object-contain"
+                        />
+                      ) : (
+                        <span className="text-[9px] text-[#64748B]">Brak miniatury</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-1">
+                {creativePreview.report.steps.map((s) => (
+                  <div
+                    key={s.stepId}
+                    className="p-2 rounded bg-[#0D1017] border border-[#222838] text-[10px] space-y-0.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-[#E4E4E7]">{s.title}</span>
+                      <span
+                        className={`font-mono-num text-[9px] px-1.5 py-0.5 rounded shrink-0 ${
+                          s.status === 'skipped'
+                            ? 'bg-[#1E293B] text-[#93C5FD]'
+                            : s.status === 'completed'
+                              ? 'bg-[#052E16] text-[#4ADE80]'
+                              : s.status === 'failed'
+                                ? 'bg-[#450A0A] text-[#FCA5A5]'
+                                : 'bg-[#27272A] text-[#D4D4D8]'
+                        }`}
+                      >
+                        {s.status === 'skipped'
+                          ? 'pominięto'
+                          : s.status === 'failed'
+                            ? 'błąd (wycofano)'
+                            : s.status === 'cancelled'
+                              ? 'anulowano'
+                              : s.historyStepCreated
+                                ? `+1 Undo · ${s.durationMs} ms`
+                                : `${s.durationMs} ms`}
+                      </span>
+                    </div>
+                    <div className="text-[9.5px] text-[#94A3B8]">
+                      {s.status === 'failed' && s.errorMessage ? s.errorMessage : s.summary}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="p-2 rounded bg-[#0B0E14] border border-[#1E2534] space-y-1 text-[9.5px]">
+                <div className="flex items-center gap-1 font-semibold text-[#7DD3FC]">
+                  <Clock className="w-3 h-3" />
+                  <span>Telemetria wykonania planu</span>
+                </div>
+                <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono-num text-[#CBD5E1]">
+                  <span>Kontekst:</span>
+                  <span className="text-right">{creativePreview.report.metrics.contextBuildMs} ms</span>
+                  <span>Planowanie AI ({creativePreview.report.metrics.qwenCallCount}×):</span>
+                  <span className="text-right">{creativePreview.report.metrics.qwenInferenceMs} ms</span>
+                  <span>Walidacja planu:</span>
+                  <span className="text-right">{creativePreview.report.metrics.planValidationMs} ms</span>
+                  <span>BiRefNet ONNX:</span>
+                  <span className="text-right">{creativePreview.report.metrics.birefnetMs} ms</span>
+                  <span>Kompozycja (format/crop/tło/tekst):</span>
+                  <span className="text-right">{creativePreview.report.metrics.compositionMs ?? 0} ms</span>
+                  <span>Render podglądu:</span>
+                  <span className="text-right">{creativePreview.report.metrics.previewRenderMs} ms</span>
+                  <span className="font-semibold text-white">Łącznie:</span>
+                  <span className="text-right font-semibold text-white">
+                    {creativePreview.report.metrics.totalMs} ms
+                  </span>
+                </div>
+                <div className="text-[9px] text-[#94A3B8] pt-0.5">
+                  Środowisko: {creativePreview.report.metrics.vramInfo}
+                </div>
+              </div>
+
+              {stepsCreated > 0 && (
+                <div className="space-y-1.5 pt-0.5">
+                  <p className="text-[9.5px] text-[#A1A1AA] leading-snug">
+                    Każdy ukończony etap jest już częścią projektu i można go cofnąć pojedynczo przez Ctrl+Z.
+                  </p>
+                  {lastAiPlanUndoInfo?.canUndoPlan && onUndoEntireAiPlan ? (
+                    <button
+                      type="button"
+                      onClick={onUndoEntireAiPlan}
+                      className="w-full py-1.5 px-2.5 rounded-md bg-[#27272A] hover:bg-[#3F3F46] border border-[#52525B] text-[10.5px] font-medium text-[#E4E4E7] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                      <span>
+                        Cofnij cały plan AI ({lastAiPlanUndoInfo.contiguousStepsCount}{' '}
+                        {lastAiPlanUndoInfo.contiguousStepsCount === 1 ? 'krok' : 'kroków'})
+                      </span>
+                    </button>
+                  ) : lastAiPlanUndoInfo?.blockedReason ? (
+                    <p className="text-[9.5px] text-[#FBBF24] leading-snug">
+                      {lastAiPlanUndoInfo.blockedReason}
+                    </p>
+                  ) : null}
+                </div>
               )}
             </div>
-
-            {(creativePreview.beforePreviewDataUrl ||
-              creativePreview.afterPreviewDataUrl) && (
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <div className="text-[9.5px] font-semibold text-[#94A3B8]">
-                    Przed (stan bazowy)
-                  </div>
-                  <div className="aspect-video rounded overflow-hidden bg-[#0B0D12] border border-[#262B3A] flex items-center justify-center">
-                    {creativePreview.beforePreviewDataUrl ? (
-                      <img
-                        src={creativePreview.beforePreviewDataUrl}
-                        alt="Podgląd przed wykonaniem planu"
-                        className="w-full h-full object-contain"
-                      />
-                    ) : (
-                      <span className="text-[9px] text-[#64748B]">Brak miniatury</span>
-                    )}
-                  </div>
-                </div>
-                <div className="space-y-1">
-                  <div className="text-[9.5px] font-semibold text-[#60A5FA]">
-                    Po (stan roboczy)
-                  </div>
-                  <div className="aspect-video rounded overflow-hidden bg-[#0B0D12] border border-[#2D4A78] flex items-center justify-center">
-                    {creativePreview.afterPreviewDataUrl ? (
-                      <img
-                        src={creativePreview.afterPreviewDataUrl}
-                        alt="Podgląd po wykonaniu planu"
-                        className="w-full h-full object-contain"
-                      />
-                    ) : (
-                      <span className="text-[9px] text-[#64748B]">Brak miniatury</span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-1">
-              {creativePreview.report.steps.map((s) => (
-                <div
-                  key={s.stepId}
-                  className="p-2 rounded bg-[#0D1017] border border-[#222838] text-[10px] space-y-0.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-[#E4E4E7]">{s.title}</span>
-                    <span
-                      className={`font-mono-num text-[9px] px-1.5 py-0.5 rounded ${
-                        s.status === 'skipped'
-                          ? 'bg-[#1E293B] text-[#93C5FD]'
-                          : s.status === 'completed'
-                            ? 'bg-[#052E16] text-[#4ADE80]'
-                            : 'bg-[#27272A] text-[#D4D4D8]'
-                      }`}
-                    >
-                      {s.status === 'skipped'
-                        ? 'pominięto'
-                        : `${s.durationMs} ms`}
-                    </span>
-                  </div>
-                  <div className="text-[9.5px] text-[#94A3B8]">{s.summary}</div>
-                </div>
-              ))}
-            </div>
-
-            <div className="p-2 rounded bg-[#0B0E14] border border-[#1E2534] space-y-1 text-[9.5px]">
-              <div className="flex items-center gap-1 font-semibold text-[#7DD3FC]">
-                <Clock className="w-3 h-3" />
-                <span>Telemetria wykonania planu</span>
-              </div>
-              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 font-mono-num text-[#CBD5E1]">
-                <span>Kontekst:</span>
-                <span className="text-right">{creativePreview.report.metrics.contextBuildMs} ms</span>
-                <span>Planowanie AI ({creativePreview.report.metrics.qwenCallCount}×):</span>
-                <span className="text-right">{creativePreview.report.metrics.qwenInferenceMs} ms</span>
-                <span>Walidacja planu:</span>
-                <span className="text-right">{creativePreview.report.metrics.planValidationMs} ms</span>
-                <span>BiRefNet ONNX:</span>
-                <span className="text-right">{creativePreview.report.metrics.birefnetMs} ms</span>
-                <span>Kompozycja (format/crop/tło/tekst):</span>
-                <span className="text-right">{creativePreview.report.metrics.compositionMs ?? 0} ms</span>
-                <span>Render podglądu:</span>
-                <span className="text-right">{creativePreview.report.metrics.previewRenderMs} ms</span>
-                <span className="font-semibold text-white">Łącznie:</span>
-                <span className="text-right font-semibold text-white">
-                  {creativePreview.report.metrics.totalMs} ms
-                </span>
-              </div>
-              <div className="text-[9px] text-[#94A3B8] pt-0.5">
-                Środowisko: {creativePreview.report.metrics.vramInfo}
-              </div>
-            </div>
-
-            {phase === 'awaiting-approval' && (
-              <div className="flex items-center gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={creativeCommitting}
-                  onClick={onCommitCreativePreview}
-                  className="flex-1 py-2 px-3 rounded-md bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-60 disabled:cursor-not-allowed text-[11.5px] font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  {creativeCommitting ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Check className="w-3.5 h-3.5" />
-                  )}
-                  <span>{creativeCommitting ? 'Zapisywanie...' : 'Zastosuj'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={creativeCommitting}
-                  onClick={onDiscardCreativePlan}
-                  className="flex-1 py-2 px-3 rounded-md bg-[#2B1418] hover:bg-[#3F1D22] disabled:opacity-50 disabled:cursor-not-allowed border border-[#7F1D1D] text-[11.5px] font-semibold text-[#FCA5A5] flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                  <span>Odrzuć</span>
-                </button>
-              </div>
-            )}
-          </div>
-        )}
+          );
+        })()}
 
       {/* Creative Studio Blueprint */}
       {phase === 'blueprint-ready' && creativeBlueprint && (
@@ -2074,7 +2120,7 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
 
       {/* Offline / Isolation reassurance */}
       <p className="text-[10px] leading-relaxed text-[#71717A]">
-        Lokalny Andy AI Engine (Qwen) działa całkowicie offline niezależnie od chmury. Żaden dostawca AI nie modyfikuje zdjęcia bez Twojej akceptacji w podglądzie.
+        Lokalny Andy AI Engine (Qwen) działa całkowicie offline niezależnie od chmury. Po uruchomieniu planu AI kolejne etapy zapisują się bezpośrednio w projekcie z indywidualnym cofaniem Ctrl+Z.
       </p>
     </div>
   );

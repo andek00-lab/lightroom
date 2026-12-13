@@ -147,6 +147,16 @@ import {
   CreativeRuntimeSnapshotState,
   useCreativeTransactionController,
 } from './engine/useCreativeTransactionController';
+import {
+  cloneBackgroundSettings,
+  cloneCanvasGuides,
+  cloneEditorLayer,
+  cloneEditorSnapshotStructural,
+  cloneLayerGroups,
+  cloneLightroomSettings,
+  cloneRetouchSettings,
+  MAX_EDITOR_HISTORY_STEPS,
+} from './engine/snapshotClone';
 import { AndyCreativePreviewUiData } from './components/AndyAssistantPanel';
 import {
   AIProviderId,
@@ -200,7 +210,7 @@ function makeId(prefix: string): string {
 }
 
 function cloneSnapshot(s: EditorSnapshot): EditorSnapshot {
-  return JSON.parse(JSON.stringify(s));
+  return cloneEditorSnapshotStructural(s);
 }
 
 export default function App() {
@@ -580,13 +590,13 @@ export default function App() {
         templateRatioLabel: tpl.ratioLabel,
         canvasWidth: cur.canvasWidth,
         canvasHeight: cur.canvasHeight,
-        lightroom: JSON.parse(JSON.stringify(cur.lightroom)),
-        retouch: { ...cur.retouch },
+        lightroom: cloneLightroomSettings(cur.lightroom),
+        retouch: cloneRetouchSettings(cur.retouch),
         landmarks: JSON.parse(JSON.stringify(cur.landmarks ?? landmarks)),
-        background: JSON.parse(JSON.stringify(cur.background)),
-        layers: JSON.parse(JSON.stringify(cur.layers)),
-        layerGroups: JSON.parse(JSON.stringify(cur.layerGroups)),
-        guides: JSON.parse(JSON.stringify(cur.guides)),
+        background: cloneBackgroundSettings(cur.background),
+        layers: cur.layers.map(cloneEditorLayer),
+        layerGroups: cloneLayerGroups(cur.layerGroups),
+        guides: cloneCanvasGuides(cur.guides),
       };
 
       setRecentProjects((prev) =>
@@ -639,7 +649,7 @@ export default function App() {
     });
     const nextStack = historyRef.current.slice(0, historyIdxRef.current + 1);
     nextStack.push(snap);
-    if (nextStack.length > 35) nextStack.shift();
+    while (nextStack.length > MAX_EDITOR_HISTORY_STEPS) nextStack.shift();
     historyRef.current = nextStack;
     historyIdxRef.current = nextStack.length - 1;
     setHistoryTick((t) => t + 1);
@@ -3478,7 +3488,7 @@ export default function App() {
         });
         const nextStack = historyRef.current.slice(0, historyIdxRef.current + 1);
         nextStack.push(snap);
-        if (nextStack.length > 35) nextStack.shift();
+        while (nextStack.length > MAX_EDITOR_HISTORY_STEPS) nextStack.shift();
         historyRef.current = nextStack;
         historyIdxRef.current = nextStack.length - 1;
         stateRevisionRef.current += 1;
@@ -4073,14 +4083,16 @@ export default function App() {
     andyCreativeStepResults,
     andyCreativeProgress,
     andyCreativePreviewSession,
-    andyCreativePreviewRef,
     andyLastCreativeReport,
     andyCreativeTransactionDiag,
     andyCreativeBlueprint,
     setAndyCreativeBlueprint,
+    lastAiPlanUndoInfo,
     isCommitInFlight,
+    handleExecuteCreativePlan,
     handleExecuteCreativePreview,
     handleCommitCreativePreview,
+    handleUndoEntireAiPlan,
     handleDiscardCreativePlan,
     clearForNewCommand,
     cancelCreativeTransaction,
@@ -4661,6 +4673,8 @@ export default function App() {
               qwenInferenceMs: outcome.timing.inferenceMs,
               qwenCallCount: outcome.providerOutput ? 1 : 0,
               qwenDeviceUsed: outcome.providerOutput?.deviceUsed ?? outcome.modelId,
+              providerId: outcome.providerId,
+              modelId: outcome.modelId,
             });
             setAndyCreativePlan(outcome.plan);
             andyPhaseRef.current = 'plan-ready';
@@ -4810,6 +4824,8 @@ export default function App() {
           qwenInferenceMs: 0,
           qwenCallCount: 0,
           qwenDeviceUsed: null,
+          providerId: 'andy-local',
+          modelId: 'deterministic-router',
         });
         setAndyCreativePlan(localPlan);
         andyPhaseRef.current = 'plan-ready';
@@ -5093,6 +5109,8 @@ export default function App() {
             qwenInferenceMs,
             qwenCallCount: 1,
             qwenDeviceUsed: finalPoll.deviceUsed ?? null,
+            providerId: 'andy-local',
+            modelId: activeAndyModelId,
           });
           setAndyCreativePlan(creativePlan);
           andyPhaseRef.current = 'plan-ready';
@@ -5350,23 +5368,14 @@ export default function App() {
     }
   }, [showToast]);
 
-  // Refresh Andy Engine & multi-provider status when opening Centrum AI
+  // Refresh Andy Engine & multi-provider status when opening Centrum AI.
+  // Never cancel or revert active/completed AI work when switching tools or closing Centrum AI.
   useEffect(() => {
     if (leftModule === 'andy-ai') {
       void handleRefreshAndyStatus(false);
       void handleRefreshProvidersStatus();
-    } else if (
-      !isCommitInFlight() &&
-      andyCreativePreviewRef.current?.status !== 'COMMITTED' &&
-      (andyPhaseRef.current === 'queued' ||
-        andyPhaseRef.current === 'processing' ||
-        andyPhaseRef.current === 'plan-ready' ||
-        andyPhaseRef.current === 'executing-plan' ||
-        andyPhaseRef.current === 'awaiting-approval')
-    ) {
-      handleCancelAndy();
     }
-  }, [leftModule, handleRefreshAndyStatus, handleRefreshProvidersStatus, handleCancelAndy, isCommitInFlight, andyCreativePreviewRef]);
+  }, [leftModule, handleRefreshAndyStatus, handleRefreshProvidersStatus]);
 
   const currentRoutePreview = andyCommandText.trim()
     ? routePhotographyTask(andyCommandText, {
@@ -5660,6 +5669,7 @@ export default function App() {
             creativeCommitting,
             creativeTransactionDiagnostics: andyCreativeTransactionDiag,
             creativeBlueprint: andyCreativeBlueprint,
+            lastAiPlanUndoInfo,
             providerStatus,
             selectedProviderId,
             providerBusy,
@@ -5684,8 +5694,10 @@ export default function App() {
             onCancel: handleCancelAndy,
             onApproveProposal: handleApproveAndyProposal,
             onRejectProposal: handleRejectAndyProposal,
+            onExecuteCreativePlan: () => void handleExecuteCreativePlan(),
             onExecuteCreativePreview: () => void handleExecuteCreativePreview(),
             onCommitCreativePreview: () => void handleCommitCreativePreview(),
+            onUndoEntireAiPlan: () => void handleUndoEntireAiPlan(),
             onDiscardCreativePlan: () => void handleDiscardCreativePlan(),
             onToggleBeforeAfterCanvas: () =>
               setBeforeAfter((prev) => ({
