@@ -69,6 +69,9 @@ export interface ChatGPTSiwcPublicStatus {
   dynamicRegistrationUsed: boolean;
   scopes: string[];
   hasRequiredTokenScope: boolean;
+  oidcVerified: boolean;
+  oidcIssuer: string | null;
+  usageSettingsUrl: string;
   expiresAt: string | null;
   storageMode: 'safeStorage' | 'aes-256-gcm' | 'memory-only' | 'none';
   safeStorageAvailable: boolean;
@@ -194,8 +197,12 @@ export const CHATGPT_SIWC_SCOPES = [
   'chatgpt.tokens.use.direct',
 ] as const;
 
-export const CHATGPT_ZERO_COST_POLICY_SUMMARY =
-  'Polityka zero dodatkowych kosztów: Lumina korzysta z oficjalnego logowania Sign in with ChatGPT i wywołań w ramach abonamentu ChatGPT (bez klucza OpenAI API, bez automatycznego dokupowania kredytów i bez automatycznego przełączania na płatne API). Uwaga uczciwa: w przypadku wyczerpania limitu planu ChatGPT lub zmian rozliczeniowych po stronie OpenAI, Lumina zatrzymuje inferencję z komunikatem i proponuje ręczne przełączenie na Gemini lub lokalny Andy AI Engine (Qwen).';
+export const CHATGPT_USAGE_SETTINGS_URL = 'https://chatgpt.com/settings/usage' as const;
+
+export const CHATGPT_PLAN_USAGE_POLICY_SUMMARY =
+  'Zasady wykorzystania ChatGPT Plan Usage (SIWC): Lumina korzysta wyłącznie z oficjalnego logowania Sign in with ChatGPT bez klucza OpenAI API oraz bez automatycznego dokupowania kredytów i bez automatycznego przełączania na inne płatne API. Ważna uwaga kosztowa: zgodnie z oficjalnymi zasadami OpenAI, wywołania korzystają z limitu abonamentu ChatGPT, a jeżeli na Twoim koncie ChatGPT włączono dodatkowe kredyty (additional credits), mogą one zostać zużyte po stronie OpenAI po przekroczeniu limitu planu — Lumina nie gwarantuje braku dodatkowych kosztów i nie ma mechanizmu ich blokowania poza ustawieniami w ChatGPT Usage. Po wyczerpaniu limitu lub przy błędzie 429/402 Lumina zatrzymuje inferencję i pozwala ręcznie przełączyć dostawcę.';
+
+export const CHATGPT_ZERO_COST_POLICY_SUMMARY = CHATGPT_PLAN_USAGE_POLICY_SUMMARY;
 
 /**
  * Normalizuje JSON odpowiedzi tekstowej zwracanej przez modele chmurowe (ChatGPT / Gemini)
@@ -316,6 +323,7 @@ export function buildDefaultCapabilitiesMap(params: {
 }): Record<AIProviderId, AIProviderCapabilities> {
   const cgReady =
     params.chatgpt.authState === 'authenticated' &&
+    params.chatgpt.oidcVerified &&
     params.chatgpt.hasRequiredTokenScope &&
     !params.chatgpt.quotaState.exhausted;
 
@@ -346,11 +354,11 @@ export function buildDefaultCapabilitiesMap(params: {
       contextWindowTokens: 128_000,
       supportsCancellation: true,
       billingPolicy: 'chatgpt-subscription',
-      billingLabel: 'Abonament ChatGPT (SIWC)',
+      billingLabel: 'ChatGPT Plan Usage (SIWC)',
       quotaState: params.chatgpt.quotaState,
       limitations: [
-        'Wymaga aktywnego logowania Sign in with ChatGPT i zakresu chatgpt.tokens.use.direct.',
-        'Wykorzystuje limit planu ChatGPT — przy wyczerpaniu limitu brak automatycznego fallbacku na płatne API.',
+        'Wymaga ważnego logowania Sign in with ChatGPT, zweryfikowanego podpisu OIDC ID token (JWKS/iss/aud/nonce) oraz zakresu chatgpt.tokens.use.direct.',
+        'Wykorzystuje limit planu ChatGPT oraz ewentualne dodatkowe kredyty włączone na koncie ChatGPT; Lumina nie wykonuje automatycznych fallbacków ani zakupów.',
         'Obraz podglądu wysyłany wyłącznie po wyraźnej zgodzie użytkownika (domyślnie tylko histogram i metadane).',
       ],
     },

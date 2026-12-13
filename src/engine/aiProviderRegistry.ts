@@ -146,6 +146,9 @@ export class AIProviderRouter {
         } else if (caps.authState !== 'authenticated') {
           unavailableReason =
             'Zaloguj się przez Sign in with ChatGPT lub ręcznie wybierz innego dostawcę.';
+        } else if (!params.statusSnapshot?.chatgpt?.oidcVerified) {
+          unavailableReason =
+            'Brak zweryfikowanego podpisu OIDC id_token (JWKS) dla sesji ChatGPT — zaloguj się ponownie.';
         } else {
           unavailableReason =
             'Brak wymaganego zakresu chatgpt.tokens.use.direct w tokenie ChatGPT.';

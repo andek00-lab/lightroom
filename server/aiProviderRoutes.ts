@@ -205,7 +205,12 @@ export function attachAIProviderRoutes(
   // 6. Poll SIWC login completion; suggests ChatGPT switch WITHOUT forcing without user consent
   app.get('/api/providers/chatgpt/auth/poll', ...guard, async (_req, res) => {
     const cg = siwcClient.getPublicStatus();
-    if (cg.authState === 'authenticated' && cg.hasRequiredTokenScope && activeProvider !== 'chatgpt') {
+    if (
+      cg.authState === 'authenticated' &&
+      cg.oidcVerified &&
+      cg.hasRequiredTokenScope &&
+      activeProvider !== 'chatgpt'
+    ) {
       switchSuggestionPending = true;
     }
     const status = await buildStatusSnapshot(false);

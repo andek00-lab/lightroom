@@ -20,32 +20,46 @@ Moduł **Centrum AI** w aplikacji **Lumina / PhotoClip Pro** wprowadza wspólną
 | Rejestr i Router | `AIProvider`, `AIProviderRegistry`, `AIProviderRouter` (respektuje `routePhotographyTask`, blokuje auto-fallback) | `src/engine/aiProviderRegistry.ts` |
 | Adaptery frontendowe | `ChatGPTSubscriptionProvider`, `GeminiProvider`, `AndyLocalProvider`, `AIProviderClient` | `src/engine/providers/*` |
 | Serwis planowania | `CreativePlanService` — orkiestruje routing -> inferencję -> walidację Zod -> budowę planu -> pomiar czasów | `src/engine/creativePlanService.ts` |
-| Backend SIWC | `SiwcAuthClient` — OAuth PKCE (`S256`), rejestracja dynamiczna, odświeżanie tokenów, `/v1/models`, SSE `/v1/responses` | `server/siwcAuthClient.ts` |
+| Backend SIWC | `SiwcAuthClient` — OAuth PKCE (`S256`), rejestracja dynamiczna z `client_id` w callbacku, pełna weryfikacja OIDC `id_token` (JWKS, `iss`, `aud`, `nonce`), odświeżanie tokenów, `/v1/models`, SSE `/v1/responses` | `server/siwcAuthClient.ts` |
 | Backend Gemini | `GeminiPlannerClient` — `@google/genai` po stronie serwera, `User-Agent: aistudio-build` | `server/geminiPlannerClient.ts` |
 | API Express | `/api/providers/*` chronione przez `mcpHub.uiAuthMiddlewares` (`X-Lumina-UI` + `uiToken`) | `server/aiProviderRoutes.ts` |
 
 ---
 
-## 3. Oficjalny protokół Sign in with ChatGPT (SIWC)
+## 3. Oficjalny protokół Sign in with ChatGPT (SIWC) — FIX-01 Compliance
 
-Lumina implementuje wyłącznie oficjalny standard OpenAI SIWC:
+Lumina implementuje wyłącznie oficjalny standard OpenAI SIWC (`https://auth.openai.com/.well-known/openid-configuration`):
 
-- **Endpoint autoryzacji**: `https://auth.openai.com/api/accounts/authorize` (PKCE `S256`, `state`, `redirect_uri=http://127.0.0.1:<port>/auth/callback`, `ext_agent_host_id=urn:uuid:<UUID>`).
-- **Dynamiczna rejestracja klienta**: przy braku `OPENAI_SIWC_CLIENT_ID` oraz zapisanego `oaiapp_...`, autoryzacja startuje z `client_id=dynamic_agent_client` i `agent_name_hint=Lumina PhotoClip Pro`. Wartość `dynamic_agent_client` **nigdy nie jest zapisywana jako finalny `client_id`** — zapisywany jest wyłącznie wydany przez OpenAI identyfikator `client_id` z odpowiedzi `/oauth/token`.
-- **Zakresy (scopes)**: `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct` wraz z `resource=https://api.openai.com/v1`. Przed dopuszczeniem inferencji klienta sprawdzana jest obecność zakresu `chatgpt.tokens.use.direct`.
-- **Bezpieczny magazyn tokenów**: w Electronie tokeny są szyfrowane przez **Windows DPAPI (`safeStorage`)** w pliku `PHOTOCLIP_SIWC_AUTH_PATH`, a poza Electronem przez **AES-256-GCM** z uprawnieniami `0600` / Windows `icacls`. Tokeny nigdy nie trafiają do renderer React, `localStorage`, odpowiedzi HTTP `/api/providers/*`, raportów diagnostycznych ani logów.
+- **Decyzja SDK (`@siwc/local`)**: pakiet `@siwc/local` z repozytorium `openai/sign-in-with-chatgpt-devkit` nie jest opublikowany w publicznym rejestrze npm (`E404 Not Found`), a sam DevKit podlega licencji `Sign-in with ChatGPT DevKit Noncommercial License v1.0`. Zamiast dodawać nieoficjalne lub licencyjnie ograniczone zależności, Lumina utrzymuje lekki, bezdodatkowy klient własny (`server/siwcAuthClient.ts`) wykorzystujący natywny moduł Node `crypto` oraz w pełni zgodny z oficjalnym flow OpenAI.
+- **Endpointy oficjalne**:
+  - Autoryzacja: `https://auth.openai.com/api/accounts/authorize` (PKCE `S256`, `state`, `nonce`, `redirect_uri=http://127.0.0.1:<port>/auth/callback`, `ext_agent_host_id=urn:uuid:<UUID>`).
+  - Wymiana tokenów: `https://auth.openai.com/api/accounts/oauth/token`.
+  - JWKS OIDC: `https://auth.openai.com/.well-known/jwks.json` (`RS256`).
+  - Odwołanie tokenu (RFC 7009): `https://auth.openai.com/api/accounts/oauth/revoke`.
+- **Dynamiczna rejestracja klienta (poprawka krytyczna 1)**:
+  1. Przy braku `OPENAI_SIWC_CLIENT_ID` oraz zapisanego `oaiapp_...`, autoryzacja startuje z `client_id=dynamic_agent_client` i `agent_name_hint=Lumina PhotoClip Pro`.
+  2. Callback `/auth/callback` odbiera parametry `code`, `state` oraz wydany przez OpenAI `client_id` (`oaiapp_...`), weryfikuje `state` (`crypto.timingSafeEqual`) i odrzuca żądanie (HTTP 400), jeśli brak `client_id` lub ma wartość `dynamic_agent_client`.
+  3. Wydany `client_id` jest zapisywany w trwałym magazynie (`persistedClientId`) **przed** wywołaniem `/oauth/token` (chroni to rejestrację przy ewentualnym błędzie lub wygaśnięciu jednorazowego `code`).
+  4. `exchangeAuthorizationCode` bezwzględnie odrzuca `dynamic_agent_client` przed wysłaniem żądania sieciowego i **nie oczekuje** pola `client_id` w odpowiedzi JSON z `/oauth/token`.
+- **Pełna weryfikacja OIDC `id_token` (poprawka krytyczna 2)**:
+  - Obecność `id_token` jest obowiązkowa — sam `access_token` nie wystarcza jako dowód tożsamości ani sesji (`oidcVerified`).
+  - Klient pobiera klucze publiczne z `https://auth.openai.com/.well-known/jwks.json`, weryfikuje podpis kryptograficzny JWT (z odrzuceniem algorytmów `none` / `HS*`), sprawdza `iss === "https://auth.openai.com"`, `aud === wydany client_id`, stałoczasowo porównuje `nonce` z wartością wygenerowaną dla tej próby logowania, weryfikuje `exp`, `nbf` i `sub`.
+  - Przed dopuszczeniem inferencji weryfikowane są łącznie: `oidcVerified === true`, `authState === "authenticated"` oraz zakres `chatgpt.tokens.use.direct` (`scope`: `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct` wraz z `resource=https://api.openai.com/v1`).
+- **Bezpieczny magazyn tokenów**: w Electronie tokeny są szyfrowane przez **Windows DPAPI (`safeStorage`)** w pliku `PHOTOCLIP_SIWC_AUTH_PATH`, a poza Electronem przez **AES-256-GCM** z uprawnieniami `0600` / Windows `icacls`. Wylogowanie (`logout`) czyści tokeny z zachowaniem `extAgentHostId` i zapisanego `persistedClientId` oraz wykonuje best-effort `oauth/revoke`. Tokeny nigdy nie trafiają do renderer React, `localStorage`, odpowiedzi HTTP `/api/providers/*`, raportów diagnostycznych ani logów.
 - **Inferencja**: strumieniowe `POST https://api.openai.com/v1/responses` z `store: false`, `stream: true`, `text.format.type = "json_object"`, bez nieobsługiwanych parametrów (`temperature`, `max_output_tokens`) i z obsługą `AbortSignal`.
 - **Bezpieczeństwo Electron**: zachowano `sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`; przeglądarka systemowa otwierana jest przez whitelistę ograniczoną wyłącznie do `https://auth.openai.com/` i `https://chatgpt.com/`.
 
 ---
 
-## 4. Polityka zero dodatkowych kosztów i prywatność zdjęć
+## 4. Polityka wykorzystania planu ChatGPT i prywatność zdjęć
 
-1. **Zero dodatkowych kosztów**:
-   - Brak formularzy na klucz OpenAI API i brak klucza Gemini API w UI.
-   - Brak automatycznego przełączania na płatne API lub innego dostawcę po wyczerpaniu limitu (HTTP 429 / `insufficient_quota`).
+1. **Rozliczanie w ramach ChatGPT plan usage (bez mylących gwarancji zerowego kosztu)**:
+   - Autoryzacja **Sign in with ChatGPT** wykorzystuje **ChatGPT plan usage** na koncie użytkownika — zużycie mieści się w limitach subskrypcji ChatGPT, a jeśli użytkownik włączył na swoim koncie OpenAI/ChatGPT dodatkowe kredyty, OpenAI może je rozliczać zgodnie z ustawieniami konta.
+   - Panel **Centrum AI** udostępnia bezpośredni odnośnik do oficjalnego panelu rozliczeń i limitów: `https://chatgpt.com/settings/usage`.
+   - Lumina nie pobiera własnych opłat, nie zawiera formularzy na klucz OpenAI API ani Gemini API w UI oraz nigdy nie uruchamia automatycznego przełączania na płatne API lub innego dostawcę po wyczerpaniu limitu (HTTP 429 / `insufficient_quota`).
    - W razie wyczerpania limitu Lumina zatrzymuje zadanie z jasnym komunikatem po polsku i proponuje **ręczne** przełączenie na innego dostawcę (`Gemini` lub `Andy AI Engine`).
    - Po zalogowaniu przez ChatGPT Lumina sugeruje przełączenie na ChatGPT, lecz nie wymusza go bez kliknięcia użytkownika.
 2. **Prywatność fotografii**:
    - Domyślnie (`image_attached = false`) do chmury wysyłany jest wyłącznie 64-binowy histogram, bieżące wartości suwaków oraz metadane kompozycji.
    - Przesłanie pomniejszonego podglądu obrazu (maks. 768 px JPEG, bez EXIF/GPS i ścieżek dyskowych) wymaga jednoczesnej, wyraźnej zgody dla danego dostawcy (`cloudImageConsentByProvider`) oraz włączenia opcji przy poleceniu. Guard działa zarówno po stronie UI, jak i serwera Express (`/api/providers/plan` zwraca HTTP 403 przy próbie dołączenia obrazu bez zgody).
+

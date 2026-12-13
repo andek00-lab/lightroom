@@ -39,7 +39,8 @@ import {
   AIProviderId,
   AIProviderTiming,
   AIProvidersStatusResponse,
-  CHATGPT_ZERO_COST_POLICY_SUMMARY,
+  CHATGPT_PLAN_USAGE_POLICY_SUMMARY,
+  CHATGPT_USAGE_SETTINGS_URL,
 } from '../shared/aiProviderContract';
 import {
   CreativeExecutionPlan,
@@ -231,6 +232,12 @@ function getPhaseBadge(
       return {
         label: 'Sesja ChatGPT wygasła',
         cls: 'bg-[#451A03]/70 border-[#92400E] text-[#FBBF24]',
+      };
+    }
+    if (!cg.oidcVerified) {
+      return {
+        label: 'Brak weryfikacji OIDC',
+        cls: 'bg-[#450A0A]/70 border-[#991B1B] text-[#FCA5A5]',
       };
     }
     if (!cg.hasRequiredTokenScope) {
@@ -604,11 +611,13 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
               <span>Sign in with ChatGPT (SIWC)</span>
             </span>
             <span className="text-[9.5px] font-mono-num text-[#93C5FD]">
-              {cgStatus?.hasRequiredTokenScope
-                ? 'tokens.use.direct OK'
+              {cgStatus?.oidcVerified && cgStatus?.hasRequiredTokenScope
+                ? 'OIDC + tokens.use.direct OK'
                 : cgStatus?.authState === 'authenticated'
-                  ? 'Brak zakresu'
-                  : 'OAuth PKCE'}
+                  ? !cgStatus?.oidcVerified
+                    ? 'Brak OIDC'
+                    : 'Brak zakresu'
+                  : 'OAuth PKCE + OIDC'}
             </span>
           </div>
 
@@ -713,14 +722,23 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
             </div>
           )}
 
-          {/* Zero Additional Cost Policy + Honest Limitation Notice */}
-          <div className="p-2.5 rounded bg-[#0D111A] border border-[#232B3D] space-y-1.5 text-[9.5px] text-[#CBD5E1]">
+          {/* ChatGPT Plan Usage + Additional Credits Honest Notice & Official Usage Link */}
+          <div className="p-2.5 rounded bg-[#0D111A] border border-[#232B3D] space-y-2 text-[9.5px] text-[#CBD5E1]">
             <div className="font-semibold text-[#7DD3FC] flex items-center gap-1">
               <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-              <span>Polityka zero dodatkowych kosztów (bez klucza OpenAI API)</span>
+              <span>ChatGPT Plan Usage i dodatkowe kredyty (bez klucza API)</span>
             </div>
-            <p className="leading-relaxed text-[#94A3B8]">{CHATGPT_ZERO_COST_POLICY_SUMMARY}</p>
-            <label className="flex items-start gap-2 pt-1 text-[10px] text-[#E4E4E7] cursor-pointer">
+            <p className="leading-relaxed text-[#94A3B8]">{CHATGPT_PLAN_USAGE_POLICY_SUMMARY}</p>
+            <a
+              href={cgStatus?.usageSettingsUrl || CHATGPT_USAGE_SETTINGS_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="w-full py-1.5 px-2.5 rounded bg-[#162033] hover:bg-[#1E2C45] border border-[#2D3E5E] text-[10px] font-medium text-[#93C5FD] flex items-center justify-center gap-1.5"
+            >
+              <ExternalLink className="w-3 h-3 shrink-0" />
+              <span>Zarządzaj limitami i kredytami w ChatGPT Usage</span>
+            </a>
+            <label className="flex items-start gap-2 pt-0.5 text-[10px] text-[#E4E4E7] cursor-pointer">
               <input
                 type="checkbox"
                 checked={Boolean(cgStatus?.policyAcknowledged)}
@@ -728,7 +746,7 @@ export const AndyAssistantPanel: React.FC<AndyAssistantPanelProps> = ({
                 className="mt-0.5 accent-[#38BDF8]"
               />
               <span>
-                Akceptuję zasady wykorzystania abonamentu ChatGPT i brak automatycznych przełączeń na płatne API.
+                Rozumiem zasady rozliczania ChatGPT Plan Usage (w tym ewentualnych dodatkowych kredytów na koncie ChatGPT) oraz brak automatycznych fallbacków w Luminie.
               </span>
             </label>
           </div>
