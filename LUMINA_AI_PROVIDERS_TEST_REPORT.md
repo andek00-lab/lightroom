@@ -12,7 +12,7 @@ Uwaga metodologiczna: poniższy raport ściśle rozdziela testy automatyczne/moc
 | `WINDOWS BUILD PASS` | **PASS** (`npm run build:desktop` + `npm run verify:mcp-bundle`) | Kompilacja `vite build`, `esbuild` dla `dist-electron/server.mjs` oraz `dist-electron/lumina-mcp-server.mjs` wraz z weryfikacją paczki MCP. |
 | `REAL CHATGPT AUTH` | **PASS (potwierdzone we wcześniejszych testach Windows użytkownika)** | OAuth/OIDC oraz zakres `chatgpt.tokens.use.direct` potwierdzone na Windows. |
 | `REAL OPEN CREATIVE STUDIO ACCEPTANCE (LUMINA-ANDY-04)` | **PASS (potwierdzone przez użytkownika na Windows 11: 14/14 z GPT-6.2-Sol)** | Otwarte planowanie, miniatura YouTube, segmentacja BiRefNet, kompozycja, typografia, edytowalność warstw, szybkość i Undo/Redo potwierdzone w rzeczywistych testach Windows 11. |
-| `REAL DIRECT AI EDITING & STEP-LEVEL UNDO ACCEPTANCE (LUMINA-ANDY-04-FIX-01)` | **NOT TESTED YET** | Nowy przepływ bezpośredniej edycji AI („Wykonaj plan AI”, krokowe Ctrl+Z / Ctrl+Y, brak utraty zmian po przełączeniu narzędzia i warunkowe „Cofnij cały plan AI”) wymaga ręcznego testu akceptacyjnego na Windows 11. |
+| `REAL DIRECT AI EDITING & STEP-LEVEL UNDO ACCEPTANCE (LUMINA-ANDY-04-FIX-01)` | **USER ACCEPTANCE PASS (potwierdzone przez użytkownika)** | Zamknięto etap `LUMINA-ANDY-04-FIX-01` ze statusem **USER ACCEPTANCE PASS** na podstawie potwierdzenia użytkownika („Wykonaj plan AI”, krokowe `Ctrl+Z` / `Ctrl+Y`, zachowanie zmian przy zmianie panelu/widoku oraz warunkowe „Cofnij cały plan AI”). |
 
 ## 2. Scenariusze testowe `scripts/test-ai-providers.ts` (31/31 PASS)
 
