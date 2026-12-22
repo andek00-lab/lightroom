@@ -23,13 +23,14 @@ jobs:
       - run: npm ci --include=optional
       - run: node scripts/verify-native-bindings.mjs
       - run: npm run lint
+      - run: npm run build:desktop
       - run: npm run test:mcp
       - run: npm run test:andy
       - run: npm run test:creative
       - run: npm run test:creative:react
       - run: npm run test:providers
       - run: npm run test:release-security
-      - run: npm run dist:win
+      - run: npm exec -- electron-builder --win --x64 --publish never
       - run: node scripts/verify-packaged-mcp.mjs --packaged
       - name: Verify licenses and archive matching source
         shell: pwsh

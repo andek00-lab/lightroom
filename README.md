@@ -154,12 +154,13 @@ The core editing pipeline and the optional model/provider integrations are separ
 
 ```powershell
 npm run lint
+npm run build:desktop
 npm run test:mcp
 npm run test:andy
 npm run test:creative
 npm run test:creative:react
 npm run test:providers
-npm run build:desktop
+npm run test:release-security
 npm run verify:mcp-bundle
 ```
 

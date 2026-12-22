@@ -68,3 +68,8 @@ published by the workflow.
 3. Review historical public assets and old build artifacts separately;
    history rewriting requires owner coordination and fresh clones.
 4. Publish versioned, checksummed binaries only after the above gates.
+
+CI run 51129894899 stopped at MCP: the workflow incorrectly ran the
+bundle-dependent test before compilation. Corrected order: compile desktop
+first, run all suites, then package the already compiled output. Revalidation
+pending.

@@ -12,11 +12,13 @@ node scripts/verify-native-bindings.mjs
 if ($LASTEXITCODE -ne 0) { throw "Native binding check failed" }
 npm.cmd run lint
 if ($LASTEXITCODE -ne 0) { throw "Type check failed" }
+npm.cmd run build:desktop
+if ($LASTEXITCODE -ne 0) { throw "Desktop build failed" }
 foreach ($test in @("test:mcp", "test:andy", "test:creative", "test:creative:react", "test:providers", "test:release-security")) {
     npm.cmd run $test
     if ($LASTEXITCODE -ne 0) { throw "$test failed" }
 }
-npm.cmd run dist:win
+npm.cmd exec -- electron-builder --win --x64 --publish never
 if ($LASTEXITCODE -ne 0) { throw "Windows packaging failed" }
 node scripts/verify-packaged-mcp.mjs --packaged
 if ($LASTEXITCODE -ne 0) { throw "Packaged MCP verification failed" }
