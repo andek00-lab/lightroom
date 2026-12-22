@@ -20,6 +20,8 @@ asarUnpack:
   - dist/ort/**/*
   - dist-electron/lumina-mcp-server.mjs
 extraResources:
+  - from: dist-electron/licenses
+    to: licenses
   - from: dist-electron/lumina-mcp-server.mjs
     to: mcp/lumina-mcp-server.mjs
 win:

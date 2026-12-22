@@ -63,7 +63,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       {/* Zone 1: Brand logo + wordmark */}
       <div className="flex items-center gap-2 shrink-0 select-none">
         <img
-          src="/assets/aistudio/PhotoClip_e4eef5f9.png"
+          src="/assets/brand/lumina.png"
           alt="Logo PhotoClip Pro"
           className="w-8 h-8 rounded-lg object-cover object-top border border-[#2C2C36] bg-[#060E1F] shrink-0"
         />

@@ -10,9 +10,9 @@ Projekt jest gotowy do spakowania jako natywna aplikacja desktopowa dla systemu 
 
 ## Metoda 1 — Lokalnie na komputerze z Windows (najprościej)
 
-1. Zainstaluj **Node.js 20 LTS lub nowszy** ([nodejs.org](https://nodejs.org/)).
+1. Zainstaluj **Node.js 24 LTS** ([nodejs.org](https://nodejs.org/)).
 2. Pobierz pliki projektu na komputer z Windows i rozpakuj je.
-3. Kliknij dwukrotnie plik **`build-windows.bat`** (lub uruchom w PowerShell: `npm install && npm install --no-save electron@^34.0.0 electron-builder@^25.1.8 && npm run dist:win`).
+3. Kliknij dwukrotnie plik **`build-windows.bat`** (lub uruchom w PowerShell: `.\scripts\build-windows.ps1`).
 4. Po zakończeniu w folderze **`release\`** pojawią się gotowe pliki:
    - `PhotoClip-Pro-1.0.0-x64-Setup.exe`
    - `PhotoClip-Pro-1.0.0-x64-Portable.exe`
@@ -23,7 +23,7 @@ Projekt jest gotowy do spakowania jako natywna aplikacja desktopowa dla systemu 
 
 1. Wypchnij kod do repozytorium na GitHubie.
 2. Wejdź w zakładkę **Actions** → **Buduj instalke Windows (.exe)** → **Run workflow**.
-3. Po ~2 minutach pobierz paczkę **`PhotoClip-Pro-Windows-x64`** z sekcji *Artifacts* — zawiera ona oba pliki `.exe`.
+3. Po pomyślnym przejściu wszystkich bramek CI pobierz paczkę **`PhotoClip-Pro-Windows-x64`** z sekcji *Artifacts* — zawiera ona oba pliki `.exe`, odpowiadający im kod źródłowy i sumy SHA-256. Artefakt jest przechowywany 7 dni.
 
 ---
 
@@ -36,3 +36,7 @@ Projekt jest gotowy do spakowania jako natywna aplikacja desktopowa dla systemu 
   ```env
   GEMINI_API_KEY=twój_klucz_api
   ```
+
+## Status wydania
+
+Pakiet CI jest kandydatem do wydania, a nie zweryfikowanym stabilnym wydaniem. Instalatory nie są podpisane certyfikatem wydawcy; Windows może wyświetlić ostrzeżenie SmartScreen. Przed publikacją stabilnego wydania wymagane są testy zainstalowanej i przenośnej wersji na Windows oraz ocena otwartych zależności z raportu PUBLIC_RELEASE_AUDIT.md.

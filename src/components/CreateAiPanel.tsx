@@ -1,3 +1,4 @@
+import { legacyAiClient } from '../engine/providers/aiProviderClient';
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Check,
@@ -272,7 +273,7 @@ export const CreateAiPanel: React.FC<CreateAiPanelProps> = ({
         }
       }
 
-      const resp = await fetch('/api/ai/create-image', {
+      const resp = await legacyAiClient.authenticatedFetch('/api/ai/create-image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,3 +1,4 @@
+import { legacyAiClient } from '../engine/providers/aiProviderClient';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
@@ -509,7 +510,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     if (activeModule !== 'settings') return;
     let active = true;
     setApiStatus((prev) => ({ ...prev, loading: true }));
-    fetch('/api/ai/status')
+    legacyAiClient.authenticatedFetch('/api/ai/status')
       .then((r) => r.json())
       .then((data) => {
         if (!active) return;
@@ -533,7 +534,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const handleTestApiConnection = async () => {
     setTestingApi(true);
     try {
-      const resp = await fetch('/api/ai/test', { method: 'POST' });
+      const resp = await legacyAiClient.authenticatedFetch('/api/ai/test', { method: 'POST' });
       const data = await resp.json();
       setApiStatus((prev) => ({
         ...prev,

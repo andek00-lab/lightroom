@@ -758,11 +758,18 @@ async function createMainWindow() {
 
   installPolishMenu(mainWindow);
 
+  const localOrigin = `http://127.0.0.1:${port}`;
+  function isEditorOrigin(url) {
+    try { return new URL(url).origin === localOrigin; } catch { return false; }
+  }
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isEditorOrigin(url)) event.preventDefault();
+  });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http://127.0.0.1:') || url.startsWith('http://localhost:')) {
-      return { action: 'allow' };
-    }
-    shell.openExternal(url).catch(() => {});
+    if (isEditorOrigin(url)) return { action: 'allow' };
+    try {
+      if (new URL(url).protocol === 'https:') shell.openExternal(url).catch(() => {});
+    } catch { /* malformed URL */ }
     return { action: 'deny' };
   });
 

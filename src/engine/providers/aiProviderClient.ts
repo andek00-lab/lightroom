@@ -73,11 +73,11 @@ export class AIProviderClient {
     return this.uiTokenPromise;
   }
 
-  private async uiFetch<T>(
+  async authenticatedFetch(
     url: string,
     init: RequestInit = {},
     signal?: AbortSignal
-  ): Promise<T> {
+  ): Promise<Response> {
     const token = await this.ensureUiToken();
     if (!token) {
       throw new AIProviderClientError(
@@ -94,7 +94,11 @@ export class AIProviderClient {
       headers.set('Content-Type', 'application/json');
     }
 
-    const resp = await fetch(url, { ...init, headers, signal });
+    return fetch(url, { ...init, headers, signal });
+  }
+
+  private async uiFetch<T>(url: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
+    const resp = await this.authenticatedFetch(url, init, signal);
     const text = await resp.text();
     let parsed: Record<string, unknown> | null = null;
     if (text) {
@@ -281,3 +285,6 @@ export class AIProviderClient {
     ).catch(() => {});
   }
 }
+
+// Shared session for legacy Gemini UI endpoints.
+export const legacyAiClient = new AIProviderClient();

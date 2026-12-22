@@ -3,6 +3,7 @@ import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import type { Server } from "http";
+import type { Request, Response, NextFunction } from "express";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
@@ -28,7 +29,33 @@ const REQUESTED_PORT =
     : process.env.NODE_ENV === "production"
       ? 3000
       : 3000;
-const BIND_HOST = process.env.PHOTOCLIP_HOST || "0.0.0.0";
+const BIND_HOST = process.env.PHOTOCLIP_EMBEDDED === "1"
+  ? "127.0.0.1"
+  : process.env.PHOTOCLIP_HOST || "127.0.0.1";
+
+// Reject DNS rebinding / invalid Host values in local mode.
+app.use((req, res, next) => {
+  if (["127.0.0.1", "localhost", "::1"].includes(BIND_HOST)) {
+    const host = req.headers.host ?? "";
+    if (!/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(host)) {
+      return res.status(403).json({ error: "Invalid local Host header." });
+    }
+  }
+  return next();
+});
+
+// Legacy cloud routes must use the same session guard as the provider API.
+let legacyAiGuard: Array<(req: Request, res: Response, next: NextFunction) => unknown> = [];
+app.use("/api/ai", (req, res, next) => {
+  if (!legacyAiGuard.length) return res.status(503).json({ error: "AI session unavailable." });
+  let index = 0;
+  const run = () => {
+    const handler = legacyAiGuard[index++];
+    if (handler) handler(req, res, run);
+    else next();
+  };
+  return run();
+});
 
 app.use(express.json({ limit: "50mb" }));
 
@@ -82,7 +109,7 @@ app.post("/api/ai/test", async (_req, res) => {
       reply: (response.text ?? "OK").trim().slice(0, 32),
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Nie udało się połączyć z API AI.";
+    const message = "Nie udało się połączyć z API AI.";
     return res.status(500).json({ ok: false, error: message, latencyMs: Date.now() - started });
   }
 });
@@ -217,8 +244,8 @@ app.post("/api/ai/create-image", async (req, res) => {
     });
   } catch (err: unknown) {
     const rawMsg = err instanceof Error ? err.message : "Błąd generowania obrazu AI.";
-    console.error("[/api/ai/create-image]", err);
-    let userMsg = rawMsg;
+    console.error("[/api/ai/create-image] request failed");
+    let userMsg = "Nie udało się wykonać operacji AI.";
     let status = 500;
     if (/API_KEY_INVALID|PERMISSION_DENIED|403|401/i.test(rawMsg)) {
       status = 403;
@@ -230,7 +257,7 @@ app.post("/api/ai/create-image", async (req, res) => {
         "Przekroczono limit zapytań lub wymagany jest płatny klucz API w panelu Settings > Secrets dla modelu gemini-nano-banana-2.1.";
     } else if (/NOT_FOUND|404/i.test(rawMsg)) {
       status = 404;
-      userMsg = `Model gemini-nano-banana-2.1 nie jest dostępny dla bieżącego klucza API (${rawMsg}).`;
+      userMsg = "Model gemini-nano-banana-2.1 nie jest dostępny dla bieżącego klucza API.";
     }
     return res.status(status).json({ error: userMsg });
   }
@@ -249,6 +276,7 @@ export async function startServer(
     getPort: () => activeBoundPort,
     getAppRoot: () => APP_ROOT,
   });
+  legacyAiGuard = mcpHub.uiAuthMiddlewares;
   const andyClient = attachAndyEngineRoutes(app, {
     uiAuthMiddlewares: mcpHub.uiAuthMiddlewares,
   });

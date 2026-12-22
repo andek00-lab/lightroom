@@ -142,7 +142,7 @@ function isSameOriginHeader(req: Request): boolean {
     const forwardedHost = Array.isArray(req.headers["x-forwarded-host"])
       ? req.headers["x-forwarded-host"][0]
       : req.headers["x-forwarded-host"];
-    const expectedHost = (forwardedHost || req.headers.host || "").split(",")[0].trim();
+    const expectedHost = ((process.env.PHOTOCLIP_EMBEDDED === "1" ? undefined : forwardedHost) || req.headers.host || "").split(",")[0].trim();
     if (!expectedHost) return false;
     return parsedOrigin.host === expectedHost;
   } catch {

@@ -7,47 +7,54 @@ on:
       - main
       - master
 
+permissions:
+  contents: read
+
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
-      - name: Pobierz repozytorium
-        uses: actions/checkout@v4
-
-      - name: Konfiguruj Node.js 22
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 22
-
-      - name: Zainstaluj zaleznosci aplikacji (npm ci)
-        run: npm ci --include=optional
-
-      - name: Zweryfikuj natywne bindingi (Rolldown, esbuild, Oxide, Lightning CSS, TypeScript)
-        run: node scripts/verify-native-bindings.mjs
-
-      - name: Kontrola typow TypeScript (npm run lint)
-        run: npm run lint
-
-      - name: Zbuduj pakiet desktopowy (Vite + serwer + samodzielny serwer MCP)
-        run: npm run build:desktop
-
-      - name: Testy integracyjne MCP Bridge i bezpieczenstwa (npm run test:mcp)
-        run: npm run test:mcp
-
-      - name: Testy integracyjne Andy AI Engine Bridge (npm run test:andy, Mock Engine)
-        run: npm run test:andy
-
-      - name: Zbuduj instalator Windows Setup.exe i Portable.exe
-        run: npm run dist:win
-
-      - name: Zweryfikuj spakowany serwer MCP poza app.asar w aplikacji Electron (8 narzedzi)
-        run: node scripts/verify-packaged-mcp.mjs --packaged
-
-      - name: Udostepnij gotowe pliki .exe jako artefakty
-        uses: actions/upload-artifact@v4
+          node-version: 24
+          cache: npm
+      - run: npm ci --include=optional
+      - run: node scripts/verify-native-bindings.mjs
+      - run: npm run lint
+      - run: npm run test:mcp
+      - run: npm run test:andy
+      - run: npm run test:creative
+      - run: npm run test:creative:react
+      - run: npm run test:providers
+      - run: npm run test:release-security
+      - run: npm run dist:win
+      - run: node scripts/verify-packaged-mcp.mjs --packaged
+      - name: Verify licenses and archive matching source
+        shell: pwsh
+        run: |
+          $licenseDir = "release/win-unpacked/resources/licenses"
+          foreach ($name in @("LICENSE", "COPYRIGHT.md", "THIRD_PARTY_NOTICES.md", "npm-inventory.json")) {
+            if (-not (Test-Path "$licenseDir/$name")) { throw "Missing $name" }
+          }
+          $exe = @(Get-ChildItem release -File -Filter *.exe)
+          if ($exe.Count -ne 2 -or -not ($exe.Name -like "*-Setup.exe") -or -not ($exe.Name -like "*-Portable.exe")) {
+            throw "Expected Setup and Portable executables"
+          }
+          $sha = $env:GITHUB_SHA
+          git archive --format=zip --output="release/Lumina-source-$sha.zip" HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Source archive failed" }
+          $files = @(Get-ChildItem release -File | Where-Object { $_.Extension -in ".exe", ".zip" })
+          $lines = @("Commit: $sha")
+          $lines += $files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)" }
+          $lines | Set-Content release/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
         with:
           name: PhotoClip-Pro-Windows-x64
           path: |
             release/*.exe
-            release/*.blockmap
+            release/Lumina-source-*.zip
+            release/SHA256SUMS.txt
           if-no-files-found: error
+          retention-days: 7

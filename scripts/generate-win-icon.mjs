@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 
-const SRC_PNG = path.resolve('public/assets/aistudio/PhotoClip_e4eef5f9.png');
+const SRC_PNG = path.resolve('public/assets/brand/lumina.png');
 const OUT_DIR = path.resolve('build');
 const OUT_PNG = path.join(OUT_DIR, 'icon.png');
 const OUT_ICO = path.join(OUT_DIR, 'icon.ico');

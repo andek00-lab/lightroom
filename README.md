@@ -57,7 +57,7 @@ If available, download a successful build's **PhotoClip-Pro-Windows-x64** artifa
 
 ### Build or run from source
 
-Install Git and Node.js (the Windows CI uses Node.js 22). In PowerShell:
+Install Git and Node.js 22.12+ (the Windows CI uses Node.js 24). In PowerShell:
 
 ```powershell
 git clone https://github.com/andek00-lab/lightroom.git
@@ -77,7 +77,7 @@ npm run dist:win
 
 The generated executables are placed in `release/`. The installed desktop application includes its own runtime; Node.js is needed for building from source, not for launching the packaged editor.
 
-Do not expose the development server to the Internet or a trusted-only local API to other machines. The source server defaults to a wildcard bind unless `PHOTOCLIP_HOST` is set; the packaged desktop application uses loopback.
+Do not expose the development server to the Internet or a trusted-only local API to other machines. Both the source server and the packaged desktop application default to loopback. Do not configure a public bind.
 
 ## Optional AI and integrations
 
@@ -169,7 +169,9 @@ Future local generative image workflows (e.g. inpainting, object removal with re
 
 ## License and contributions
 
-The repository currently has no top-level LICENSE file. Public source visibility is not itself a license to redistribute, modify or commercially reuse the project. Contact the maintainer about reuse until licensing is clarified. Third-party libraries, model weights and sample assets have their own licensing obligations.
+First-party code is licensed under [AGPL-3.0-only](LICENSE). Commercial use is permitted subject to the license terms, including corresponding-source obligations. See [copyright](COPYRIGHT.md) and [third-party notices](THIRD_PARTY_NOTICES.md). Third-party libraries and models retain their own licenses.
+
+The current Windows CI artifacts are release candidates. See [public release audit](PUBLIC_RELEASE_AUDIT.md) for limitations and outstanding dependency risks.
 
 For issues or suggestions, use [GitHub Issues](https://github.com/andek00-lab/lightroom/issues). Include the application/build version, operating system, GPU if relevant, steps to reproduce and expected/actual behavior. Do not attach private photos, tokens, API keys or personal information.
 
@@ -205,4 +207,4 @@ For issues or suggestions, use [GitHub Issues](https://github.com/andek00-lab/li
 - [Raport testów dostawców AI](LUMINA_AI_PROVIDERS_TEST_REPORT.md)
 - [Architektura przyszłej lokalnej generacji obrazów](LUMINA_IMAGE_AI_ARCHITECTURE.md)
 
-Podstawowy edytor nie wymaga płatnego API ani lokalnego Engine. Funkcje chmurowe są opcjonalne i mogą przekazywać dane zewnętrznemu dostawcy. Nie wszystkie narzędzia ręczne są dostępne dla asystenta AI. Projekt nie ma jeszcze głównego pliku LICENSE — warunki ponownego wykorzystania kodu oraz zasobów należy uzgodnić z autorem.
+Podstawowy edytor nie wymaga płatnego API ani lokalnego Engine. Funkcje chmurowe są opcjonalne i mogą przekazywać dane zewnętrznemu dostawcy. Nie wszystkie narzędzia ręczne są dostępne dla asystenta AI. Kod projektu jest objęty licencją [AGPL-3.0-only](LICENSE), która dopuszcza użycie komercyjne na warunkach licencji. Biblioteki i modele zewnętrzne zachowują własne licencje.
