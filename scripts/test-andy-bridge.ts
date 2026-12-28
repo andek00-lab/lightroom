@@ -471,8 +471,11 @@ async function main() {
         return json(
           429,
           {
-            error_code: "MAX_ACTIVE_JOBS_EXCEEDED",
-            detail: "Client lumina exceeded max_active_jobs=1",
+            error: {
+              code: "INSUFFICIENT_RESOURCES",
+              message: "Klient osiągnął limit jednoczesnych aktywnych zadań (1).",
+              details: { max_active_jobs: 1, active_jobs: 1 },
+            },
           },
           { "Retry-After": "4" }
         );
@@ -830,6 +833,26 @@ async function main() {
   };
 
   try {
+    const context = makeContext();
+    const evaluate = (command: string, output: unknown) =>
+      evaluateAndySemanticQuality(command, compileAndyProposal(output, DEFAULT_LIGHTROOM,
+        { canUndo: true, canRedo: true }), context.photography_context).passed;
+    const adjustment = {
+      intent: "Stonowanie kolorów", executed: false, needs_clarification: false,
+      clarification_question: null,
+      proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", desaturation: 20 } }],
+    };
+    assert.equal(evaluate("Kolory są zbyt intensywne.", adjustment), true);
+    assert.equal(evaluate("Zamień tło na niebieskie.", adjustment), false);
+    const examples = context.semantic_instructions.examples;
+    const history = (name: string) => examples.find(e => e.response.proposed_actions[0]?.name === name)!.response;
+    assert.equal(evaluate("Ponów.", history("redo")), true);
+    assert.equal(evaluate("Ponów.", history("undo")), false);
+    assert.equal(evaluate("Zamień tło na niebieskie.", {
+      intent: "Brak narzędzia", needs_clarification: true, clarification_question: "Skorygować cały kadr?",
+      proposed_actions: [], executed: false,
+    }), true);
+
     // 1 & 17: Valid token, RoutingResolveResponse RESOLVED_EXECUTABLE (even with model_load_state='unloaded'), zero token leak
     const cfgRes = await fetch(`${luminaBaseUrl}/api/andy/config`, {
       method: "POST",

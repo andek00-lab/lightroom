@@ -567,9 +567,9 @@ export function buildAndyInterpretAppContext(params: {
         numeric_commands:
           'Gdy użytkownik podaje konkretną wartość liczbową (np. "Ustaw ekspozycję na -0,5 EV"), zastosuj ją dokładnie.',
         history_commands:
-          'Dla poleceń cofnięcia lub ponowienia ostatniej operacji użyj odpowiednio undo lub redo z arguments={}.',
+          'Cofnij oznacza undo (tylko can_undo=true). Ponów lub przywróć cofniętą zmianę oznacza redo (tylko can_redo=true). Nigdy nie zastępuj redo przez undo. Zwróć jedną akcję z arguments={}.',
         ambiguous_or_out_of_scope:
-          'Ustaw needs_clarification=true WYŁĄCZNIE wtedy, gdy polecenie jest wewnętrznie sprzeczne, puste znaczeniowo lub wymaga narzędzia spoza etapu v1 (np. zamiana tła, retusz rys, napisy, eksport) — opisz wtedy uprzejmie ograniczenie po polsku.',
+          'Dla poleceń sprzecznych, pustych lub spoza v1 (zamiana tła, retusz lokalny, napisy, eksport) wymagane są needs_clarification=true, proposed_actions=[] i wyjaśnienie po polsku w clarification_question. Nie symuluj zmiany tła globalną korektą kolorów.',
         vision_honesty_rule:
           'Ponieważ photography_context.image_attached === false (analiza dotyczy histogramu i parametrów), nie deklaruj wizualnego rozpoznania obiektów na zdjęciu.',
       },
@@ -712,6 +712,16 @@ export function buildAndyInterpretAppContext(params: {
             executed: false,
           },
         },
+        {
+          command: 'Przywróć cofniętą edycję.',
+          response: {
+            intent: 'Ponowienie operacji',
+            needs_clarification: false,
+            clarification_question: null,
+            proposed_actions: [{ name: 'redo', arguments: {} }],
+            executed: false,
+          },
+        },
       ],
       rules: [
         'Zwracaj wyłącznie wymagany JSON bez komentarzy i markdown.',
@@ -723,6 +733,11 @@ export function buildAndyInterpretAppContext(params: {
         'Nie mieszaj undo/redo z apply_adjustments w jednej odpowiedzi.',
         'Gdy image_attached=false, nie twierdź, że widziałeś obiekty na zdjęciu — opieraj opis na histogramie i parametrach.',
         'Zawsze zwracaj executed=false.',
+        'Najpierw sprawdź, czy polecenie ma jeden spójny cel i da się je wykonać narzędziami v1. Ta kontrola ma pierwszeństwo przed doborem suwaków.',
+        'Zmiana lub podmiana tła wymaga maski. Nie masz maski ani narzędzia tła. Nie wolno zmieniać całego obrazu zamiast tła.',
+        'Przeciwne kierunki tej samej zmiany jednocześnie są sprzeczne. Nie zgaduj, nie kompensuj ekspozycji innymi suwakami.',
+        'Dla konfliktu lub braku narzędzia jedynym poprawnym wynikiem jest pytanie bez akcji: {"intent":"Doprecyzowanie","needs_clarification":true,"clarification_question":"Którą dostępną korektę globalną wybrać?","proposed_actions":[],"executed":false}.',
+
       ],
     },
   };
@@ -1463,9 +1478,10 @@ export function evaluateAndySemanticQuality(
   if (norm.includes('zbyt intensywne')) {
     const dsat = getDelta('saturation');
     const dvib = getDelta('vibrance');
-    return dsat < 0 || dvib < 0
-      ? { passed: true, reason: `Stonowano intensywność barw (Δsaturation=${dsat}, Δvibrance=${dvib}).` }
-      : { passed: false, reason: `Oczekiwano zmniejszenia nasycenia/jaskrawości, otrzymano Δsaturation=${dsat}, Δvibrance=${dvib}.` };
+    const desaturation = getDelta('desaturation');
+    return dsat < 0 || dvib < 0 || desaturation > 0
+      ? { passed: true, reason: `Stonowano intensywność barw (Δsaturation=${dsat}, Δvibrance=${dvib}, Δdesaturation=${desaturation}).` }
+      : { passed: false, reason: `Oczekiwano zmniejszenia nasycenia/jaskrawości, otrzymano Δsaturation=${dsat}, Δvibrance=${dvib}, Δdesaturation=${desaturation}.` };
   }
 
   if (norm.includes('wyraziste')) {

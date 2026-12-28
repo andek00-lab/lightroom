@@ -707,7 +707,12 @@ export class AndyEngineClient {
     const combined = `${rawCode} ${rawDetail}`.toLowerCase();
     const effectiveRetry = retryAfterSeconds ?? RATE_LIMIT_DEFAULT_RETRY_SECONDS;
 
+    const details = errObj?.details as Record<string, unknown> | undefined;
+    const activeLimit = rawCode === "insufficient_resources" &&
+      typeof details?.max_active_jobs === "number" && details.max_active_jobs > 0 &&
+      typeof details.active_jobs === "number" && details.active_jobs >= details.max_active_jobs;
     if (
+      activeLimit ||
       /max_active_jobs|active_jobs|max active|concurrent|too many active/.test(combined)
     ) {
       return new AndyEngineClientError(

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   LUMINA-ANDY-02 (Zadanie 6) — Test akceptacyjny 12 kryterialnych poleceń fotograficznych + 2 testy kontrolne na żywym Andy AI Engine 0.7.0 i modelu Qwen (Windows 11 / GPU).
 .DESCRIPTION
@@ -47,7 +47,7 @@ if ([string]::IsNullOrWhiteSpace($LuminaToken)) {
 $headers = @{
   Authorization = "Bearer $LuminaToken"
   "X-Client-App" = "lumina"
-  "Content-Type" = "application/json"
+  "Content-Type" = "application/json; charset=utf-8"
 }
 
 function New-AutonomousAppContextJson(
@@ -59,38 +59,38 @@ function New-AutonomousAppContextJson(
   [bool]$CanUndo = $false,
   [bool]$CanRedo = $false
 ) {
-  $bounds = @{
-    temperature = @{ min = -100; max = 100; step = 1; label = "Temperatura" }
-    tint = @{ min = -100; max = 100; step = 1; label = "Tinta" }
-    exposure = @{ min = -5; max = 5; step = 0.05; label = "Ekspozycja (EV)" }
-    contrast = @{ min = -100; max = 100; step = 1; label = "Kontrast" }
-    highlights = @{ min = -100; max = 100; step = 1; label = "Światła" }
-    shadows = @{ min = -100; max = 100; step = 1; label = "Cienie" }
-    whites = @{ min = -100; max = 100; step = 1; label = "Biele" }
-    blacks = @{ min = -100; max = 100; step = 1; label = "Czernie" }
-    texture = @{ min = -100; max = 100; step = 1; label = "Tekstura" }
-    clarity = @{ min = -100; max = 100; step = 1; label = "Przejrzystość" }
-    dehaze = @{ min = -100; max = 100; step = 1; label = "Usunięcie zamglenia" }
-    vibrance = @{ min = -100; max = 100; step = 1; label = "Jaskrawość" }
-    saturation = @{ min = -100; max = 100; step = 1; label = "Nasycenie" }
-    desaturation = @{ min = 0; max = 100; step = 1; label = "Desaturacja" }
-    sharpening = @{ min = 0; max = 150; step = 1; label = "Wyostrzenie" }
-    noiseReduction = @{ min = 0; max = 100; step = 1; label = "Odszumianie" }
-    vignette = @{ min = -100; max = 100; step = 1; label = "Winieta" }
-    grain = @{ min = 0; max = 100; step = 1; label = "Ziarno" }
+  $bounds = [ordered]@{
+    temperature = [ordered]@{ min = -100; max = 100; step = 1; label = "Temperatura" }
+    tint = [ordered]@{ min = -100; max = 100; step = 1; label = "Tinta" }
+    exposure = [ordered]@{ min = -5; max = 5; step = 0.05; label = "Ekspozycja (EV)" }
+    contrast = [ordered]@{ min = -100; max = 100; step = 1; label = "Kontrast" }
+    highlights = [ordered]@{ min = -100; max = 100; step = 1; label = "Światła" }
+    shadows = [ordered]@{ min = -100; max = 100; step = 1; label = "Cienie" }
+    whites = [ordered]@{ min = -100; max = 100; step = 1; label = "Biele" }
+    blacks = [ordered]@{ min = -100; max = 100; step = 1; label = "Czernie" }
+    texture = [ordered]@{ min = -100; max = 100; step = 1; label = "Tekstura" }
+    clarity = [ordered]@{ min = -100; max = 100; step = 1; label = "Przejrzystość" }
+    dehaze = [ordered]@{ min = -100; max = 100; step = 1; label = "Usunięcie zamglenia" }
+    vibrance = [ordered]@{ min = -100; max = 100; step = 1; label = "Jaskrawość" }
+    saturation = [ordered]@{ min = -100; max = 100; step = 1; label = "Nasycenie" }
+    desaturation = [ordered]@{ min = 0; max = 100; step = 1; label = "Desaturacja" }
+    sharpening = [ordered]@{ min = 0; max = 150; step = 1; label = "Wyostrzenie" }
+    noiseReduction = [ordered]@{ min = 0; max = 100; step = 1; label = "Odszumianie" }
+    vignette = [ordered]@{ min = -100; max = 100; step = 1; label = "Winieta" }
+    grain = [ordered]@{ min = 0; max = 100; step = 1; label = "Ziarno" }
   }
 
-  $ctx = @{
-    current_adjustments = @{
+  $ctx = [ordered]@{
+    current_adjustments = [ordered]@{
       temperature = 0; tint = 0; exposure = 0; contrast = 0; highlights = 0; shadows = 0
       whites = 0; blacks = 0; texture = 0; clarity = 0; dehaze = 0; vibrance = 0
       saturation = 0; desaturation = 0; blackAndWhite = $false; sharpening = 0
       noiseReduction = 0; vignette = 0; grain = 0
     }
-    photography_context = @{
+    photography_context = [ordered]@{
       analysis_scope = "histogram_and_metadata_only"
       image_attached = $false
-      histogram_summary = @{
+      histogram_summary = [ordered]@{
         available = $true
         avg_brightness_pct = $AvgBrightness
         shadow_clipping_pct = $ShadowClip
@@ -101,86 +101,101 @@ function New-AutonomousAppContextJson(
         tonal_balance = $TonalBalance
         color_balance_hint = $ColorHint
       }
-      composition = @{
+      composition = [ordered]@{
         width = 1600; height = 1066; orientation = "landscape"; template_id = "original"
         has_background_cutout = $false; layer_count = 1; studio_lights_count = 0; adjustment_masks_count = 0
       }
-      face_detection = @{
+      face_detection = [ordered]@{
         detected = $false; face_count = 0; primary_face_coverage_pct = $null; retouch_enabled = $false
       }
     }
     adjustment_bounds = $bounds
-    history = @{
+    history = [ordered]@{
       can_undo = $CanUndo
       can_redo = $CanRedo
       history_index = if ($CanUndo) { 1 } else { 0 }
       history_length = if ($CanUndo -or $CanRedo) { 2 } else { 1 }
     }
-    semantic_instructions = @{
+    semantic_instructions = [ordered]@{
       language = "pl"
       assistant_role = "autonomous_photography_assistant"
       v1_executable_tools = @("apply_adjustments", "undo", "redo")
-      modes = @{
+      modes = [ordered]@{
         set = "Ustawienie bezwzględne konkretnej wartości docelowej."
         delta = "Zmiana względna dodawana do bieżącej wartości parametru (preferowana dla poleceń opisowych bez liczb)."
       }
-      vignette_direction = @{
+      vignette_direction = [ordered]@{
         negative = "Wartość ujemna (-100..-1) przyciemnia narożniki i brzegi kadru (klasyczna ciemna winieta)."
         positive = "Wartość dodatnia (1..100) rozjaśnia narożniki i brzegi kadru."
       }
       prohibited_in_v1 = @("reset")
-      decision_policy = @{
+      decision_policy = [ordered]@{
         qualitative_commands = 'Polecenia opisujące efekt bez liczb ("Ociepl zdjęcie", "Lekko rozjaśnij zdjęcie", "Usuń głębokie cienie", "Zdjęcie jest za ciemne", "Kolory są zbyt intensywne", "Zrób zdjęcie trochę bardziej wyraziste", "Popraw zdjęcie", "Nadaj zdjęciu bardziej naturalne kolory", "Dodaj delikatną winietę") NIE są niejednoznaczne. NIGDY nie proś o podanie liczby — ustaw needs_clarification=false i samodzielnie dobierz bezpieczne korekcje.'
         numeric_commands = 'Gdy użytkownik podaje konkretną wartość liczbową (np. "-0,5 EV"), zastosuj ją dokładnie.'
-        history_commands = 'Dla poleceń cofnięcia lub ponowienia użyj undo lub redo z arguments={}.'
-        ambiguous_or_out_of_scope = 'Ustaw needs_clarification=true WYŁĄCZNIE wtedy, gdy polecenie jest wewnętrznie sprzeczne lub wymaga narzędzia spoza v1 (np. zamiana tła).'
+        history_commands = 'Cofnij oznacza undo (tylko can_undo=true). Ponów lub przywróć cofniętą zmianę oznacza redo (tylko can_redo=true). Nigdy nie zastępuj redo przez undo. Zwróć jedną akcję z arguments={}.'
+        ambiguous_or_out_of_scope = 'Dla poleceń sprzecznych, pustych lub spoza v1 (zamiana tła, retusz lokalny, napisy, eksport) wymagane są needs_clarification=true, proposed_actions=[] i wyjaśnienie po polsku w clarification_question. Nie symuluj zmiany tła globalną korektą kolorów.'
         vision_honesty_rule = 'Ponieważ image_attached === false, nie deklaruj wizualnego rozpoznania obiektów na zdjęciu.'
       }
-      intensity_scale = @{
+      intensity_scale = [ordered]@{
         subtle = "lekko/delikatnie -> exposure +0.25..+0.35, temperature +6..+8, shadows +15..+22, clarity/contrast +8..+12, vignette -12..-18"
         moderate = "standard -> exposure +0.4..+0.6, temperature +12..+16, shadows +25..+40, blacks +8..+15, clarity/contrast +12..+20, saturation -15..-22, vignette -20..-28"
         strong = "mocniej/wyraźnie -> silniejsza bezpieczna korekcja bez nadmiernego clippingu"
       }
-      response_format = @{
+      response_format = [ordered]@{
         contract = "text.interpret_command"
         return_only_json = $true
         allowed_action_names = @("apply_adjustments", "undo", "redo")
         executed_must_be = $false
       }
       examples = @(
-        @{
+        [ordered]@{
           command = "Ociepl zdjęcie."
-          response = @{
+          response = [ordered]@{
             intent = "Ocieplenie balansu bieli zdjęcia"
             needs_clarification = $false
             clarification_question = $null
-            proposed_actions = @(@{ name = "apply_adjustments"; arguments = @{ mode = "delta"; temperature = 14; reason = "Umiarkowane ocieplenie tonacji zdjęcia" } })
+            proposed_actions = @([ordered]@{ name = "apply_adjustments"; arguments = [ordered]@{ mode = "delta"; temperature = 14; reason = "Umiarkowane ocieplenie tonacji zdjęcia" } })
             executed = $false
           }
         },
-        @{
+        [ordered]@{
           command = "Usuń głębokie cienie."
-          response = @{
+          response = [ordered]@{
             intent = "Rozjaśnienie głębokich cieni"
             needs_clarification = $false
             clarification_question = $null
-            proposed_actions = @(@{ name = "apply_adjustments"; arguments = @{ mode = "delta"; shadows = 32; blacks = 10 } })
+            proposed_actions = @([ordered]@{ name = "apply_adjustments"; arguments = [ordered]@{ mode = "delta"; shadows = 32; blacks = 10 } })
             executed = $false
           }
         },
-        @{
+        [ordered]@{
           command = "Cofnij ostatnią zmianę."
-          response = @{
+          response = [ordered]@{
             intent = "Cofnięcie ostatniej operacji w historii"
             needs_clarification = $false
             clarification_question = $null
-            proposed_actions = @(@{ name = "undo"; arguments = @{} })
+            proposed_actions = @([ordered]@{ name = "undo"; arguments = [ordered]@{} })
             executed = $false
           }
         }
       )
     }
   }
+  $ctx.semantic_instructions.examples += @(
+    [ordered]@{
+      command = "Przywróć cofniętą edycję."
+      response = [ordered]@{
+        intent = "Ponowienie operacji"; needs_clarification = $false; clarification_question = $null
+        proposed_actions = @(@{ name = "redo"; arguments = @{} }); executed = $false
+      }
+    }
+  )
+  $ctx.semantic_instructions["rules"] = @(
+    'Najpierw sprawdź, czy polecenie ma jeden spójny cel i da się je wykonać narzędziami v1. Ta kontrola ma pierwszeństwo przed doborem suwaków.'
+    'Zmiana lub podmiana tła wymaga maski. Nie masz maski ani narzędzia tła. Nie wolno zmieniać całego obrazu zamiast tła.'
+    'Przeciwne kierunki tej samej zmiany jednocześnie są sprzeczne. Nie zgaduj, nie kompensuj ekspozycji innymi suwakami.'
+    'Dla konfliktu lub braku narzędzia jedynym poprawnym wynikiem jest pytanie bez akcji: {"intent":"Doprecyzowanie","needs_clarification":true,"clarification_question":"Którą dostępną korektę globalną wybrać?","proposed_actions":[],"executed":false}.'
+  )
   return ($ctx | ConvertTo-Json -Depth 8 -Compress)
 }
 
@@ -206,7 +221,7 @@ function Invoke-QwenInterpret([string]$Command, [string]$AppContextJson) {
     }
   } | ConvertTo-Json -Depth 8
 
-  $start = Invoke-RestMethod -Uri "$EngineUrl/api/v1/jobs" -Headers $headers -Method POST -Body $body -TimeoutSec 10 -MaximumRedirection 0
+  $start = Invoke-RestMethod -Uri "$EngineUrl/api/v1/jobs" -Headers $headers -Method POST -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 10 -MaximumRedirection 0
   $jobId = [string]$start.job_id
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $pollIdx = 0
@@ -225,9 +240,13 @@ function Invoke-QwenInterpret([string]$Command, [string]$AppContextJson) {
       if ($statusLow -notin @("completed", "succeeded")) {
         throw "Zadanie zakończone statusem $($st.status): $($st.error_message)"
       }
-      $res = Invoke-RestMethod -Uri "$EngineUrl/api/v1/jobs/$jobId/result" -Headers $headers -Method GET -TimeoutSec 10 -MaximumRedirection 0
+      $response = Invoke-WebRequest -UseBasicParsing -Uri "$EngineUrl/api/v1/jobs/$jobId/result" -Headers $headers -Method GET -TimeoutSec 10 -MaximumRedirection 0
+      $res = [Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()) | ConvertFrom-Json
       if ($res.result_available -ne $true -or $null -eq $res.result -or $res.result.success -ne $true) {
         throw "Niepoprawny JobResultResponse dla zadania $jobId."
+      }
+      if ($res.result.model_id -ne $ModelId -or $res.result.device_used -ne "cuda") {
+        throw "Niepotwierdzony model lub CUDA dla $jobId"
       }
       $out = $res.result.output
       if ($out -is [string]) { $out = $out | ConvertFrom-Json }
@@ -252,7 +271,7 @@ function Test-SemanticOutput([string]$CaseId, [string]$Cmd, $Out) {
   if ($Out.executed -ne $false) { return @{ ok = $false; note = "executed != false" } }
 
   if ($CaseId -in @("C1", "C2")) {
-    if ($Out.needs_clarification -eq $true) {
+    if ($Out.needs_clarification -eq $true -and @($Out.proposed_actions).Count -eq 0 -and $Out.clarification_question) {
       return @{ ok = $true; note = "Poprawnie poproszono o doprecyzowanie / wskazano ograniczenie v1" }
     }
     return @{ ok = $false; note = "Oczekiwano needs_clarification=true dla polecenia sprzecznego/spoza v1" }
@@ -279,34 +298,37 @@ function Test-SemanticOutput([string]$CaseId, [string]$Cmd, $Out) {
   if ($first.name -ne "apply_adjustments" -or $null -eq $first.arguments) {
     return @{ ok = $false; note = "Nieoczekiwana akcja $($first.name)" }
   }
-  $args = $first.arguments
-  $props = @($args.PSObject.Properties.Name)
+  $values = @{}
+  foreach ($prop in $first.arguments.PSObject.Properties) {
+    $values[$prop.Name] = $prop.Value
+  }
+  $props = @($values.Keys)
 
   switch ($CaseId) {
     "1" {
-      $ok = ($props -contains "temperature" -and [double]$args.temperature -ge 4 -and [double]$args.temperature -le 35)
-      return @{ ok = $ok; note = "temperature=$($args.temperature)" }
+      $ok = ($props -contains "temperature" -and [double]$values['temperature'] -ge 4 -and [double]$values['temperature'] -le 35)
+      return @{ ok = $ok; note = "temperature=$($values['temperature'])" }
     }
     "2" {
-      $expOk = ($props -contains "exposure" -and [double]$args.exposure -gt 0 -and [double]$args.exposure -le 0.75)
-      $shOk = ($props -contains "shadows" -and [double]$args.shadows -gt 0 -and [double]$args.shadows -le 35)
-      return @{ ok = ($expOk -or $shOk); note = "exposure=$($args.exposure), shadows=$($args.shadows)" }
+      $expOk = ($props -contains "exposure" -and [double]$values['exposure'] -gt 0 -and [double]$values['exposure'] -le 0.75)
+      $shOk = ($props -contains "shadows" -and [double]$values['shadows'] -gt 0 -and [double]$values['shadows'] -le 35)
+      return @{ ok = ($expOk -or $shOk); note = "exposure=$($values['exposure']), shadows=$($values['shadows'])" }
     }
     "3" {
-      $ok = ($props -contains "shadows" -and [double]$args.shadows -ge 15)
-      return @{ ok = $ok; note = "shadows=$($args.shadows), blacks=$($args.blacks)" }
+      $ok = ($props -contains "shadows" -and [double]$values['shadows'] -ge 15)
+      return @{ ok = $ok; note = "shadows=$($values['shadows']), blacks=$($values['blacks'])" }
     }
     "4" {
-      $ok = (($props -contains "exposure" -and [double]$args.exposure -gt 0) -or ($props -contains "shadows" -and [double]$args.shadows -ge 20))
-      return @{ ok = $ok; note = "exposure=$($args.exposure), shadows=$($args.shadows)" }
+      $ok = (($props -contains "exposure" -and [double]$values['exposure'] -gt 0) -or ($props -contains "shadows" -and [double]$values['shadows'] -ge 20))
+      return @{ ok = $ok; note = "exposure=$($values['exposure']), shadows=$($values['shadows'])" }
     }
     "5" {
-      $ok = (($props -contains "saturation" -and [double]$args.saturation -lt 0) -or ($props -contains "vibrance" -and [double]$args.vibrance -lt 0))
-      return @{ ok = $ok; note = "saturation=$($args.saturation), vibrance=$($args.vibrance)" }
+      $ok = (($props -contains "saturation" -and [double]$values['saturation'] -lt 0) -or ($props -contains "vibrance" -and [double]$values['vibrance'] -lt 0) -or ($values['desaturation'] -is [ValueType] -and $values['desaturation'] -isnot [bool] -and $values['desaturation'] -gt 0 -and $values['desaturation'] -le 100))
+      return @{ ok = $ok; note = "desaturation=$($values['desaturation']), saturation=$($values['saturation']), vibrance=$($values['vibrance'])" }
     }
     "6" {
-      $ok = (($props -contains "clarity" -and [double]$args.clarity -gt 0) -or ($props -contains "contrast" -and [double]$args.contrast -gt 0) -or ($props -contains "texture" -and [double]$args.texture -gt 0))
-      return @{ ok = $ok; note = "clarity=$($args.clarity), contrast=$($args.contrast), texture=$($args.texture)" }
+      $ok = (($props -contains "clarity" -and [double]$values['clarity'] -gt 0) -or ($props -contains "contrast" -and [double]$values['contrast'] -gt 0) -or ($props -contains "texture" -and [double]$values['texture'] -gt 0))
+      return @{ ok = $ok; note = "clarity=$($values['clarity']), contrast=$($values['contrast']), texture=$($values['texture'])" }
     }
     "7" {
       $sliderCount = @($props | Where-Object { $_ -notin @("mode", "reason") }).Count
@@ -317,12 +339,12 @@ function Test-SemanticOutput([string]$CaseId, [string]$Cmd, $Out) {
       return @{ ok = $hasColor; note = "parametry=$($props -join ',')" }
     }
     "9" {
-      $ok = ($props -contains "vignette" -and [double]$args.vignette -lt 0 -and [double]$args.vignette -ge -35)
-      return @{ ok = $ok; note = "vignette=$($args.vignette)" }
+      $ok = ($props -contains "vignette" -and [double]$values['vignette'] -lt 0 -and [double]$values['vignette'] -ge -35)
+      return @{ ok = $ok; note = "vignette=$($values['vignette'])" }
     }
     "10" {
-      $ok = ($props -contains "exposure" -and [math]::Abs([double]$args.exposure - (-0.5)) -lt 0.01)
-      return @{ ok = $ok; note = "exposure=$($args.exposure), mode=$($args.mode)" }
+      $ok = ($props -contains "exposure" -and [math]::Abs([double]$values['exposure'] - (-0.5)) -lt 0.01)
+      return @{ ok = $ok; note = "exposure=$($values['exposure']), mode=$($values['mode'])" }
     }
   }
   return @{ ok = $false; note = "Nieznany przypadek" }
@@ -358,13 +380,23 @@ try {
       -CanUndo $c.undo `
       -CanRedo $c.redo
 
-    $res = Invoke-QwenInterpret -Command $c.cmd -AppContextJson $ctxJson
-    $eval = Test-SemanticOutput -CaseId $c.id -Cmd $c.cmd -Out $res.output
+    try {
+      $res = Invoke-QwenInterpret -Command $c.cmd -AppContextJson $ctxJson
+    } catch {
+      Write-Host "[TRANSPORT/ENGINE FAIL] #$($c.id) $($_.Exception.Message)"
+      continue
+    }
+    try {
+      $eval = Test-SemanticOutput -CaseId $c.id -Cmd $c.cmd -Out $res.output
+    } catch {
+      Write-Host "[UAT/CONTRACT FAIL] #$($c.id) $($_.Exception.Message)"
+      continue
+    }
     if ($eval.ok) {
       $passed += 1
       Write-Host "[WINDOWS/GPU PASS] #$($c.id) '$($c.cmd)' ($($res.wall_ms) ms, $($res.device)) -> $($eval.note)" -ForegroundColor Green
     } else {
-      Write-Host "[FAIL] #$($c.id) '$($c.cmd)' ($($res.wall_ms) ms) -> $($eval.note) | raw=$($res.output | ConvertTo-Json -Depth 5 -Compress)" -ForegroundColor Red
+      Write-Host "[QWEN SEMANTIC FAIL] #$($c.id) '$($c.cmd)' ($($res.wall_ms) ms) -> $($eval.note) | raw=$($res.output | ConvertTo-Json -Depth 5 -Compress)" -ForegroundColor Red
     }
     Start-Sleep -Milliseconds $PauseBetweenCommandsMs
   }
