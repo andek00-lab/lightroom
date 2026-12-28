@@ -845,9 +845,9 @@ async function main() {
     assert.equal(evaluate("Kolory są zbyt intensywne.", adjustment), true);
     assert.equal(evaluate("Zamień tło na niebieskie.", adjustment), false);
     const examples = context.semantic_instructions.examples;
-    const history = (name: string) => examples.find(e => e.response.proposed_actions[0]?.name === name)!.response;
-    assert.equal(evaluate("Ponów.", history("redo")), true);
-    assert.equal(evaluate("Ponów.", history("undo")), false);
+    const historyExample = (name: string) => examples.find(e => e.response.proposed_actions[0]?.name === name)!.response;
+    assert.equal(evaluate("Ponów.", historyExample("redo")), true);
+    assert.equal(evaluate("Ponów.", historyExample("undo")), false);
     assert.equal(evaluate("Zamień tło na niebieskie.", {
       intent: "Brak narzędzia", needs_clarification: true, clarification_question: "Skorygować cały kadr?",
       proposed_actions: [], executed: false,
