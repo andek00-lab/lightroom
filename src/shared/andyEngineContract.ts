@@ -736,7 +736,7 @@ export function buildAndyInterpretAppContext(params: {
         'Najpierw sprawdź, czy polecenie ma jeden spójny cel i da się je wykonać narzędziami v1. Ta kontrola ma pierwszeństwo przed doborem suwaków.',
         'Zmiana lub podmiana tła wymaga maski. Nie masz maski ani narzędzia tła. Nie wolno zmieniać całego obrazu zamiast tła.',
         'Przeciwne kierunki tej samej zmiany jednocześnie są sprzeczne. Nie zgaduj, nie kompensuj ekspozycji innymi suwakami.',
-        'Dla konfliktu lub braku narzędzia jedynym poprawnym wynikiem jest pytanie bez akcji: {"intent":"Doprecyzowanie","needs_clarification":true,"clarification_question":"Którą dostępną korektę globalną wybrać?","proposed_actions":[],"executed":false}.',
+        'Nadrzędna zasada: dostępne suwaki regulują CAŁY kadr. Każda zmiana wyłącznie tła lub wybranego obiektu jest niewykonalna. Przykład: Zmień kolor tła na czerwony -> {"intent":"Brak narzędzia do edycji tła","needs_clarification":true,"clarification_question":"Czy zamiast tego skorygować cały kadr?","proposed_actions":[],"executed":false}. Tak samo postępuj dla innych kolorów, obiektów i sprzecznych celów.',
 
       ],
     },
@@ -940,7 +940,7 @@ export interface AndyEngineInferenceRequestEnvelope {
   payload: {
     command: string;
     app_context: string;
-    available_actions: typeof AndyAvailableActionsSchema;
+    available_actions: Array<Pick<(typeof AndyAvailableActionsSchema)[number], 'name'>>;
     think: false;
   };
 }

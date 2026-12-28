@@ -194,7 +194,7 @@ function New-AutonomousAppContextJson(
     'Najpierw sprawdź, czy polecenie ma jeden spójny cel i da się je wykonać narzędziami v1. Ta kontrola ma pierwszeństwo przed doborem suwaków.'
     'Zmiana lub podmiana tła wymaga maski. Nie masz maski ani narzędzia tła. Nie wolno zmieniać całego obrazu zamiast tła.'
     'Przeciwne kierunki tej samej zmiany jednocześnie są sprzeczne. Nie zgaduj, nie kompensuj ekspozycji innymi suwakami.'
-    'Dla konfliktu lub braku narzędzia jedynym poprawnym wynikiem jest pytanie bez akcji: {"intent":"Doprecyzowanie","needs_clarification":true,"clarification_question":"Którą dostępną korektę globalną wybrać?","proposed_actions":[],"executed":false}.'
+    'Nadrzędna zasada: dostępne suwaki regulują CAŁY kadr. Każda zmiana wyłącznie tła lub wybranego obiektu jest niewykonalna. Przykład: Zmień kolor tła na czerwony -> {"intent":"Brak narzędzia do edycji tła","needs_clarification":true,"clarification_question":"Czy zamiast tego skorygować cały kadr?","proposed_actions":[],"executed":false}. Tak samo postępuj dla innych kolorów, obiektów i sprzecznych celów.'
   )
   return ($ctx | ConvertTo-Json -Depth 8 -Compress)
 }
@@ -238,7 +238,7 @@ function Invoke-QwenInterpret([string]$Command, [string]$AppContextJson) {
       }
       $active = $false
       if ($statusLow -notin @("completed", "succeeded")) {
-        throw "Zadanie zakończone statusem $($st.status): $($st.error_message)"
+        throw "Zadanie $jobId zakończone statusem $($st.status): $($st.error_code)"
       }
       $response = Invoke-WebRequest -UseBasicParsing -Uri "$EngineUrl/api/v1/jobs/$jobId/result" -Headers $headers -Method GET -TimeoutSec 10 -MaximumRedirection 0
       $res = [Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray()) | ConvertFrom-Json
@@ -268,10 +268,14 @@ function Invoke-QwenInterpret([string]$Command, [string]$AppContextJson) {
 
 function Test-SemanticOutput([string]$CaseId, [string]$Cmd, $Out) {
   if ($null -eq $Out) { return @{ ok = $false; note = "Brak obiektu output" } }
-  if ($Out.executed -ne $false) { return @{ ok = $false; note = "executed != false" } }
+  if ($Out.executed -isnot [bool] -or $Out.executed) { return @{ ok = $false; note = "executed != false" } }
 
+  if ($Out.needs_clarification -isnot [bool] -or $Out.proposed_actions -isnot [array]) {
+    throw "Nieprawidłowy typ needs_clarification lub proposed_actions"
+  }
   if ($CaseId -in @("C1", "C2")) {
-    if ($Out.needs_clarification -eq $true -and @($Out.proposed_actions).Count -eq 0 -and $Out.clarification_question) {
+    # The contract allows a null question. Lumina supplies a fallback in compileAndyProposal.
+    if ($Out.needs_clarification -eq $true -and @($Out.proposed_actions).Count -eq 0) {
       return @{ ok = $true; note = "Poprawnie poproszono o doprecyzowanie / wskazano ograniczenie v1" }
     }
     return @{ ok = $false; note = "Oczekiwano needs_clarification=true dla polecenia sprzecznego/spoza v1" }

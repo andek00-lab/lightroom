@@ -980,6 +980,10 @@ async function main() {
     assert.equal("project_name" in parsedCtx, false);
     assert.equal("active_photo_name" in parsedCtx, false);
     assert.equal(payloadObj.think, false);
+    assert.deepEqual(payloadObj.available_actions, [
+      { name: "apply_adjustments" }, { name: "undo" }, { name: "redo" },
+    ]);
+    assert.ok(parsedCtx.adjustment_bounds, "Full adjustment bounds must remain in app_context");
 
     await fetch(`${luminaBaseUrl}/api/andy/jobs/${startedJob.jobId}`, { headers: uiHeaders });
     const poll2 = await (await fetch(`${luminaBaseUrl}/api/andy/jobs/${startedJob.jobId}`, { headers: uiHeaders })).json();
@@ -1310,7 +1314,7 @@ mcp_allowed = false
     ).json();
     assert.equal(defaultDiagRes.report, null, "Diagnostic report must be null when diagnostics are OFF");
 
-    // Verify app_context sent to Engine includes autonomous assistant role, photography_context, response_format and 6 autonomous examples
+    // Verify app_context sent to Engine includes autonomous assistant role, photography_context, response_format and 7 autonomous examples
     const appCtxPhoto = parsedCtx.photography_context as Record<string, unknown>;
     assert.equal(appCtxPhoto.analysis_scope, "histogram_and_metadata_only");
     assert.equal(appCtxPhoto.image_attached, false);

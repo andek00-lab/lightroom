@@ -1112,7 +1112,8 @@ export class AndyEngineClient {
       payload: {
         command,
         app_context: JSON.stringify(appContext),
-        available_actions: AndyAvailableActionsSchema,
+        // Bounds and action formats are already present in app_context.
+        available_actions: AndyAvailableActionsSchema.map(({ name }) => ({ name })),
         think: false,
       },
     };
