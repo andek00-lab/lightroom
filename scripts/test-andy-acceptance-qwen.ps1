@@ -192,7 +192,8 @@ function Invoke-QwenInterpret([string]$Command, [string]$AppContextJson) {
     client_app = "lumina"
     capability_id = "text.interpret_command"
     requested_model_id = $ModelId
-    timeout_seconds = 60
+    timeout_seconds = 180
+    queue_timeout_seconds = 210
     payload = @{
       command = $Command
       app_context = $AppContextJson
@@ -211,7 +212,7 @@ function Invoke-QwenInterpret([string]$Command, [string]$AppContextJson) {
   $pollIdx = 0
   $active = $true
   try {
-    while ($sw.Elapsed.TotalSeconds -lt 90) {
+    while ($sw.Elapsed.TotalSeconds -lt 450) {
       $waitMs = if ($pollIdx -eq 0) { 1500 } elseif ($sw.Elapsed.TotalMilliseconds -lt 15000) { 2000 } elseif ($sw.Elapsed.TotalMilliseconds -lt 30000) { 3500 } else { 5000 }
       Start-Sleep -Milliseconds $waitMs
       $pollIdx += 1

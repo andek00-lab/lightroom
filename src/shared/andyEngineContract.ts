@@ -18,6 +18,9 @@ export const ANDY_DEFAULT_ENGINE_URL = 'http://127.0.0.1:8765';
 export const ANDY_CLIENT_APP = 'lumina' as const;
 export const ANDY_CONTRACT_VERSION = '1.0.0' as const;
 export const ANDY_CAPABILITY_ID = 'text.interpret_command' as const;
+export const ANDY_EXECUTION_SECONDS = 180;
+export const ANDY_QUEUE_SECONDS = 210;
+export const ANDY_CLIENT_MS = 450_000;
 export const ANDY_DEFAULT_MODEL_ID = 'qwen3.5-9b-heretic' as const;
 
 export const ANDY_ALLOWED_ACTIONS = [
@@ -112,6 +115,23 @@ export const AndyInterpretOutputSchema = z
 
 export const AndyEngineInterpretOutputWithMetricsSchema = AndyInterpretOutputSchema
   .extend({
+    // Normalize only at the Engine boundary. Never merge competing argument sets.
+    proposed_actions: z.array(z.preprocess((value) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+          !('parameters' in value) || 'arguments' in value) return value;
+      const { parameters, ...action } = value;
+      return { ...action, arguments: parameters };
+    }, AndyProposedActionSchema)).max(12),
+    device_telemetry: z.object({
+      source: z.enum(['ollama_ps', 'unavailable']),
+      device_verified: z.boolean(),
+      device_used: z.enum(['cpu', 'cuda']).nullable(),
+      cpu_offload_detected: z.boolean().nullable(),
+      size_bytes: z.number().int().nonnegative().nullable(),
+      size_vram_bytes: z.number().int().nonnegative().nullable(),
+      gpu_fraction: z.number().min(0).max(1).nullable(),
+      vram_mib: z.number().finite().nonnegative().nullable(),
+    }).strict().optional(),
     metrics: AndyEngineOutputMetricsSchema.optional(),
   })
   .strict();
@@ -149,7 +169,7 @@ export function separateAndyOutputAndMetrics(rawOutput: unknown):
     };
   }
 
-  const { metrics, ...proposalOnly } = parsed.data;
+  const { metrics, device_telemetry: _telemetry, ...proposalOnly } = parsed.data;
   // Double-check separated operation proposal against strict AndyInterpretOutputSchema
   const cleanProposal = AndyInterpretOutputSchema.parse(proposalOnly);
   return {

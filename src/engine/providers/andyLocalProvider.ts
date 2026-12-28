@@ -2,7 +2,7 @@ import {
   AIProviderCapabilities,
   AIProvidersStatusResponse,
 } from '../../shared/aiProviderContract';
-import { ANDY_DEFAULT_MODEL_ID } from '../../shared/andyEngineContract';
+import { ANDY_EXECUTION_SECONDS, ANDY_CLIENT_MS, ANDY_DEFAULT_MODEL_ID } from '../../shared/andyEngineContract';
 import {
   AndyAssistantClient,
   AndyAssistantRequestError,
@@ -32,7 +32,7 @@ export class AndyLocalProvider implements AIProvider {
       {
         command: input.command,
         appContext: input.appContext,
-        timeoutSeconds: input.timeoutSeconds ?? 90,
+        timeoutSeconds: input.timeoutSeconds ?? ANDY_EXECUTION_SECONDS,
       },
       input.signal
     );
@@ -44,7 +44,7 @@ export class AndyLocalProvider implements AIProvider {
     });
 
     const startedAtMs = Date.now();
-    const deadline = startedAtMs + 120_000;
+    const deadline = startedAtMs + ANDY_CLIENT_MS;
     let pollIndex = 0;
     let consecutive429s = 0;
     let pendingRateLimitWaitMs: number | null = null;
@@ -94,9 +94,9 @@ export class AndyLocalProvider implements AIProvider {
           consecutive429s += 1;
           const backoffMs =
             typeof err.retryAfterSeconds === 'number' && err.retryAfterSeconds > 0
-              ? Math.min(60_000, Math.max(1500, err.retryAfterSeconds * 1000))
+              ? Math.max(1500, err.retryAfterSeconds * 1000)
               : Math.min(30_000, 5000 * Math.pow(2, consecutive429s - 1));
-          if (consecutive429s <= 4 && Date.now() + backoffMs < deadline) {
+          if (Date.now() + backoffMs < deadline) {
             pendingRateLimitWaitMs = backoffMs;
             input.onRateLimitNotice?.(err.message, Math.ceil(backoffMs / 1000));
             continue;

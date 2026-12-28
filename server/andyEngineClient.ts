@@ -3,6 +3,8 @@ import fs from "fs";
 import path from "path";
 import { hardenDiscoveryFilePermissions } from "./mcpBridgeHub";
 import {
+  ANDY_EXECUTION_SECONDS,
+  ANDY_QUEUE_SECONDS,
   ANDY_CAPABILITY_ID,
   ANDY_CLIENT_APP,
   ANDY_CONTRACT_VERSION,
@@ -197,6 +199,7 @@ function sanitizeValueForDiagnostics(val: unknown, activeToken: string | null, d
 }
 
 interface OwnedJobRecord {
+  submissionKey: string;
   requestId: string;
   modelId: string;
   payload: AndyEngineInferenceRequestEnvelope["payload"];
@@ -277,6 +280,7 @@ export class AndyEngineClient {
   private readonly authFilePath: string | null;
   private readonly fetchImpl: typeof fetch;
   private readonly statusCacheTtlMs: number;
+  private readonly submitting = new Map<string, Promise<AndyServerJobStartResponse>>();
   private readonly ownedJobs = new Map<string, OwnedJobRecord>();
   private readonly inflightJobPolls = new Map<string, Promise<AndyServerJobPollResponse>>();
   private readonly inflightJobCancels = new Map<
@@ -1090,7 +1094,7 @@ export class AndyEngineClient {
   buildInterpretEnvelope(
     command: string,
     appContext: AndyInterpretAppContext,
-    timeoutSeconds = 90,
+    timeoutSeconds = ANDY_EXECUTION_SECONDS,
     requestId = `andy-${crypto.randomUUID()}`
   ): AndyEngineInferenceRequestEnvelope {
     return {
@@ -1338,12 +1342,31 @@ export class AndyEngineClient {
     timeoutSeconds?: number;
   }): Promise<AndyServerJobStartResponse> {
     this.assertConfiguredToken();
-    const envelope = this.buildInterpretEnvelope(
-      params.command,
-      params.appContext,
-      params.timeoutSeconds ?? 90
-    );
+    const envelope = {
+      ...this.buildInterpretEnvelope(params.command, params.appContext,
+        params.timeoutSeconds ?? ANDY_EXECUTION_SECONDS),
+      queue_timeout_seconds: ANDY_QUEUE_SECONDS,
+    };
+    // Only coalesce identical active operations in this configuration.
+    const { request_id: _requestId, ...operation } = envelope;
+    const key = crypto.createHash("sha256").update(JSON.stringify([this.configEpoch, operation])).digest("hex");
+    const pending = this.submitting.get(key);
+    if (pending) return pending;
+    for (const [jobId, job] of this.ownedJobs) {
+      if (job.submissionKey === key &&
+          (job.status === "queued" || job.status === "running" || job.status === "cancel-pending")) {
+        return { ok: true, jobId, requestId: job.requestId, status: job.status, queuePosition: null };
+      }
+    }
+    const submission = this.createInterpretJob(envelope, key).finally(() => this.submitting.delete(key));
+    this.submitting.set(key, submission);
+    return submission;
+  }
 
+  private async createInterpretJob(
+    envelope: AndyEngineInferenceRequestEnvelope & { queue_timeout_seconds: number },
+    submissionKey: string
+  ): Promise<AndyServerJobStartResponse> {
     // NEVER auto-retry POST /jobs if outcome/creation is uncertain
     const res = await this.requestJson("/api/v1/jobs", {
       method: "POST",
@@ -1390,6 +1413,7 @@ export class AndyEngineClient {
       typeof res.data.queue_position === "number" ? res.data.queue_position : null;
 
     this.ownedJobs.set(jobId, {
+      submissionKey,
       requestId: envelope.request_id,
       modelId: envelope.requested_model_id,
       payload: envelope.payload,
@@ -1398,8 +1422,12 @@ export class AndyEngineClient {
       cancelConfirmed: false,
     });
     if (this.ownedJobs.size > 200) {
-      const oldest = this.ownedJobs.keys().next().value;
-      if (oldest) this.ownedJobs.delete(oldest);
+      for (const [id, record] of this.ownedJobs) {
+        if (!["queued", "running", "cancel-pending"].includes(record.status)) {
+          this.ownedJobs.delete(id);
+          break;
+        }
+      }
     }
 
     return {
@@ -1436,10 +1464,7 @@ export class AndyEngineClient {
     return pollPromise;
   }
 
-  private async executePollInterpretJob(
-    jobId: string,
-    owned: OwnedJobRecord
-  ): Promise<AndyServerJobPollResponse> {
+  private async readJobDescriptor(jobId: string, owned: OwnedJobRecord) {
     const statusRes = await this.requestJson(`/api/v1/jobs/${encodeURIComponent(jobId)}`, {
       method: "GET",
       timeoutMs: 8000,
@@ -1479,11 +1504,19 @@ export class AndyEngineClient {
       );
     }
 
-    const rawState = desc.status.toLowerCase();
+    return desc;
+  }
+
+  private async executePollInterpretJob(
+    jobId: string,
+    owned: OwnedJobRecord
+  ): Promise<AndyServerJobPollResponse> {
+    const desc = await this.readJobDescriptor(jobId, owned);
+    const rawState = owned.cancelConfirmed ? "cancelled" : desc.status.toLowerCase();
     const queuePosition = typeof desc.queue_position === "number" ? desc.queue_position : null;
 
     if (rawState === "queued" || rawState === "pending") {
-      owned.status = "queued";
+      if (!owned.cancelConfirmed && owned.status !== "cancel-pending") owned.status = "queued";
       return {
         ok: true,
         jobId,
@@ -1494,7 +1527,7 @@ export class AndyEngineClient {
     }
 
     if (rawState === "running" || rawState === "processing" || rawState === "in_progress") {
-      owned.status = "running";
+      if (!owned.cancelConfirmed && owned.status !== "cancel-pending") owned.status = "running";
       return {
         ok: true,
         jobId,
@@ -1504,7 +1537,7 @@ export class AndyEngineClient {
       };
     }
 
-    if (rawState === "cancelled" || rawState === "canceled") {
+    if (rawState === "cancelled") {
       owned.status = "cancelled";
       owned.cancelConfirmed = true;
       return {
@@ -1544,8 +1577,8 @@ export class AndyEngineClient {
       owned.status = "failed";
       const msg =
         desc.error_message ||
-        (typeof statusRes.data.error === "string"
-          ? statusRes.data.error
+        (typeof desc.error === "string"
+          ? desc.error
           : "Zadanie w Andy AI Engine zakończyło się błędem.");
       return {
         ok: true,
@@ -1565,14 +1598,14 @@ export class AndyEngineClient {
       );
     }
 
-    // Engine already finished executing this job; mark terminal state before /result checks
-    owned.status = "completed";
 
     // 2. Fetch GET /api/v1/jobs/{job_id}/result -> JobResultResponse
     const resultRes = await this.requestJson(`/api/v1/jobs/${encodeURIComponent(jobId)}/result`, {
       method: "GET",
       timeoutMs: 10000,
     });
+    // A throttled result remains retrievable with the same job ID.
+    if (resultRes.status !== 429) owned.status = "completed";
     if (!resultRes.ok || !resultRes.data) {
       throw this.mapHttpFailure(
         resultRes.status,
@@ -1722,6 +1755,7 @@ export class AndyEngineClient {
       );
     }
 
+    if (owned.cancelConfirmed) return { ok: true, jobId, status: "cancelled", confirmed: true };
     const existing = this.inflightJobCancels.get(jobId);
     if (existing) {
       return existing;
@@ -1769,16 +1803,30 @@ export class AndyEngineClient {
       );
     }
 
-    const confirmedStatus = String(cancelRes.data?.status ?? "cancelled").toLowerCase();
-    owned.status = confirmedStatus === "completed" ? "completed" : "cancelled";
-    owned.cancelConfirmed = true;
-
-    return {
-      ok: true,
-      jobId,
-      status: confirmedStatus,
-      confirmed: true,
-    };
+    const response = cancelRes.data;
+    let status = String(response?.status ?? "").toLowerCase();
+    if (response?.job_id === jobId &&
+        (!response.request_id || response.request_id === owned.requestId) &&
+        status === "cancelled") {
+      owned.status = "cancelled";
+      owned.cancelConfirmed = true;
+    } else {
+      // A successful POST may only acknowledge the request. Verify the descriptor.
+      owned.status = "cancel-pending";
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, 400 * attempt));
+        const desc = await this.readJobDescriptor(jobId, owned);
+        status = desc.status.toLowerCase();
+        if (status === "succeeded") status = "completed";
+        if (status === "cancelled" || status === "completed" || status === "failed" ||
+            status === "expired" || status === "timed_out") {
+          owned.status = status;
+          owned.cancelConfirmed = status === "cancelled";
+          break;
+        }
+      }
+    }
+    return { ok: true, jobId, status, confirmed: status === "cancelled" };
   }
 
   async runSyncInterpretTest(params: {
@@ -1796,13 +1844,13 @@ export class AndyEngineClient {
     const envelope = this.buildInterpretEnvelope(
       params.command,
       params.appContext,
-      params.timeoutSeconds ?? 60
+      params.timeoutSeconds ?? ANDY_EXECUTION_SECONDS
     );
 
     const res = await this.requestJson("/api/v1/inference", {
       method: "POST",
       body: envelope,
-      timeoutMs: (params.timeoutSeconds ?? 60) * 1000 + 2000,
+      timeoutMs: (params.timeoutSeconds ?? ANDY_EXECUTION_SECONDS) * 1000 + 2000,
     });
 
     if (!res.ok || !res.data) {

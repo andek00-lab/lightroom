@@ -1,7 +1,7 @@
 import type { Express, NextFunction, Request, Response } from "express";
 import { z } from "zod";
 import { ADJUSTMENT_BOUNDS, NumericAdjustmentKey } from "../src/shared/mcpContract";
-import { AndyInterpretAppContext } from "../src/shared/andyEngineContract";
+import { ANDY_EXECUTION_SECONDS, AndyInterpretAppContext } from "../src/shared/andyEngineContract";
 import { AndyEngineClient, AndyEngineClientError } from "./andyEngineClient";
 
 const NUMERIC_KEYS = Object.keys(ADJUSTMENT_BOUNDS) as NumericAdjustmentKey[];
@@ -173,7 +173,7 @@ const InterpretRequestSchema = z
   .object({
     command: z.string().trim().min(1, "Wpisz polecenie fotograficzne.").max(800),
     appContext: AppContextInputSchema,
-    timeoutSeconds: z.number().int().min(5).max(180).optional(),
+    timeoutSeconds: z.number().int().min(5).max(ANDY_EXECUTION_SECONDS).optional(),
   })
   .strict();
 

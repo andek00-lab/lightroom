@@ -38,7 +38,8 @@ Pole `payload.app_context` jest obowiązkowo przekazywane jako **zserializowany 
   "client_app": "lumina",
   "capability_id": "text.interpret_command",
   "requested_model_id": "qwen3.5-9b-heretic",
-  "timeout_seconds": 45,
+  "timeout_seconds": 180,
+  "queue_timeout_seconds": 210,
   "payload": {
     "command": "Ociepl zdjęcie",
     "app_context": "{\"current_adjustments\":{\"exposure\":0,\"shadows\":0,\"vignette\":0,\"blackAndWhite\":false},\"photography_context\":{\"analysis_scope\":\"histogram_and_metadata_only\",\"image_attached\":false,\"histogram_summary\":{\"available\":true,\"avg_brightness_pct\":33.2,\"shadow_clipping_pct\":4.1,\"highlight_clipping_pct\":0.0,\"dark_pixels_pct\":61.5,\"midtone_pixels_pct\":31.0,\"bright_pixels_pct\":7.5,\"tonal_balance\":\"underexposed\",\"color_balance_hint\":\"cool_cast\"},\"composition\":{\"width\":1600,\"height\":1066,\"orientation\":\"landscape\",\"template_id\":\"original\",\"has_background_cutout\":false,\"layer_count\":1,\"studio_lights_count\":0,\"adjustment_masks_count\":0},\"face_detection\":{\"detected\":false,\"face_count\":0,\"primary_face_coverage_pct\":null,\"retouch_enabled\":false}},\"adjustment_bounds\":{\"exposure\":{\"min\":-5,\"max\":5,\"step\":0.05,\"label\":\"Ekspozycja (EV)\"}},\"history\":{\"can_undo\":false,\"can_redo\":false,\"history_index\":0,\"history_length\":1},\"semantic_instructions\":{\"language\":\"pl\",\"assistant_role\":\"autonomous_photography_assistant\",\"v1_executable_tools\":[\"apply_adjustments\",\"undo\",\"redo\"]}}",
@@ -110,9 +111,9 @@ Wszystkie trasy wymagają `mcpHub.uiAuthMiddlewares` (`127.0.0.1`, Same-Origin, 
 - `GET /api/andy/status` (oraz `?force=1`) — zwraca `AndyStatusResponse` z 20-sekundowym buforem cache i deduplikacją single-flight (nigdy nie zwraca tokenu Bearer). Podczas aktywnego zadania (`queued`/`running`/`cancel-pending`) pomija odpytywanie `/info`, `/capabilities` i `/routing/resolve`. W odpowiedzi uwzględnia m.in. `diagnosticsEnabled`, `rateLimited`, `rateLimitKind`, `retryAfterSeconds`, `rateLimitedUntil`, `statusStale`, `lastConfirmedAt` oraz `activeJob`.
 - `POST /api/andy/config` — aktualizuje `engineUrl`, `modelId`, `token`, `clearToken` lub `diagnosticsEnabled`; szyfruje token przez `safeStorage`, gdy jest dostępne. Zmiana wyłącznie `diagnosticsEnabled` działa w pamięci RAM i zwraca lokalną migawkę statusu **bez żadnego zapytania do Engine**. Zmiana `engineUrl`, `modelId` lub tokenu unieważnia cache statusu.
 - `GET /api/andy/diagnostic` — zwraca ostatni raport diagnostyczny z pamięci RAM (`{ ok: true, report }`) wyłącznie wtedy, gdy `diagnosticsEnabled === true`. Raport obejmuje `request_id`, `job_id`, `capability_id`, `model_id`, `device_used`, `duration_ms`, `payload.command`, `payload.app_context`, `payload.available_actions`, surowe `output` przed walidacją Zod, `metrics` oraz wszystkie `zodErrors`. Tokeny Bearer, nagłówki autoryzacji, dane osobowe, nazwy plików/ścieżki oraz dane obrazów (`data:image/...`) są wycinane przed zwróceniem raportu.
-- `POST /api/andy/jobs` — wysyła zadanie do `/api/v1/jobs` (`timeout_seconds: 90`) i rejestruje `jobId` w `ownedJobs`. Nigdy nie wykonuje automatycznego ponowienia (`auto-retry`) przy HTTP 429 ani po niepewnej odpowiedzi, aby nie wywołać podwójnej inferencji ani podwójnej mutacji.
-- `GET /api/andy/jobs/:jobId` — sprawdza `ownedJobs`, stosuje deduplikację równoległych zapytań o to samo `jobId`, odpytuje Engine i przy `completed` pobiera i waliduje `/result`.
-- `POST /api/andy/jobs/:jobId/cancel` — sprawdza `ownedJobs` (403 `JOB_NOT_OWNED` dla cudzych zadań) i wywołuje `/api/v1/jobs/{id}/cancel` (single-flight). Przy HTTP 429 lub błędzie sieci zachowuje `jobId` jako `cancel-pending` (`confirmed: false`), bez fałszywego ogłoszenia anulowania.
+- `POST /api/andy/jobs` — wysyła zadanie do `/api/v1/jobs` (`timeout_seconds: 180`, `queue_timeout_seconds: 210`) i rejestruje `jobId` w `ownedJobs`. Identyczne zgłoszenia w trakcie wysyłania i aktywne zadania współdzielą jeden identyfikator w procesie Luminy. Po zakończeniu można ponownie wykonać polecenie. Nigdy nie wykonuje automatycznego ponowienia (`auto-retry`) przy HTTP 429 ani po niepewnej odpowiedzi, aby nie wywołać podwójnej inferencji ani podwójnej mutacji.
+- `GET /api/andy/jobs/:jobId` — sprawdza `ownedJobs`, stosuje deduplikację równoległych zapytań o to samo `jobId`, odpytuje Engine i przy `completed` pobiera i waliduje `/result`. HTTP 429 przy pobieraniu wyniku zachowuje aktywny identyfikator. Klient oddziela zweryfikowane `device_telemetry` i `metrics` od operacji. Pole `parameters` zastępuje `arguments` wyłącznie przy braku tego drugiego pola. Obowiązuje ten sam ścisły schemat operacji.
+- `POST /api/andy/jobs/:jobId/cancel` — sprawdza `ownedJobs` (403 `JOB_NOT_OWNED` dla cudzych zadań) i wywołuje `/api/v1/jobs/{id}/cancel` (single-flight). Potwierdzenie wymaga statusu CANCELLED. Po odpowiedzi RUNNING klient sprawdza stan w Engine. Przy HTTP 429 lub błędzie sieci zachowuje `jobId` jako `cancel-pending` (`confirmed: false`), bez fałszywego ogłoszenia anulowania.
 - `POST /api/andy/test-sync` — wywołuje diagnostycznie `/api/v1/inference` bez modyfikacji stanu edytora.
 
 ---
@@ -122,7 +123,7 @@ Wszystkie trasy wymagają `mcpHub.uiAuthMiddlewares` (`127.0.0.1`, Same-Origin, 
 - **Adaptacyjny harmonogram odpytywania (`src/App.tsx`)**:
   - Pierwsze zapytanie o status zadania: **1500 ms** po utworzeniu zadania.
   - Kolejne zapytania (do 15 s): **2000 ms**.
-  - Zadania dłuższe (15–30 s): **3500 ms**; powyżej 30 s: **5000 ms** (deadline po stronie UI: 120 s, `timeout_seconds: 90`).
+  - Zadania dłuższe (15–30 s): **3500 ms**; powyżej 30 s: **5000 ms** (deadline po stronie UI: 450 s, `timeout_seconds: 180`, `queue_timeout_seconds: 210`).
   - Brak równoległych odpytań o to samo `job_id`; aktywne `AbortController` natychmiast przerywa odczekiwanie po kliknięciu **Anuluj**.
   - Szacowany koszt zapytań do Engine: ~8 (10 s), ~15 (30 s), ~18 (45 s) — poniżej limitu `60 / 60s` nawet dla 3 kolejnych poleceń.
 - **Rozróżnianie HTTP 429 (`RATE_LIMITED`, `RATE_LIMIT_MAX_ACTIVE_JOBS`, `RATE_LIMIT_QUEUE_OVERLOADED`)**:

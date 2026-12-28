@@ -16,7 +16,7 @@ import {
 import { AndyEngineClient, AndyEngineClientError } from './andyEngineClient';
 import { GeminiPlannerClient, GeminiPlannerError } from './geminiPlannerClient';
 import { SiwcAuthClient, SiwcClientError } from './siwcAuthClient';
-import { AndyInterpretAppContext } from '../src/shared/andyEngineContract';
+import { ANDY_EXECUTION_SECONDS, AndyInterpretAppContext } from '../src/shared/andyEngineContract';
 
 export interface AIProviderRoutesOptions {
   uiAuthMiddlewares: Array<(req: Request, res: Response, next: NextFunction) => unknown>;
@@ -333,7 +333,7 @@ export function attachAIProviderRoutes(
         const syncRes = await andyClient.runSyncInterpretTest({
           command: d.command,
           appContext: d.appContext as unknown as AndyInterpretAppContext,
-          timeoutSeconds: d.timeoutSeconds ?? 90,
+          timeoutSeconds: d.timeoutSeconds ?? ANDY_EXECUTION_SECONDS,
         });
         const response: AIProviderPlanResponse = {
           ok: true,

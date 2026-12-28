@@ -199,7 +199,7 @@ export class CreativePlanService {
       includeImagePreview: decision.imagePreviewAllowed,
       cloudImageConsentGranted: decision.imagePreviewAllowed,
       previewDataUrl: decision.imagePreviewAllowed ? params.previewDataUrl : undefined,
-      timeoutSeconds: 90,
+      timeoutSeconds: isCloudOpenPlanner ? 90 : undefined,
       signal: params.signal,
       onJobUpdate: params.onJobUpdate,
       onRateLimitNotice: params.onRateLimitNotice,

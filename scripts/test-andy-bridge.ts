@@ -223,6 +223,8 @@ async function main() {
 
   let routingVariant: MockRoutingVariant = "normal_unloaded";
   let execVariant: MockExecVariant = "normal";
+  let throttleResult = false;
+  let deferCancel = false;
   let rateLimitVariant: MockRateLimitVariant = "none";
   let nextMockOutput: unknown = null;
   let jobCounter = 0;
@@ -581,6 +583,7 @@ async function main() {
       if (job.client_app !== ANDY_CLIENT_APP) {
         return json(403, { detail: "Cannot cancel foreign job" });
       }
+      if (deferCancel) return json(200, { job_id: jid, request_id: job.request_id, status: "RUNNING" });
       job.status = "cancelled";
       job.finished_at = new Date().toISOString();
       return json(200, {
@@ -593,6 +596,10 @@ async function main() {
 
     const resultMatch = url.match(/^\/api\/v1\/jobs\/([^/]+)\/result$/);
     if (resultMatch && req.method === "GET") {
+      if (throttleResult) {
+        throttleResult = false;
+        return json(429, { detail: "Rate limit during result retrieval" }, { "Retry-After": "1" });
+      }
       const jid = decodeURIComponent(resultMatch[1]);
       const job = jobs.get(jid);
       if (!job) return json(404, { detail: "Result not found" });
@@ -1354,10 +1361,14 @@ mcp_allowed = false
       proposed_actions: [
         {
           name: "apply_adjustments",
-          arguments: { mode: "set", exposure: 0.5 },
+          parameters: { mode: "set", exposure: 0.5 },
         },
       ],
       executed: false,
+      device_telemetry: {
+        source: "ollama_ps", device_verified: true, device_used: "cpu",
+        size_bytes: 4096, size_vram_bytes: 0, gpu_fraction: 0, vram_mib: 0, cpu_offload_detected: true,
+      },
       metrics: {
         prompt_eval_count: 512,
         eval_count: 64,
@@ -1374,10 +1385,20 @@ mcp_allowed = false
       })
     ).json();
     await fetch(`${luminaBaseUrl}/api/andy/jobs/${validMetricsJob.jobId}`, { headers: uiHeaders });
+    throttleResult = true;
+    const throttled = await fetch(`${luminaBaseUrl}/api/andy/jobs/${validMetricsJob.jobId}`, { headers: uiHeaders });
+    assert.equal(throttled.status, 429);
+    const retained = await (await fetch(`${luminaBaseUrl}/api/andy/status`, { headers: uiHeaders })).json();
+    assert.equal(retained.activeJob?.jobId, validMetricsJob.jobId);
+    await new Promise((resolve) => setTimeout(resolve, Number(throttled.headers.get("retry-after")) * 1000 + 50));
     const validMetricsPoll = await (
       await fetch(`${luminaBaseUrl}/api/andy/jobs/${validMetricsJob.jobId}`, { headers: uiHeaders })
     ).json();
     assert.equal(validMetricsPoll.status, "completed");
+    assert.equal("device_telemetry" in validMetricsPoll.output, false);
+    assert.deepEqual(validMetricsPoll.output.proposed_actions[0], {
+      name: "apply_adjustments", arguments: { mode: "set", exposure: 0.5 },
+    });
     assert.equal("metrics" in validMetricsPoll.output, false, "metrics must be separated from output");
     assert.equal(validMetricsPoll.metrics?.eval_count, 64);
     assert.equal(validMetricsPoll.diagnosticReport?.validationPassed, true);
@@ -1395,6 +1416,17 @@ mcp_allowed = false
     assert.equal(validSyncMetrics.ok, true);
     assert.equal("metrics" in validSyncMetrics.output, false);
     assert.equal(validSyncMetrics.metrics?.prompt_eval_count, 512);
+
+    for (const action of [
+      { name: "undo", parameters: {}, arguments: {} },
+      { name: "apply_adjustments", parameters: { exposure: 1, hidden: true } },
+      { name: "redo", parameters: { exposure: 1 } },
+      { name: "delete", parameters: {} },
+    ]) {
+      await runInvalidOutputExpect502("Strict alias", "Test", {
+        ...validMetricsPoll.output, proposed_actions: [action],
+      });
+    }
 
     // FIX-03 Test 2: Unknown tool name -> FAIL
     const errUnknownTool = await runInvalidOutputExpect502("UnknownToolName", "Test", {
@@ -1580,13 +1612,18 @@ mcp_allowed = false
     assert.equal(modelSwitchRes.connectionState, "ready");
 
     execVariant = "hold_queued";
-    const activeQueuedJob = await (
-      await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
-        method: "POST",
-        headers: uiHeaders,
-        body: JSON.stringify({ command: "Kontrast", appContext: makeContext() }),
-      })
-    ).json();
+    const beforeSubmit = jobCounter;
+    const submitContrast = async () => (await fetch(`${luminaBaseUrl}/api/andy/jobs`, {
+      method: "POST", headers: uiHeaders,
+      body: JSON.stringify({ command: "Kontrast", appContext: makeContext() }),
+    })).json();
+    const [activeQueuedJob, duplicate] = await Promise.all([submitContrast(), submitContrast()]);
+    assert.equal(activeQueuedJob.jobId, duplicate.jobId);
+    assert.equal((await submitContrast()).jobId, activeQueuedJob.jobId);
+    assert.equal(jobCounter, beforeSubmit + 1);
+    const sent = jobs.get(activeQueuedJob.jobId)!.envelope;
+    assert.equal(sent.timeout_seconds, 180);
+    assert.equal(sent.queue_timeout_seconds, 210);
     const infoBeforeActiveStatus = seenRequests.filter((r) => r.url === "/api/v1/info").length;
     const capsBeforeActiveStatus = seenRequests.filter((r) => r.url === "/api/v1/capabilities").length;
     const routeBeforeActiveStatus = seenRequests.filter((r) => r.url === "/api/v1/routing/resolve").length;
@@ -1635,6 +1672,13 @@ mcp_allowed = false
     );
     assert.equal(statusCancelPending.activeJob?.cancelPending, true);
 
+    deferCancel = true;
+    const pending = await (await fetch(`${luminaBaseUrl}/api/andy/jobs/${activeQueuedJob.jobId}/cancel`, {
+      method: "POST", headers: uiHeaders, body: "{}",
+    })).json();
+    assert.equal(pending.confirmed, false);
+    assert.equal((await submitContrast()).jobId, activeQueuedJob.jobId);
+    deferCancel = false;
     const retryCancelRes = await fetch(`${luminaBaseUrl}/api/andy/jobs/${activeQueuedJob.jobId}/cancel`, {
       method: "POST",
       headers: uiHeaders,

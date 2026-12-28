@@ -127,6 +127,8 @@ import {
   McpBridgeRuntimeStatus,
 } from './engine/mcpBridgeClient';
 import {
+  ANDY_CLIENT_MS,
+  ANDY_EXECUTION_SECONDS,
   AndyCompiledProposal,
   AndyDiagnosticReport,
   AndyStatusResponse,
@@ -636,25 +638,20 @@ export default function App() {
 
   // Push current state to Undo stack & auto-save into Ostatnie
   const commitHistory = useCallback(() => {
-    const snap: EditorSnapshot = cloneSnapshot({
-      templateId: activeTemplateId,
-      canvasWidth,
-      canvasHeight,
-      lightroom,
-      retouch,
-      background,
-      layers,
-      layerGroups,
-      guides,
-    });
+    // Delayed slider/preset callbacks must read the latest editor state.
+    const { activeTemplateId: templateId, canvasWidth, canvasHeight, lightroom,
+      retouch, background, layers, layerGroups, guides } = runtimeSnapshotRef.current;
+    const snap = cloneSnapshot({ templateId, canvasWidth, canvasHeight, lightroom,
+      retouch, background, layers, layerGroups, guides });
     const nextStack = historyRef.current.slice(0, historyIdxRef.current + 1);
     nextStack.push(snap);
     while (nextStack.length > MAX_EDITOR_HISTORY_STEPS) nextStack.shift();
     historyRef.current = nextStack;
     historyIdxRef.current = nextStack.length - 1;
+    runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
     setHistoryTick((t) => t + 1);
     scheduleAutoSave();
-  }, [activeTemplateId, canvasWidth, canvasHeight, lightroom, retouch, background, layers, layerGroups, guides, scheduleAutoSave]);
+  }, [scheduleAutoSave]);
 
   const applySnapshotDirect = useCallback((s: EditorSnapshot) => {
     setActiveTemplateId(s.templateId);
@@ -3475,76 +3472,12 @@ export default function App() {
         cur.lightroom = nextLightroom;
         setLightroom(nextLightroom);
 
-        const snap: EditorSnapshot = cloneSnapshot({
-          templateId: cur.activeTemplateId,
-          canvasWidth: cur.canvasWidth,
-          canvasHeight: cur.canvasHeight,
-          lightroom: nextLightroom,
-          retouch: cur.retouch,
-          background: cur.background,
-          layers: cur.layers,
-          layerGroups: cur.layerGroups,
-          guides: cur.guides,
-        });
-        const nextStack = historyRef.current.slice(0, historyIdxRef.current + 1);
-        nextStack.push(snap);
-        while (nextStack.length > MAX_EDITOR_HISTORY_STEPS) nextStack.shift();
-        historyRef.current = nextStack;
-        historyIdxRef.current = nextStack.length - 1;
         stateRevisionRef.current += 1;
-        cur.historyIndex = historyIdxRef.current;
         cur.stateRevision = stateRevisionRef.current;
-        setHistoryTick((t) => t + 1);
-        scheduleAutoSave();
+        commitHistory();
       },
-      performUndo: () => {
-        if (historyIdxRef.current <= 0) return false;
-        disarmCreativeOnManualHistoryRef.current('manual_undo');
-        historyIdxRef.current -= 1;
-        const target = cloneSnapshot(historyRef.current[historyIdxRef.current]);
-        target.layerGroups = target.layerGroups ?? [];
-        target.guides = target.guides ?? [];
-        runtimeSnapshotRef.current.lightroom = target.lightroom;
-        runtimeSnapshotRef.current.retouch = target.retouch;
-        runtimeSnapshotRef.current.background = target.background;
-        runtimeSnapshotRef.current.layers = target.layers;
-        runtimeSnapshotRef.current.layerGroups = target.layerGroups;
-        runtimeSnapshotRef.current.guides = target.guides;
-        runtimeSnapshotRef.current.canvasWidth = target.canvasWidth;
-        runtimeSnapshotRef.current.canvasHeight = target.canvasHeight;
-        runtimeSnapshotRef.current.activeTemplateId = target.templateId;
-        stateRevisionRef.current += 1;
-        runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
-        runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
-        applySnapshotDirect(target);
-        setHistoryTick((t) => t + 1);
-        scheduleAutoSave();
-        return true;
-      },
-      performRedo: () => {
-        if (historyIdxRef.current >= historyRef.current.length - 1) return false;
-        disarmCreativeOnManualHistoryRef.current('manual_redo');
-        historyIdxRef.current += 1;
-        const target = cloneSnapshot(historyRef.current[historyIdxRef.current]);
-        target.layerGroups = target.layerGroups ?? [];
-        target.guides = target.guides ?? [];
-        runtimeSnapshotRef.current.lightroom = target.lightroom;
-        runtimeSnapshotRef.current.retouch = target.retouch;
-        runtimeSnapshotRef.current.background = target.background;
-        runtimeSnapshotRef.current.layers = target.layers;
-        runtimeSnapshotRef.current.layerGroups = target.layerGroups;
-        runtimeSnapshotRef.current.guides = target.guides;
-        runtimeSnapshotRef.current.canvasWidth = target.canvasWidth;
-        runtimeSnapshotRef.current.canvasHeight = target.canvasHeight;
-        runtimeSnapshotRef.current.activeTemplateId = target.templateId;
-        stateRevisionRef.current += 1;
-        runtimeSnapshotRef.current.historyIndex = historyIdxRef.current;
-        runtimeSnapshotRef.current.stateRevision = stateRevisionRef.current;
-        applySnapshotDirect(target);
-        setHistoryTick((t) => t + 1);
-        scheduleAutoSave();
-        return true;
-      },
+      performUndo: handleUndo,
+      performRedo: handleRedo,
       requestUserApproval: (pending, signal) =>
         new Promise<boolean>((resolve) => {
           if (signal?.aborted) {
@@ -3964,7 +3897,7 @@ export default function App() {
       setAndyCancelPending(true);
       try {
         const res = await client.cancelInterpretJob(jobId);
-        if (res.confirmed) {
+        if (res.confirmed && res.status === 'cancelled') {
           if (andyActiveJobIdRef.current === jobId) {
             setAndyActiveJobId(null);
             andyActiveJobIdRef.current = null;
@@ -3979,6 +3912,17 @@ export default function App() {
           }
           return true;
         }
+        const terminal = ['completed', 'failed', 'expired', 'timed_out'].includes(res.status);
+        if (terminal) {
+          setAndyActiveJobId(null);
+          andyActiveJobIdRef.current = null;
+          setAndyCancelPending(false);
+        }
+        setAndyDiagnosticMessage(terminal
+          ? `Zadanie zakończone przed anulowaniem (${res.status}).`
+          : 'Anulowanie niepotwierdzone. Ponów anulowanie.');
+        andyPhaseRef.current = 'error';
+        setAndyPhase('error');
         return false;
       } catch (err) {
         setAndyCancelPending(true);
@@ -4870,7 +4814,7 @@ export default function App() {
           {
             command: qwenCommand,
             appContext,
-            timeoutSeconds: 90,
+            timeoutSeconds: ANDY_EXECUTION_SECONDS,
           },
           ac.signal
         );
@@ -4894,7 +4838,7 @@ export default function App() {
         setAndyPhase(startPhase);
 
         const startedAtMs = Date.now();
-        const deadline = startedAtMs + 120_000;
+        const deadline = startedAtMs + ANDY_CLIENT_MS;
         let finalPoll: Awaited<ReturnType<AndyAssistantClient['pollInterpretJob']>> | null =
           null;
         let pollIndex = 0;
@@ -4956,9 +4900,9 @@ export default function App() {
               consecutive429s += 1;
               const backoffMs =
                 typeof pollErr.retryAfterSeconds === 'number' && pollErr.retryAfterSeconds > 0
-                  ? Math.min(60_000, Math.max(1500, pollErr.retryAfterSeconds * 1000))
+                  ? Math.max(1500, pollErr.retryAfterSeconds * 1000)
                   : Math.min(30_000, 5000 * Math.pow(2, consecutive429s - 1));
-              if (consecutive429s <= 4 && Date.now() + backoffMs < deadline) {
+              if (Date.now() + backoffMs < deadline) {
                 pendingRateLimitWaitMs = backoffMs;
                 andyPhaseRef.current = 'rate-limited';
                 setAndyPhase('rate-limited');
@@ -5237,6 +5181,12 @@ export default function App() {
           return;
         }
 
+        if (startedJobId && err instanceof AndyAssistantRequestError && err.httpStatus === 429) {
+          andyPhaseRef.current = 'rate-limited';
+          setAndyPhase('rate-limited');
+          setAndyDiagnosticMessage(err.message);
+          return;
+        }
         if (startedJobId && !jobFinishedOnEngine && !isTerminalResultFailure) {
           const errMsg =
             err instanceof Error
@@ -5333,7 +5283,7 @@ export default function App() {
       const res = await client.runSyncTest({
         command: 'Rozjaśnij cienie',
         appContext,
-        timeoutSeconds: 30,
+        timeoutSeconds: ANDY_EXECUTION_SECONDS,
       });
       if (res.diagnosticReport !== undefined) {
         setAndyDiagnosticReport(res.diagnosticReport ?? null);

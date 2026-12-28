@@ -251,7 +251,7 @@ function Wait-AsyncJobAndValidateResult(
   [string]$ExpectedRequestId,
   [string]$ExpectedCapabilityId,
   [string]$ExpectedModelId,
-  [int]$TimeoutSeconds = 75
+  [int]$TimeoutSeconds = 450
 ) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $active = $true
@@ -372,7 +372,8 @@ try {
       client_app = "lumina"
       capability_id = "text.interpret_command"
       requested_model_id = $ModelId
-      timeout_seconds = 60
+      timeout_seconds = 180
+      queue_timeout_seconds = 210
       payload = @{
         command = $CommandText
         app_context = $appCtxString
@@ -396,7 +397,7 @@ try {
       -ExpectedRequestId $reqId `
       -ExpectedCapabilityId "text.interpret_command" `
       -ExpectedModelId $ModelId `
-      -TimeoutSeconds 75
+      -TimeoutSeconds 450
 
     $validatedOut = Validate-LuminaInterpretOutput $done.exec.output
     return @{
