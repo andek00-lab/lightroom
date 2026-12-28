@@ -1322,13 +1322,15 @@ mcp_allowed = false
     assert.equal(respFormat.contract, "text.interpret_command");
     assert.deepEqual(respFormat.allowed_action_names, ["apply_adjustments", "undo", "redo"]);
     const examplesList = appCtxMeta.examples as Array<{ command: string; response: Record<string, unknown> }>;
-    assert.ok(Array.isArray(examplesList) && examplesList.length === 6);
+    assert.ok(Array.isArray(examplesList) && examplesList.length === 7);
     assert.equal(examplesList[0].command, "Ociepl zdjęcie.");
     assert.equal(examplesList[1].command, "Usuń głębokie cienie.");
     assert.equal(examplesList[2].command, "Kolory są zbyt intensywne.");
     assert.equal(examplesList[3].command, "Dodaj delikatną winietę.");
     assert.equal(examplesList[4].command, "Ustaw ekspozycję na -0,5 EV.");
     assert.equal(examplesList[5].command, "Cofnij ostatnią zmianę.");
+
+    assert.equal(examplesList[6].command, "Przywróć cofniętą edycję.");
 
     // Enable optional session diagnostics (RAM-only)
     const diagOnStatus = await (
