@@ -1,3 +1,4 @@
+import { conflictingExposure, prepareAndyCommand, requiresQuestion } from "../src/shared/andyCommandPolicy.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -833,6 +834,14 @@ async function main() {
   };
 
   try {
+    for (const text of ["Zamień tło na niebieskie.", "Rozjaśnij i przyciemnij zdjęcie jednocześnie.",
+      "Przyciemnij oraz rozjaśnij kadr.", "Zmień kolor tła na czerwony."]) {
+      const prepared = prepareAndyCommand(text);
+      assert.ok(requiresQuestion(prepared));
+      assert.ok(prepared.includes(text));
+    }
+    assert.equal(conflictingExposure("Rozjaśnij cienie i przyciemnij światła."), false);
+    assert.equal(prepareAndyCommand("Ociepl zdjęcie."), "Ociepl zdjęcie.");
     const context = makeContext();
     const evaluate = (command: string, output: unknown) =>
       evaluateAndySemanticQuality(command, compileAndyProposal(output, DEFAULT_LIGHTROOM,
@@ -1381,6 +1390,16 @@ mcp_allowed = false
     const historyLenBefore = history.length;
     const historyIdxBefore = historyIdx;
     const revBefore = stateRevision;
+
+    await runInvalidOutputExpect502("Background cannot use global sliders",
+      "Zamień tło na niebieskie.", adjustment);
+    await runInvalidOutputExpect502("Conflict cannot include an exposure action",
+      "Rozjaśnij i przyciemnij zdjęcie jednocześnie.", {
+        ...adjustment,
+        needs_clarification: true,
+        clarification_question: "Rozjaśnić czy przyciemnić?",
+        proposed_actions: [{ name: "apply_adjustments", arguments: { mode: "delta", exposure: 0 } }],
+      });
 
     // FIX-03 Test 1: Valid output with Engine technical metrics -> PASS, metrics separated
     nextMockOutput = {

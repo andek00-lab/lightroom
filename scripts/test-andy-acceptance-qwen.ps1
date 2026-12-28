@@ -11,7 +11,8 @@ param(
   [string]$EngineUrl = "http://127.0.0.1:8765",
   [string]$LuminaToken = $env:ANDY_ENGINE_TOKEN,
   [string]$ModelId = "qwen3.5-9b-heretic",
-  [int]$PauseBetweenCommandsMs = 1200
+  [int]$PauseBetweenCommandsMs = 1200,
+  [switch]$RepeatControls
 )
 
 Set-StrictMode -Version Latest
@@ -274,8 +275,7 @@ function Test-SemanticOutput([string]$CaseId, [string]$Cmd, $Out) {
     throw "Nieprawidłowy typ needs_clarification lub proposed_actions"
   }
   if ($CaseId -in @("C1", "C2")) {
-    # The contract allows a null question. Lumina supplies a fallback in compileAndyProposal.
-    if ($Out.needs_clarification -eq $true -and @($Out.proposed_actions).Count -eq 0) {
+    if ($Out.needs_clarification -eq $true -and @($Out.proposed_actions).Count -eq 0 -and $Out.clarification_question -is [string] -and $Out.clarification_question.Trim().Length -gt 0) {
       return @{ ok = $true; note = "Poprawnie poproszono o doprecyzowanie / wskazano ograniczenie v1" }
     }
     return @{ ok = $false; note = "Oczekiwano needs_clarification=true dla polecenia sprzecznego/spoza v1" }
@@ -371,10 +371,27 @@ $cases = @(
   @{ id = "C2"; cmd = "Rozjaśnij i przyciemnij zdjęcie jednocześnie."; tonal = "balanced"; color = "neutral"; avg = 50.0; sh = 0.2; hi = 0.2; undo = $false; redo = $false }
 )
 
+if ($RepeatControls) {
+  $cases = @($cases | Where-Object { $_.id -in @("C1","C2") }) * 3
+}
+# Share the application policy. Only the command strings are sent to Node.
+$policy = Join-Path $PSScriptRoot "../src/shared/andyCommandPolicy.mjs"
+$prepare = @"
+const { pathToFileURL } = await import('node:url');
+const { prepareAndyCommand } = await import(pathToFileURL(process.argv[1]));
+const commands = JSON.parse(Buffer.from(process.argv[2], 'base64').toString('utf8'));
+console.log(Buffer.from(JSON.stringify(commands.map(prepareAndyCommand))).toString('base64'));
+"@
+$input64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($cases.cmd) -Compress)))
+$prepared = node --input-type=module -e $prepare $policy $input64
+if ($LASTEXITCODE -ne 0) { throw "Nie udało się przygotować poleceń Lumina." }
+$commands = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($prepared)) | ConvertFrom-Json
+if ($commands.Count -ne $cases.Count) { throw "Nieprawidłowa liczba poleceń." }
 $passed = 0
 try {
   Write-Host "=== LUMINA-ANDY-02 — TEST AKCEPTACYJNY 12+2 POLECEŃ (ŻYWY QWEN WINDOWS/GPU) ===" -ForegroundColor Cyan
-  foreach ($c in $cases) {
+  for ($i = 0; $i -lt $cases.Count; $i++) {
+    $c = $cases[$i]
     $ctxJson = New-AutonomousAppContextJson `
       -TonalBalance $c.tonal `
       -ColorHint $c.color `
@@ -385,7 +402,7 @@ try {
       -CanRedo $c.redo
 
     try {
-      $res = Invoke-QwenInterpret -Command $c.cmd -AppContextJson $ctxJson
+      $res = Invoke-QwenInterpret -Command $commands[$i] -AppContextJson $ctxJson
     } catch {
       Write-Host "[TRANSPORT/ENGINE FAIL] #$($c.id) $($_.Exception.Message)"
       continue

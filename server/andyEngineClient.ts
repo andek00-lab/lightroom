@@ -1,3 +1,4 @@
+import { prepareAndyCommand, requiresQuestion } from "../src/shared/andyCommandPolicy.mjs";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
@@ -1110,7 +1111,7 @@ export class AndyEngineClient {
       requested_model_id: this.modelId,
       timeout_seconds: timeoutSeconds,
       payload: {
-        command,
+        command: prepareAndyCommand(command),
         app_context: JSON.stringify(appContext),
         // Bounds and action formats are already present in app_context.
         available_actions: AndyAvailableActionsSchema.map(({ name }) => ({ name })),
@@ -1310,6 +1311,13 @@ export class AndyEngineClient {
         `Odpowiedź modelu nie przeszła ścisłej walidacji (${joinedIssues}).`,
         separated.zodErrors
       );
+    }
+
+    if (requiresQuestion(requestPayload.command) &&
+        (!separated.output.needs_clarification || separated.output.proposed_actions.length !== 0 ||
+         !separated.output.clarification_question?.trim())) {
+      return failWithDiag("INVALID_OUTPUT_SCHEMA",
+        "Polecenie wymaga pytania bez propozycji zmian.", ["Expected clarification without actions"]);
     }
 
     const finalMetrics = separated.metrics ?? extractedMetrics;

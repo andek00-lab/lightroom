@@ -1,3 +1,4 @@
+import { conflictingExposure } from './shared/andyCommandPolicy.mjs';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AdjustmentBrushSettings,
@@ -4423,6 +4424,16 @@ export default function App() {
         landmarks: snap.landmarks,
       });
 
+      if (conflictingExposure(text)) {
+        const question = 'Czy chcesz rozjaśnić, czy przyciemnić zdjęcie?';
+        andyExpectedStateRef.current = null;
+        setAndyProposal({ kind: 'clarification', intent: 'Sprzeczne kierunki ekspozycji', question });
+        setAndyClarificationQuestion(question);
+        andyPhaseRef.current = 'clarification';
+        setAndyPhase('clarification');
+        return;
+      }
+
       if (routed.route === 'creative-studio-blueprint') {
         andyExpectedStateRef.current = null;
         setAndyRouteNotice({
@@ -4740,6 +4751,7 @@ export default function App() {
           wantsWarmTone: routed.wantsWarmTone,
           wantsCoolTone: routed.wantsCoolTone,
           intentKind: routed.intentKind,
+          wantsLightingMatch: routed.wantsLightingMatch,
           landmarks: snap.landmarks,
           requestedText: routed.requestedText,
           wantsNoText: routed.wantsNoText,
@@ -5025,6 +5037,7 @@ export default function App() {
             wantsWarmTone: routed.wantsWarmTone,
             wantsCoolTone: routed.wantsCoolTone,
             intentKind: routed.intentKind,
+            wantsLightingMatch: routed.wantsLightingMatch,
             landmarks: latestBeforeCompile.landmarks,
             requestedText: routed.requestedText,
             wantsNoText: routed.wantsNoText,

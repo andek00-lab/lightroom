@@ -1389,6 +1389,7 @@ export function buildCreativeExecutionPlan(params: {
   wantsWarmTone?: boolean;
   wantsCoolTone?: boolean;
   intentKind?: CreativeIntentKind;
+  wantsLightingMatch?: boolean;
   landmarks?: FaceLandmarks;
   requestedText?: string | null;
   wantsNoText?: boolean;
@@ -1410,14 +1411,6 @@ export function buildCreativeExecutionPlan(params: {
       requestedTextSide: params.requestedTextSide,
     });
   }
-
-  const lightingArgs = computeHarmonizedLightingArgs({
-    backgroundSpec: params.backgroundSpec,
-    currentLightroom: params.currentLightroom,
-    wantsWarmTone: params.wantsWarmTone,
-    wantsCoolTone: params.wantsCoolTone,
-    qwenSuggestedArgs: params.qwenLightingArgs,
-  });
 
   const steps: CreativePlanStep[] = [];
   let lastStepId: string | null = null;
@@ -1508,18 +1501,29 @@ export function buildCreativeExecutionPlan(params: {
   });
   lastStepId = bgStepId;
 
-  const lightingStepId = `step-${steps.length + 1}-lighting`;
-  steps.push({
-    step_id: lightingStepId,
-    title: 'Dopasowanie oświetlenia i kolorystyki postaci do tła',
-    tool: 'apply_adjustments',
-    arguments: lightingArgs,
-    dependencies: [lastStepId],
-    preconditions: ['active_photo_loaded', 'valid_lightroom_bounds'],
-    expected_result:
-      'Harmonizacja ekspozycji, cieni, balansu bieli i kontrastu postaci z nowym tłem.',
-  });
-  lastStepId = lightingStepId;
+  // Background replacement alone must leave global Lightroom settings untouched.
+  if (params.intentKind !== 'background-replace' || params.wantsLightingMatch) {
+    const lightingArgs = computeHarmonizedLightingArgs({
+      backgroundSpec: params.backgroundSpec,
+      currentLightroom: params.currentLightroom,
+      wantsWarmTone: params.wantsWarmTone,
+      wantsCoolTone: params.wantsCoolTone,
+      qwenSuggestedArgs: params.qwenLightingArgs,
+    });
+
+    const lightingStepId = `step-${steps.length + 1}-lighting`;
+    steps.push({
+      step_id: lightingStepId,
+      title: 'Dopasowanie oświetlenia i kolorystyki postaci do tła',
+      tool: 'apply_adjustments',
+      arguments: lightingArgs,
+      dependencies: [lastStepId],
+      preconditions: ['active_photo_loaded', 'valid_lightroom_bounds'],
+      expected_result:
+        'Harmonizacja ekspozycji, cieni, balansu bieli i kontrastu postaci z nowym tłem.',
+    });
+    lastStepId = lightingStepId;
+  }
 
   if (!params.wantsNoText && params.requestedText && params.requestedText.trim().length > 0) {
     const tSide =

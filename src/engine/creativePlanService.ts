@@ -1,3 +1,4 @@
+import { conflictingExposure } from '../shared/andyCommandPolicy.mjs';
 import {
   AIProviderId,
   AIProviderTiming,
@@ -149,6 +150,7 @@ export class CreativePlanService {
           wantsWarmTone: decision.taskRoute.wantsWarmTone,
           wantsCoolTone: decision.taskRoute.wantsCoolTone,
           intentKind: decision.taskRoute.intentKind,
+          wantsLightingMatch: decision.taskRoute.wantsLightingMatch,
           landmarks: params.routerContext.landmarks,
           requestedText: decision.taskRoute.requestedText,
           wantsNoText: decision.taskRoute.wantsNoText,
@@ -208,12 +210,14 @@ export class CreativePlanService {
     const valStart = performance.now();
 
     // 1) Clarification / honest unsupported-feature reply takes top priority
-    if (providerResult.output.needs_clarification) {
+    const conflict = conflictingExposure(params.command);
+    if (conflict || providerResult.output.needs_clarification) {
       const compiledClarification: AndyCompiledProposal = {
         kind: 'clarification',
         intent: providerResult.output.intent,
-        question:
-          providerResult.output.clarification_question ||
+        question: conflict
+          ? 'Czy chcesz rozjaśnić, czy przyciemnić zdjęcie?'
+          : providerResult.output.clarification_question ||
           'Polecenie wymaga doprecyzowania lub narzędzia spoza bieżących możliwości silnika.',
       };
       const planValidationMs = Math.max(
@@ -247,6 +251,12 @@ export class CreativePlanService {
         plannerSource: 'ai-planner',
         estimatedModelCalls: 1,
       });
+      if (decision.taskRoute.route === 'creative-plan' &&
+          decision.taskRoute.intentKind === 'background-replace' &&
+          (!openPlan.steps.some(step => step.tool === 'background_replace') ||
+           (!decision.taskRoute.wantsLightingMatch && openPlan.steps.some(step => step.tool === 'apply_adjustments')))) {
+        throw new Error('Zmiana tła wymaga operacji na tle. Nie zastosowano globalnej korekty.');
+      }
       const dagCheck = validateCreativePlan(openPlan, {
         hasActivePhoto: params.routerContext.hasActivePhoto,
         hasExistingMask: params.hasExistingMask,
@@ -302,6 +312,7 @@ export class CreativePlanService {
         wantsWarmTone: decision.taskRoute.wantsWarmTone,
         wantsCoolTone: decision.taskRoute.wantsCoolTone,
         intentKind: decision.taskRoute.intentKind,
+        wantsLightingMatch: decision.taskRoute.wantsLightingMatch,
         landmarks: params.routerContext.landmarks,
         requestedText: decision.taskRoute.requestedText,
         wantsNoText: decision.taskRoute.wantsNoText,

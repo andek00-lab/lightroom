@@ -435,6 +435,32 @@ async function runTests() {
   assert.equal(creativeRoute.backgroundSpec.solidColor, '#1D4ED8');
   assert.equal(creativeRoute.wantsLightingMatch, true);
 
+  // FIX-03: an unsolicited global color cast must not enter the background plan.
+  for (const hasExistingMask of [false, true]) {
+    const h = createHarness(hasExistingMask);
+    const goal = 'Zamień tło na niebieskie.';
+    const route = routePhotographyTask(goal, {
+      canUndo: false, canRedo: false, hasActivePhoto: true, hasExistingMask,
+      currentLightroom: h.working.lightroom, canvasWidth: 960, canvasHeight: 1200, templateId: 'original',
+    });
+    assert.equal(route.route, 'creative-plan');
+    assert.equal(route.wantsLightingMatch, false);
+    const original = structuredClone(h.working.lightroom);
+    const plan = buildCreativeExecutionPlan({
+      requestId: 'fix03-background-' + hasExistingMask, goal,
+      backgroundSpec: route.backgroundSpec, intentKind: route.intentKind,
+      wantsLightingMatch: route.wantsLightingMatch, currentLightroom: h.working.lightroom,
+      hasExistingMask, plannerSource: 'qwen-assisted',
+      qwenLightingArgs: { mode: 'delta', temperature: -15, tint: -20 },
+    });
+    assert.deepEqual(plan.steps.map(step => step.tool), ['birefnet_segmentation', 'background_replace']);
+    const session = await new CreativePlanExecutor().executePreview(plan, h.adapter);
+    assert.equal(session.report.status, 'preview-ready');
+    assert.equal(h.working.background.solidColor, '#1D4ED8');
+    assert.deepEqual(h.working.lightroom, original);
+    assert.equal(h.birefnetInvocationCount, hasExistingMask ? 0 : 1);
+  }
+
   const ytRoute = routePhotographyTask(
     'Zrób z tego miniaturę na YouTube',
     {
@@ -512,6 +538,8 @@ async function runTests() {
     const executor = new CreativePlanExecutor();
     const plan = buildCreativeExecutionPlan({
       requestId: 'req-test-1',
+      intentKind: creativeRoute.intentKind,
+      wantsLightingMatch: creativeRoute.wantsLightingMatch,
       goal: 'Zamień tło na niebieskie i dopasuj oświetlenie postaci',
       backgroundSpec: {
         mode: 'solid',
